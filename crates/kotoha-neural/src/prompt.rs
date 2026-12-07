@@ -70,7 +70,8 @@ impl PromptFormat {
                 prompt.push_str("<ctx>");
                 prompt.push_str(input.context);
                 prompt.push_str("<in>");
-                prompt.push_str(input.reading);
+                let reading = reading_to_katakana(input.reading);
+                prompt.push_str(&reading);
                 prompt.push_str("<out>");
                 prompt
             }
@@ -139,7 +140,15 @@ mod tests {
     fn kotoha_v1_prompt_contains_metadata_context_reading_and_output_marker() {
         let prompt = PromptFormat::KotohaV1
             .render(PromptInput::new("きょう", "天気").with_metadata("editor", "買い物"));
-        assert_eq!(prompt, "<app:editor><rag:買い物><ctx>天気<in>きょう<out>");
+        assert_eq!(prompt, "<app:editor><rag:買い物><ctx>天気<in>キョウ<out>");
+    }
+
+    #[test]
+    fn kotoha_v1_converts_hiragana_reading_to_katakana_but_keeps_ascii_katakana_and_punctuation() {
+        let render = |reading: &str| PromptFormat::KotohaV1.render(PromptInput::new(reading, "天気"));
+        assert_eq!(render("きょう"), "<app:generic><ctx>天気<in>キョウ<out>");
+        assert_eq!(render("キョウ"), "<app:generic><ctx>天気<in>キョウ<out>");
+        assert_eq!(render("A-b.2、"), "<app:generic><ctx>天気<in>A-b.2、<out>");
     }
 
     #[test]
@@ -147,15 +156,15 @@ mod tests {
         let input = PromptInput::new("きょう", "天気");
         assert_eq!(
             PromptFormat::KotohaV1.render(input),
-            "<app:generic><ctx>天気<in>きょう<out>"
+            "<app:generic><ctx>天気<in>キョウ<out>"
         );
         assert_eq!(
             PromptFormat::KotohaV1.render(input.with_metadata("editor", "")),
-            "<app:editor><ctx>天気<in>きょう<out>"
+            "<app:editor><ctx>天気<in>キョウ<out>"
         );
         assert_eq!(
             PromptFormat::KotohaV1.render(input.with_metadata("", "買い物")),
-            "<app:generic><rag:買い物><ctx>天気<in>きょう<out>"
+            "<app:generic><rag:買い物><ctx>天気<in>キョウ<out>"
         );
     }
 
