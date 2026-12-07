@@ -1,0 +1,80 @@
+# Maintainer: Kotoha project
+#
+# Build from a Kotoha source checkout:
+#
+#   cd packaging/arch && makepkg -f
+#
+# The source tree is the checkout this PKGBUILD lives in. Point KOTOHA_SOURCE at
+# another checkout to package that one instead:
+#
+#   KOTOHA_SOURCE=/path/to/kotoha makepkg -f
+#
+# Keeping this a plain local-tree build (no `source` archive) means the package
+# can include data/mozc.kdict, which is too large to ship through a git clone.
+
+pkgname=kotoha-ime
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Japanese input method for Fcitx5: Rust-Mozc lattice with an optional local GGUF verifier'
+arch=('x86_64')
+url='https://github.com/kotoha-ime/kotoha'
+license=('MIT')
+depends=('fcitx5' 'llama-cpp' 'sqlite')
+makedepends=('rust' 'cargo' 'cmake' 'ninja' 'gcc')
+optdepends=('wl-clipboard: opt-in Wayland clipboard RAG')
+install=kotoha-ime.install
+options=(!lto)
+source=()
+sha256sums=()
+
+_srcroot="${KOTOHA_SOURCE:-$(realpath "$startdir/../..")}"
+
+prepare() {
+    if [[ ! -f "$_srcroot/Cargo.toml" || ! -d "$_srcroot/crates/kotoha-ffi" ]]; then
+        error "no Kotoha source tree at $_srcroot; set KOTOHA_SOURCE to a checkout"
+        return 1
+    fi
+}
+
+build() {
+    cd "$_srcroot"
+
+    # Nothing from the build host may leak into the build. RUSTC_WRAPPER must be
+    # empty so a developer's sccache setup cannot change the artefacts.
+    env -u LD_LIBRARY_PATH RUSTC_WRAPPER= \
+        cargo build --release --locked \
+        --package kotoha-cli --package kotoha-ffi \
+        --target-dir "$srcdir/target"
+
+    cmake -S "$_srcroot/frontends/fcitx5" -B "$srcdir/fcitx5" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DBUILD_TESTING=OFF \
+        -DKOTOHA_FFI_LIB_DIR="$srcdir/target/release"
+    cmake --build "$srcdir/fcitx5"
+}
+
+check() {
+    cd "$_srcroot"
+    env -u LD_LIBRARY_PATH RUSTC_WRAPPER= \
+        cargo test --release --locked --package kotoha-ffi \
+        --target-dir "$srcdir/target"
+}
+
+package() {
+    cd "$srcdir/fcitx5"
+    DESTDIR="$pkgdir" cmake --install .
+
+    install -Dm755 "$srcdir/target/release/kotoha-cli" "$pkgdir/usr/bin/kotoha-cli"
+    install -Dm644 "$_srcroot/packaging/config.json.example" \
+        "$pkgdir/usr/share/kotoha/config.json.example"
+    install -Dm644 "$_srcroot/packaging/INSTALL.md" "$pkgdir/usr/share/doc/kotoha/INSTALL.md"
+
+    if [[ -f "$_srcroot/data/mozc.kdict" ]]; then
+        install -Dm644 "$_srcroot/data/mozc.kdict" "$pkgdir/usr/share/kotoha/mozc.kdict"
+    else
+        warning "data/mozc.kdict is missing; the package ships without a dictionary"
+        warning "generate one with: kotoha-cli compile --mozc-dir <mozc-oss> --out ..."
+    fi
+}

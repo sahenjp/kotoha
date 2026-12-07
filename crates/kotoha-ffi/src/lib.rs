@@ -1,5 +1,8 @@
 #![allow(clippy::missing_safety_doc)]
 
+mod config;
+
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char};
 use std::fs::File;
 use std::io::Read;
@@ -10,29 +13,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kotoha_context::{ContextManager, ContextSnapshot, WlPasteProvider};
+use kotoha_context::{
+    AppDomain, ContextManager, ContextSnapshot, WlPasteProvider, domain_dynamic_entries,
+};
 use kotoha_core::{
     CommitResult, HistoryBoosts, Lexicon, LiveSession, SessionMode, SessionView, hira_to_kata,
     kata_to_hira, romaji_to_hiragana, to_fullwidth, to_halfwidth,
 };
 use kotoha_dict::{CompiledDict, DictError};
 use kotoha_neural::{LlamaEngine, LlamaEngineConfig, PromptFormat, SpeculativeConverter};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Optional GGUF model path; absent means pure Rust-Mozc conversion.
-const MODEL_PATH_ENV: &str = "KOTOHA_MODEL_PATH";
-/// Overrides the SQLite history location; `:memory:` disables persistence.
-const HISTORY_DB_ENV: &str = "KOTOHA_HISTORY_DB";
-/// Explicit opt-in for the RAM-only clipboard vocabulary.
-const CLIPBOARD_ENV: &str = "KOTOHA_CLIPBOARD_RAG";
-/// GPU layers handed to llama.cpp.
-const NGL_ENV: &str = "KOTOHA_NGL";
-/// Threads handed to llama.cpp.
-const THREADS_ENV: &str = "KOTOHA_THREADS";
+use config::KotohaConfig;
+
 /// Verifier rounds per explicit conversion.
 const NEURAL_MAX_ROUNDS: usize = 3;
-/// Sentinel that keeps the history in RAM.
-const IN_MEMORY_HISTORY: &str = ":memory:";
 /// Minimum spacing between opt-in clipboard reads; the addon calls
 /// `set_context` on every key event and `wl-paste` must not run per keystroke.
 const CLIPBOARD_INGEST_INTERVAL: Duration = Duration::from_secs(2);
@@ -43,6 +39,8 @@ pub struct KotohaEngine {
     dict: Arc<CompiledDict>,
     history_path: Option<PathBuf>,
     neural: Option<Arc<Mutex<LlamaEngine>>>,
+    prompt_format: PromptFormat,
+    clipboard_enabled: bool,
 }
 
 pub struct KotohaSession {
@@ -56,6 +54,36 @@ pub struct KotohaSession {
     script_override: Option<ScriptOverride>,
     neural_presentation: Option<NeuralPresentation>,
     last_clipboard_ingest: Option<Instant>,
+    /// Prompt template inherited from the engine, so the synchronous verifier
+    /// and the async worker never disagree.
+    prompt_format: PromptFormat,
+    /// Mirrors `engine.neural.is_some()`: whether the async split has anything
+    /// to dispatch for this session.
+    neural_available: bool,
+    /// Context of the last lattice edit. The neural request is built from it
+    /// on a `const` accessor, so it is kept behind an `Arc`.
+    last_snapshot: Option<Arc<ContextSnapshot>>,
+    /// Revision handed to the background worker by
+    /// `kotoha_session_prepare_neural()`. Only that exact result may be
+    /// applied, which makes superseded results unrepresentable.
+    pending_neural: Cell<Option<u64>>,
+}
+
+/// The request a frontend hands to `kotoha_engine_infer_neural()`. It carries
+/// everything the worker needs, so the worker never touches a `KotohaSession`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct NeuralRequest {
+    revision: u64,
+    reading: String,
+    context: String,
+    app_domain: String,
+    rag: String,
+}
+
+#[derive(Debug, Serialize)]
+struct NeuralResult<'a> {
+    revision: u64,
+    surface: &'a str,
 }
 
 /// The verifier's whole-composition preview, paired with the revision it was
@@ -101,7 +129,22 @@ impl KotohaEngine {
             dict: Arc::new(CompiledDict::open(path)?),
             history_path,
             neural,
+            prompt_format: PromptFormat::default(),
+            clipboard_enabled: false,
         })
+    }
+
+    /// Opens the engine the way the addon does: configuration file first, then
+    /// explicit environment overrides.
+    fn from_config(
+        path: &Path,
+        config: &KotohaConfig,
+        neural: Option<Arc<Mutex<LlamaEngine>>>,
+    ) -> Result<Self, DictError> {
+        let mut engine = Self::open(path, config.history_path(env_lookup), neural)?;
+        engine.prompt_format = config.prompt_format.resolve(config.model_path.as_deref());
+        engine.clipboard_enabled = config.enable_clipboard_rag;
+        Ok(engine)
     }
 }
 
@@ -109,7 +152,7 @@ impl KotohaSession {
     fn new(engine: &KotohaEngine) -> Self {
         let mut context = open_context(engine.history_path.as_deref());
         if let Some(context) = context.as_mut() {
-            context.set_clipboard_enabled(clipboard_enabled());
+            context.set_clipboard_enabled(engine.clipboard_enabled);
         }
         Self {
             dict: Arc::clone(&engine.dict),
@@ -122,6 +165,10 @@ impl KotohaSession {
             script_override: None,
             neural_presentation: None,
             last_clipboard_ingest: None,
+            prompt_format: engine.prompt_format,
+            neural_available: engine.neural.is_some(),
+            last_snapshot: None,
+            pending_neural: Cell::new(None),
         }
     }
 
@@ -129,6 +176,37 @@ impl KotohaSession {
         self.live = LiveSession::new();
         self.script_override = None;
         self.neural_presentation = None;
+        self.pending_neural.set(None);
+    }
+
+    /// Escape from selection returns to the live preedit instead of discarding
+    /// what the user typed. kotoha-core keeps the input runs private, so the
+    /// raw keystrokes are replayed into a fresh session, which re-derives the
+    /// live segments without an active selection.
+    fn revert_selection(&mut self) {
+        let raw = std::mem::take(&mut self.live).view().raw_ascii;
+        if raw.is_empty() {
+            self.reset_live();
+            return;
+        }
+        let snapshot = self.last_snapshot.clone().unwrap_or_default();
+        let lexicon = ContextLexicon {
+            dict: self.dict.as_ref(),
+            snapshot: &snapshot,
+        };
+        let mut live = LiveSession::new();
+        for character in raw.chars() {
+            if character.is_ascii() {
+                live.push_ascii(character, &lexicon);
+            } else {
+                let mut buffer = [0_u8; 4];
+                live.push_kana(character.encode_utf8(&mut buffer), &lexicon);
+            }
+        }
+        self.live = live;
+        self.script_override = None;
+        self.neural_presentation = None;
+        self.pending_neural.set(None);
     }
 
     /// True when nothing about this focus may touch composition, history or
@@ -172,24 +250,28 @@ impl KotohaSession {
     }
 
     /// Applies an edit through the dictionary merged with the context
-    /// snapshot, and returns the snapshot so callers can reuse it.
+    /// snapshot, and returns the snapshot so callers can reuse it. The snapshot
+    /// is shared, not cloned, so the async request builder reads it for free.
     fn apply_edit(
         &mut self,
         reading: &str,
         operation: impl FnOnce(&mut LiveSession, &dyn Lexicon),
-    ) -> ContextSnapshot {
-        let snapshot = self.snapshot_for(reading);
+    ) -> Arc<ContextSnapshot> {
+        let snapshot = Arc::new(self.snapshot_for(reading));
         let dict = Arc::clone(&self.dict);
         let lexicon = ContextLexicon {
             dict: dict.as_ref(),
             snapshot: &snapshot,
         };
         operation(&mut self.live, &lexicon);
+        self.last_snapshot = Some(Arc::clone(&snapshot));
         snapshot
     }
 
     /// Runs the speculative verifier on an explicit conversion when a model is
-    /// loaded and the focus is not sensitive.
+    /// loaded and the focus is not sensitive. This is the synchronous path used
+    /// by [`kotoha_session_convert`]; the Fcitx5 addon uses the async split
+    /// instead so a keystroke never waits for llama.cpp.
     fn apply_neural(&mut self, snapshot: &ContextSnapshot) {
         let Some(neural) = self.neural.clone() else {
             return;
@@ -216,7 +298,7 @@ impl KotohaSession {
             }
         };
         let mut converter =
-            SpeculativeConverter::new(&mut guard, &lexicon, PromptFormat::default())
+            SpeculativeConverter::new(&mut guard, &lexicon, self.prompt_format)
                 .with_max_rounds(NEURAL_MAX_ROUNDS);
         match converter.convert(&view.reading, &snapshot.left_context) {
             Ok(conversion) => {
@@ -395,44 +477,16 @@ fn warn_once(message: impl FnOnce() -> String) {
     }
 }
 
-fn env_trimmed(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+fn env_lookup(key: &str) -> Option<String> {
+    std::env::var(key).ok()
 }
 
-fn env_i32(key: &str, default: i32) -> i32 {
-    env_trimmed(key)
-        .and_then(|value| value.parse::<i32>().ok())
-        .filter(|value| *value >= 0)
-        .unwrap_or(default)
-}
-
-fn clipboard_enabled() -> bool {
-    env_trimmed(CLIPBOARD_ENV)
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-}
-
-fn resolve_history_path() -> Option<PathBuf> {
-    resolve_history_path_from(|key| std::env::var(key).ok())
-}
-
-/// `KOTOHA_HISTORY_DB`, else `$XDG_DATA_HOME/kotoha/history.db`, else
-/// `~/.local/share/kotoha/history.db`. `None` keeps the history in RAM.
+/// `KOTOHA_HISTORY_DB`, then the configuration file, else
+/// `$XDG_DATA_HOME/kotoha/history.db`, else `~/.local/share/kotoha/history.db`.
+/// `None` keeps the history in RAM.
+#[cfg(test)]
 fn resolve_history_path_from(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    let trimmed = |value: Option<String>| {
-        value
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    };
-    if let Some(explicit) = trimmed(lookup(HISTORY_DB_ENV)) {
-        return (explicit != IN_MEMORY_HISTORY).then(|| PathBuf::from(explicit));
-    }
-    let data_home = trimmed(lookup("XDG_DATA_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| trimmed(lookup("HOME")).map(|home| PathBuf::from(home).join(".local/share")))?;
-    Some(data_home.join("kotoha").join("history.db"))
+    KotohaConfig::from_lookup(&lookup).history_path(lookup)
 }
 
 /// Opens the history database, degrading to an in-memory one so a read-only
@@ -471,26 +525,29 @@ fn looks_like_gguf(path: &Path) -> bool {
 
 /// Loads the optional neural rescorer. Any failure is logged and degrades to
 /// pure Rust-Mozc conversion.
-fn load_neural() -> Option<Arc<Mutex<LlamaEngine>>> {
-    let path = PathBuf::from(env_trimmed(MODEL_PATH_ENV)?);
+fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<LlamaEngine>>> {
+    if !config.enable_neural {
+        return None;
+    }
+    let path = config.model_path.clone()?;
     if !path.is_file() {
         warn(format_args!(
-            "{MODEL_PATH_ENV}={} is not a file; continuing without the neural rescorer",
+            "model {} is not a file; continuing without the neural rescorer",
             path.display()
         ));
         return None;
     }
     if !looks_like_gguf(&path) {
         warn(format_args!(
-            "{MODEL_PATH_ENV}={} is not a GGUF file; continuing without the neural rescorer",
+            "model {} is not a GGUF file; continuing without the neural rescorer",
             path.display()
         ));
         return None;
     }
-    let mut config = LlamaEngineConfig::new(path.clone());
-    config.n_gpu_layers = env_i32(NGL_ENV, 99);
-    config.n_threads = env_i32(THREADS_ENV, 4).max(1);
-    match LlamaEngine::new(config) {
+    let mut engine_config = LlamaEngineConfig::new(path.clone());
+    engine_config.n_gpu_layers = config.ngl;
+    engine_config.n_threads = config.threads.max(1);
+    match LlamaEngine::new(engine_config) {
         Ok(engine) => Some(Arc::new(Mutex::new(engine))),
         Err(error) => {
             warn(format_args!(
@@ -685,13 +742,28 @@ pub unsafe extern "C" fn kotoha_engine_new(
                 return ptr::null_mut();
             }
         };
-        match KotohaEngine::open(Path::new(path), resolve_history_path(), load_neural()) {
+        let config = KotohaConfig::load();
+        let neural = load_neural(&config);
+        match KotohaEngine::from_config(Path::new(path), &config, neural) {
             Ok(engine) => Box::into_raw(Box::new(engine)),
             Err(error) => {
                 set_error(out_err, error.to_string());
                 ptr::null_mut()
             }
         }
+    })
+}
+
+/// Resolved dictionary location for the frontends: `KOTOHA_DICT_PATH`, then
+/// `dict_path` from the configuration file, then the per-user data directory,
+/// then `/usr/share/kotoha/mozc.kdict`. The path may not exist; callers check.
+#[unsafe(no_mangle)]
+pub extern "C" fn kotoha_default_dict_path() -> *mut c_char {
+    guard_ptr(|| {
+        let path = KotohaConfig::load().resolve_dict_path(env_lookup);
+        CString::new(path.to_string_lossy().as_bytes())
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
     })
 }
 
@@ -794,22 +866,57 @@ pub unsafe extern "C" fn kotoha_session_backspace(session: *mut KotohaSession) -
     })
 }
 
+/// Shared body of the two conversion entry points.
+///
+/// Only the transition into selection previews the verifier: a later Space
+/// press cycles the lattice candidates the user is looking at, so re-running
+/// the verifier there would replace the candidate that was just displayed.
+fn convert_session(session: &mut KotohaSession, neural: bool) {
+    session.script_override = None;
+    // A live preview replaced the draft surface while composing. Conversion must
+    // start from the lattice again, otherwise the preedit would keep showing the
+    // preview while candidate 0 comes from the lattice.
+    let live = session.live.view();
+    if live.mode == SessionMode::LiveComposing
+        && session.active_presentation(live.revision).is_some()
+    {
+        session.revert_selection();
+    }
+    let entering_selection = session.live.view().mode != SessionMode::Selecting;
+    let reading = session.predicted_reading("");
+    let snapshot = session.apply_edit(&reading, |live, lexicon| {
+        live.convert(lexicon);
+    });
+    if entering_selection && neural {
+        session.apply_neural(&snapshot);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kotoha_session_convert(session: *mut KotohaSession) -> *mut c_char {
+    guard_ptr(|| session_view_response(session, |session| convert_session(session, true)))
+}
+
+/// Same as [`kotoha_session_convert`] without the blocking verifier. The
+/// frontend pairs it with `kotoha_session_prepare_neural()` and
+/// `kotoha_engine_infer_neural()` so the UI thread never waits for llama.cpp.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_session_convert_fast(session: *mut KotohaSession) -> *mut c_char {
+    guard_ptr(|| session_view_response(session, |session| convert_session(session, false)))
+}
+
+/// Escape: leave selection for the live preedit, or cancel the composition.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_session_escape(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
             session.script_override = None;
-            let entering_selection = session.live.view().mode != SessionMode::Selecting;
-            let reading = session.predicted_reading("");
-            let snapshot = session.apply_edit(&reading, |live, lexicon| {
-                live.convert(lexicon);
-            });
-            // Only the transition into selection previews the verifier: a later
-            // Space press cycles the lattice candidates the user is looking at,
-            // so re-running the verifier there would replace the candidate that
-            // was just displayed.
-            if entering_selection {
-                session.apply_neural(&snapshot);
+            session.neural_presentation = None;
+            session.pending_neural.set(None);
+            if session.live.view().mode == SessionMode::Selecting {
+                session.revert_selection();
+            } else {
+                session.reset_live();
             }
         })
     })
@@ -986,6 +1093,140 @@ pub unsafe extern "C" fn kotoha_session_is_composing(session: *const KotohaSessi
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_engine_has_neural(engine: *const KotohaEngine) -> bool {
+    guard_bool(|| !engine.is_null() && unsafe { &*engine }.neural.is_some())
+}
+
+/// Builds the request the background worker feeds to
+/// [`kotoha_engine_infer_neural`]. Read-only: the session is never mutated, so
+/// the caller may hand the JSON to another thread. Returns NULL when there is
+/// nothing to verify (sensitive focus, empty reading, no model).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_session_prepare_neural(
+    session: *const KotohaSession,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if session.is_null() {
+            return ptr::null_mut();
+        }
+        let session = unsafe { &*session };
+        if !session.neural_available || session.is_sensitive() {
+            return ptr::null_mut();
+        }
+        let view = session.live.view();
+        if view.mode == SessionMode::Direct || view.reading.is_empty() {
+            return ptr::null_mut();
+        }
+        let snapshot = session.last_snapshot.as_deref();
+        let request = NeuralRequest {
+            revision: view.revision,
+            reading: view.reading.clone(),
+            context: snapshot
+                .map(|snapshot| snapshot.left_context.clone())
+                .unwrap_or_default(),
+            app_domain: snapshot
+                .map(|snapshot| snapshot.app_domain.as_tag().to_owned())
+                .unwrap_or_else(|| AppDomain::General.as_tag().to_owned()),
+            rag: snapshot
+                .map(ContextSnapshot::format_rag_prefix)
+                .unwrap_or_default(),
+        };
+        // Only the result for this revision may be applied later.
+        session.pending_neural.set(Some(request.revision));
+        string_or_null(serde_json::to_string(&request))
+    })
+}
+
+/// Runs the speculative verifier for one prepared request and returns
+/// `{"revision":u64,"surface":"..."}` (or NULL when nothing was produced).
+///
+/// **Thread-safe**: it borrows the engine only, never a `KotohaSession`, so the
+/// frontend may call it from a worker thread. Concurrent calls serialize on the
+/// engine's model mutex.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_engine_infer_neural(
+    engine: *const KotohaEngine,
+    request_json: *const c_char,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if engine.is_null() || request_json.is_null() {
+            return ptr::null_mut();
+        }
+        let engine = unsafe { &*engine };
+        let Some(neural) = engine.neural.clone() else {
+            return ptr::null_mut();
+        };
+        let request: NeuralRequest = match serde_json::from_str(&c_string_lossy(request_json)) {
+            Ok(request) => request,
+            Err(error) => {
+                warn(format_args!("ignoring malformed neural request ({error})"));
+                return ptr::null_mut();
+            }
+        };
+        if request.reading.is_empty() {
+            return ptr::null_mut();
+        }
+        // The request carries no history state by design; the draft comes from
+        // the dictionary plus the domain vocabulary of the focused application.
+        let domain = AppDomain::from_tag(&request.app_domain);
+        let snapshot = ContextSnapshot {
+            app_domain: domain,
+            left_context: request.context.clone(),
+            dynamic_entries: domain_dynamic_entries(domain),
+            ..ContextSnapshot::default()
+        };
+        let lexicon = ContextLexicon {
+            dict: engine.dict.as_ref(),
+            snapshot: &snapshot,
+        };
+        let mut guard = match neural.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let mut converter = SpeculativeConverter::new(&mut guard, &lexicon, engine.prompt_format)
+            .with_max_rounds(NEURAL_MAX_ROUNDS);
+        match converter.convert(&request.reading, &request.context) {
+            Ok(conversion) if !conversion.surface.trim().is_empty() => {
+                string_or_null(serde_json::to_string(&NeuralResult {
+                    revision: request.revision,
+                    surface: &conversion.surface,
+                }))
+            }
+            Ok(_) => ptr::null_mut(),
+            Err(error) => {
+                warn(format_args!(
+                    "async neural conversion failed ({error}); keeping the lattice result"
+                ));
+                ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Applies a worker result on the UI thread. A stale revision (or a request the
+/// session never prepared) is dropped and the current view returned unchanged,
+/// so the frontend can re-render unconditionally.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_session_apply_neural(
+    session: *mut KotohaSession,
+    revision: u64,
+    surface: *const c_char,
+) -> *mut c_char {
+    guard_ptr(|| {
+        if session.is_null() {
+            return ptr::null_mut();
+        }
+        let session = unsafe { &mut *session };
+        let surface = c_string_lossy(surface);
+        if surface.is_empty() || session.pending_neural.replace(None) != Some(revision) {
+            return string_or_null(view_json(session, false));
+        }
+        session.adopt_neural_surface(revision, surface);
+        string_or_null(view_json(session, false))
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn kotoha_string_free(s: *mut c_char) {
     guard_unit(|| {
         if !s.is_null() {
@@ -997,6 +1238,7 @@ pub unsafe extern "C" fn kotoha_string_free(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use config::{HISTORY_DB_ENV, IN_MEMORY_HISTORY};
     use kotoha_context::{AppDomain, HistoryDb};
     use kotoha_dict::{InputEntry, compile_from_entries};
     use serde_json::Value;
@@ -1567,5 +1809,194 @@ mod tests {
         }
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(blocked);
+    }
+
+    /// A session that believes a model is loaded, so the async split can be
+    /// exercised without a GGUF checkpoint. Only the request/apply handshake is
+    /// under test here; `apply_neural_result` never needs the model.
+    unsafe fn neural_session(engine: *mut KotohaEngine) -> *mut KotohaSession {
+        let session = session_for(engine);
+        unsafe { &mut *session }.neural_available = true;
+        session
+    }
+
+    fn parse_neural_request(ptr: *mut c_char) -> Value {
+        assert!(!ptr.is_null(), "prepare produced a request");
+        let json: Value = unsafe { take_json(ptr) };
+        for key in ["revision", "reading", "context", "app_domain", "rag"] {
+            assert!(json.get(key).is_some(), "request carries {key}");
+        }
+        json
+    }
+
+    #[test]
+    fn async_neural_split_applies_fresh_and_drops_stale_revisions() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+
+        let typed = unsafe { type_text(session, "kyou") };
+        let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+        assert_eq!(converted["mode"], "Selecting");
+        assert_eq!(converted["revision"], typed["revision"].as_u64().unwrap() + 1);
+
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        let revision = request["revision"].as_u64().expect("revision");
+        assert_eq!(request["reading"], "きょう");
+        assert_eq!(request["app_domain"], "general");
+        assert_eq!(request["context"], "");
+
+        // A superseded result must not overwrite the composition.
+        let stale = CString::new("古い結果").unwrap();
+        let view =
+            unsafe { take_json(kotoha_session_apply_neural(session, revision - 1, stale.as_ptr())) };
+        assert_eq!(view["display_text"], "今日", "the stale surface was dropped");
+        assert_eq!(view["revision"], revision);
+
+        // The pending revision is consumed by that attempt, so the matching
+        // result of an earlier request is rejected too.
+        let late = CString::new("遅れた結果").unwrap();
+        let view =
+            unsafe { take_json(kotoha_session_apply_neural(session, revision, late.as_ptr())) };
+        assert_eq!(view["display_text"], "今日");
+
+        // A fresh prepare/apply pair is adopted on preedit, candidate 0 and
+        // commit alike.
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        let revision = request["revision"].as_u64().expect("revision");
+        let surface = CString::new("今日は").unwrap();
+        let view = unsafe {
+            take_json(kotoha_session_apply_neural(session, revision, surface.as_ptr()))
+        };
+        assert_eq!(view["display_text"], "今日は");
+        assert_eq!(preedit_text(&view), "今日は");
+        assert_eq!(view["candidates"][0], "今日は");
+        assert_eq!(focused_candidate(&view), "今日は");
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "今日は");
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn prepare_neural_is_silent_without_a_model_a_reading_or_a_private_focus() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+
+        // No model: nothing to dispatch.
+        let session = session_for(engine);
+        unsafe { type_text(session, "kyou") };
+        assert!(unsafe { kotoha_session_prepare_neural(session) }.is_null());
+        unsafe { kotoha_session_free(session) };
+
+        let session = unsafe { neural_session(engine) };
+        // Direct mode has no reading to verify.
+        assert!(unsafe { kotoha_session_prepare_neural(session) }.is_null());
+
+        // A password field never reaches the worker, even with a model.
+        let app = CString::new("login").unwrap();
+        let left = CString::new("").unwrap();
+        unsafe { kotoha_session_set_context(session, app.as_ptr(), left.as_ptr(), true) };
+        unsafe { type_text(session, "kyou") };
+        assert!(unsafe { kotoha_session_prepare_neural(session) }.is_null());
+
+        // A NULL surface is ignored and the sensitive view is returned as-is.
+        let view = unsafe { take_json(kotoha_session_apply_neural(session, 7, ptr::null())) };
+        assert_eq!(view["is_password_field"], true);
+        assert_eq!(view["display_text"], "");
+        assert!(unsafe { kotoha_session_prepare_neural(ptr::null()) }.is_null());
+        assert!(unsafe { kotoha_session_apply_neural(ptr::null_mut(), 0, ptr::null()) }.is_null());
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn convert_fast_and_escape_keep_the_typed_text() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        unsafe { type_text(session, "kyou") };
+
+        let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+        assert_eq!(converted["mode"], "Selecting");
+        let _ = unsafe { take_json(kotoha_session_next_candidate(session)) };
+
+        // Escape leaves selection for the live preedit; the text survives.
+        let escaped = unsafe { take_json(kotoha_session_escape(session)) };
+        assert_eq!(escaped["mode"], "LiveComposing");
+        assert_eq!(escaped["reading"], "きょう");
+        assert_eq!(escaped["display_text"], "今日");
+        assert!(unsafe { kotoha_session_is_composing(session) });
+
+        // A second Escape cancels the composition.
+        let cancelled = unsafe { take_json(kotoha_session_escape(session)) };
+        assert_eq!(cancelled["mode"], "Direct");
+        assert_eq!(cancelled["display_text"], "");
+        assert!(!unsafe { kotoha_session_is_composing(session) });
+
+        // The replayed session keeps typing normally.
+        let retyped = unsafe { type_text(session, "ame") };
+        assert_eq!(retyped["display_text"], "雨");
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    /// A preview that lands while the user is still composing must not survive
+    /// into selection: the preedit and candidate 0 have to agree again.
+    #[test]
+    fn live_preview_is_retired_when_conversion_starts() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        unsafe { type_text(session, "kyou") };
+
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        let revision = request["revision"].as_u64().expect("revision");
+        assert_eq!(request["reading"], "きょう");
+        let preview = CString::new("今日は").unwrap();
+        let previewed = unsafe {
+            take_json(kotoha_session_apply_neural(session, revision, preview.as_ptr()))
+        };
+        assert_eq!(previewed["mode"], "LiveComposing");
+        assert_eq!(previewed["display_text"], "今日は", "the live preview is shown");
+
+        let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+        assert_eq!(converted["mode"], "Selecting");
+        assert_eq!(
+            converted["display_text"],
+            preedit_text(&converted),
+            "the stale preview was retired"
+        );
+        assert_eq!(converted["display_text"], "今日");
+        assert_eq!(converted["candidates"][0], "今日");
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn default_dict_path_is_always_an_absolute_mozc_dictionary() {
+        let ptr = kotoha_default_dict_path();
+        assert!(!ptr.is_null());
+        let path = unsafe { CString::from_raw(ptr) };
+        let path = path.to_str().expect("utf-8 path");
+        assert!(path.starts_with('/'), "{path} is absolute");
+        assert!(path.ends_with("mozc.kdict"), "{path} names the dictionary");
+        assert!(!unsafe { kotoha_engine_has_neural(ptr::null()) });
     }
 }

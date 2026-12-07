@@ -1,0 +1,10 @@
+{
+  "dict_path": "/usr/share/kotoha/mozc.kdict",
+  "model_path": "~/models/kotoha-lfm2-350m-Q4_K_M.gguf",
+  "prompt_format": "auto",
+  "ngl": 99,
+  "threads": 4,
+  "enable_neural": true,
+  "enable_clipboard_rag": false,
+  "history_db_path": null
+}
