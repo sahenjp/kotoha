@@ -6,6 +6,10 @@ Examples
     --model /path/to/zenz-v3.2-small-Q5_K_M.gguf --ngl 0 --threads 4 \\
     --ajimee-path /path/to/evaluation_items.json --out results/cpu_small.json``
 
+``uv run python -m bench.eval_runner --suite all --backend kotoha_cli \\
+    --binary ../target/release/kotoha-cli --extra-arg=--dict \\
+    --extra-arg=/path/to/mozc.kdict``
+
 The runner loads one backend for the whole run (so model load happens once),
 warms it up, scores every item, then prints an overall line plus a subgroup
 breakdown (``ajimee_no_ctx`` / ``ajimee_with_ctx`` and one row per
@@ -172,6 +176,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         device=args.device,
         binary=args.binary,
         send_metadata=args.send_metadata,
+        extra_args=args.extra_args,
     )
 
     config = {
@@ -249,6 +254,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="path to AJIMEE-Bench evaluation_items.json")
     parser.add_argument("--send-metadata", action="store_true",
                         help="send history/app_domain to the kotoha_cli backend")
+    parser.add_argument("--extra-arg", action="append", default=[], dest="extra_args",
+                        metavar="ARG",
+                        help="extra argument for the kotoha_cli subprocess; repeatable")
     parser.add_argument("--out", default=None, help="write full results JSON here")
     parser.add_argument("--markdown", action="store_true", help="print a markdown result table")
     return parser

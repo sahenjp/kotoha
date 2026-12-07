@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from bench import datasets
 from bench.datasets import (
     CATEGORY_ORDER,
     HARD_SUITE_PATH,
@@ -172,7 +173,11 @@ class TestLoaders:
         with pytest.raises(ValueError):
             load_suite("nope")
 
-    def test_missing_ajimee_path_is_reported(self) -> None:
+    def test_missing_ajimee_path_is_reported(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("AJIMEE_BENCH_PATH", raising=False)
+        monkeypatch.setattr(datasets, "REPO_ROOT", tmp_path)
         with pytest.raises(FileNotFoundError):
             resolve_ajimee_path("/nonexistent/evaluation_items.json")
 

@@ -464,6 +464,7 @@ def create_backend(
     device: str | None = None,
     binary: str | os.PathLike[str] | None = None,
     send_metadata: bool = False,
+    extra_args: Sequence[str] = (),
 ) -> Backend:
     """Construct a backend by CLI name."""
     if name == "llama_zenz":
@@ -473,5 +474,5 @@ def create_backend(
     if name == "kotoha_cli":
         if binary is None:
             raise ValueError("kotoha_cli requires --binary")
-        return KotohaCliBackend(binary, send_metadata=send_metadata)
+        return KotohaCliBackend(binary, extra_args=extra_args, send_metadata=send_metadata)
     raise ValueError(f"unknown backend {name!r}; choose llama_zenz or kotoha_cli")

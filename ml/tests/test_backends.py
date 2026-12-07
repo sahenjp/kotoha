@@ -9,7 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from bench.backends import KotohaCliBackend, find_free_port
+from bench import eval_runner
+from bench.backends import KotohaCliBackend, create_backend, find_free_port
+from bench.datasets import BenchItem, load_kotoha_hard
+from bench.eval_runner import build_parser
 from bench.prompts import (
     CONTEXT_BEGIN,
     INPUT_BEGIN,
@@ -77,12 +80,28 @@ for _line in sys.stdin:
     pass
 """
 
+STUB_RECORD = """\
+import json
+import os
+import sys
+
+with open(os.environ["KOTOHA_ARGV_RECORD"], "w", encoding="utf-8") as handle:
+    json.dump(sys.argv[1:], handle)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    sys.stdout.write(json.dumps({"output": "X" + request["input"]}, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+"""
+
 
 def _make_stub(tmp_path: Path, name: str, body: str) -> Path:
     script = tmp_path / f"{name}.py"
     script.write_text(textwrap.dedent(body), encoding="utf-8")
     wrapper = tmp_path / name
-    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {script}\n", encoding="utf-8")
+    wrapper.write_text(
+        f"#!/bin/sh\nexec {sys.executable} {script} \"$@\"\n", encoding="utf-8"
+    )
     wrapper.chmod(0o755)
     return wrapper
 
@@ -131,6 +150,76 @@ class TestKotohaCliBackend:
             with KotohaCliBackend(garbage_cli) as backend:
                 backend.predict("ア")
         assert "invalid JSON" in str(excinfo.value)
+
+
+class TestExtraArgs:
+    """``--extra-arg`` must reach the spawned kotoha CLI subprocess."""
+
+    def test_repeated_flag_is_collected(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--backend",
+                "kotoha_cli",
+                "--binary",
+                "/nonexistent/kotoha",
+                "--extra-arg=--dict",
+                "--extra-arg=/tmp/mozc.kdict",
+            ]
+        )
+        assert args.extra_args == ["--dict", "/tmp/mozc.kdict"]
+
+    def test_extra_args_reach_the_subprocess(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        record = tmp_path / "argv.json"
+        monkeypatch.setenv("KOTOHA_ARGV_RECORD", str(record))
+        stub = _make_stub(tmp_path, "kotoha-record", STUB_RECORD)
+        with create_backend(
+            "kotoha_cli", binary=stub, extra_args=["--dict", "/tmp/mozc.kdict"]
+        ) as backend:
+            assert backend.predict("ア").text == "Xア"
+        assert json.loads(record.read_text(encoding="utf-8")) == [
+            "convert",
+            "--jsonl",
+            "--dict",
+            "/tmp/mozc.kdict",
+        ]
+
+    def test_runner_forwards_parsed_extra_args(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        record = tmp_path / "argv.json"
+        monkeypatch.setenv("KOTOHA_ARGV_RECORD", str(record))
+        stub = _make_stub(tmp_path, "kotoha-record", STUB_RECORD)
+        item = BenchItem(
+            id="x",
+            context_text="",
+            input="ア",
+            expected_output=("亜",),
+            suite="kotoha_hard",
+        )
+        monkeypatch.setattr(eval_runner, "load_suite", lambda *a, **k: [item])
+        args = build_parser().parse_args(
+            [
+                "--suite",
+                "kotoha_hard",
+                "--backend",
+                "kotoha_cli",
+                "--binary",
+                str(stub),
+                "--warmup",
+                "0",
+                "--extra-arg=--dict",
+                "--extra-arg=/tmp/mozc.kdict",
+            ]
+        )
+        eval_runner.run(args)
+        assert json.loads(record.read_text(encoding="utf-8")) == [
+            "convert",
+            "--jsonl",
+            "--dict",
+            "/tmp/mozc.kdict",
+        ]
 
 
 class TestPortAllocation:
