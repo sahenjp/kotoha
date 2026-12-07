@@ -625,10 +625,137 @@ def test_simpo_batches_match_per_sequence_loss():
     )
     assert stats["steps"] == 1
     assert stats["final_loss"] == pytest.approx(expected_loss.item(), rel=1e-6)
-    assert [len(batch) for batch in model.masks] == [2, 2, 1, 1]
-    assert model.masks[0] == [[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 1]]
-    assert model.masks[1] == [[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]]
+    # Length-bucketed order: pairs are grouped by length and the batch order is
+    # shuffled, so compare the multiset of padded masks rather than positions.
+    assert sorted(len(batch) for batch in model.masks) == [1, 1, 2, 2]
+    assert sorted(model.masks) == sorted([
+        [[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 1]],  # chosen: prompt "ab"/"a"
+        [[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]],  # rejected: "xx"/"y"
+        [[1, 1, 1, 1, 1, 1]],  # chosen: prompt "abc"
+        [[1, 1, 1, 1, 1, 1, 1, 1]],  # rejected: "zzz"
+    ])
     assert not torch.equal(model.head.weight, old_weights)
+
+
+# --------------------------------------------------------------------------
+# Rule 4b: 256-token cap + length-bucketed micro-batches (L4 VRAM budget)
+# --------------------------------------------------------------------------
+
+
+class TestLengthBucketing:
+    def test_truncation_keeps_bos_and_completion(self):
+        tokenizer = FakeTokenizer()
+        encoded = mt.encode_sft_example(
+            tokenizer, "<app:generic><ctx>" + "あ" * 400 + "<in>ヨミ<out>", "読み",
+        )
+        assert len(encoded["input_ids"]) > mt.MAX_SEQ_LEN
+        fitted = mt.truncate_sft_example(encoded)
+        assert len(fitted["input_ids"]) == mt.MAX_SEQ_LEN
+        assert fitted["input_ids"][0] == 1  # BOS survives left trimming
+        assert fitted["input_ids"][-3:] == encoded["input_ids"][-3:]  # completion + EOS
+        assert fitted["labels"][fitted["prompt_len"]:] == encoded["labels"][encoded["prompt_len"]:]
+        assert fitted["labels"][:fitted["prompt_len"]] == [-100] * fitted["prompt_len"]
+
+    def test_short_example_is_untouched(self):
+        tokenizer = FakeTokenizer()
+        encoded = mt.encode_sft_example(tokenizer, "<app:generic><ctx><in>ヨミ<out>", "読み")
+        assert mt.truncate_sft_example(encoded)["input_ids"] == encoded["input_ids"]
+
+    def test_completion_over_budget_is_dropped(self):
+        tokenizer = FakeTokenizer()
+        encoded = mt.encode_sft_example(tokenizer, "", "あ" * 300)
+        assert mt.truncate_sft_example(encoded) is None
+
+    def test_micro_batches_are_contiguous_in_length_order(self):
+        tokenizer = FakeTokenizer()
+        records = [
+            {"prompt": "a" * n, "completion": "b"} for n in (200, 10, 100, 50, 250, 20)
+        ]
+        micro_batches, skipped = mt.build_length_bucketed_micro_batches(
+            records, tokenizer, 2,
+        )
+        assert skipped == 0
+        assert len(micro_batches) == 3
+        assert sorted(index for batch in micro_batches for index in batch) == list(range(6))
+        lengths = [
+            sum(mt._sft_lengths(tokenizer, row["prompt"], row["completion"]))
+            for row in records
+        ]
+        ranking = sorted(range(len(records)), key=lambda index: lengths[index])
+        position = {index: rank for rank, index in enumerate(ranking)}
+        for batch in micro_batches:  # micro-batches are shuffled, membership is bucketed
+            ranks = sorted(position[index] for index in batch)
+            assert ranks == list(range(ranks[0], ranks[0] + len(batch)))
+        for batch in micro_batches:  # padding stays within one bucket's length spread
+            assert max(lengths[index] for index in batch) - min(
+                lengths[index] for index in batch
+            ) <= 60
+
+    def test_outlier_examples_are_skipped(self):
+        tokenizer = FakeTokenizer()
+        records = [
+            {"prompt": "a", "completion": "b"},
+            {"prompt": "a", "completion": "c" * 300},
+        ]
+        micro_batches, skipped = mt.build_length_bucketed_micro_batches(records, tokenizer, 4)
+        assert skipped == 1
+        assert micro_batches == [[0]]
+
+    def test_simpo_pairs_over_budget_are_dropped(self):
+        tokenizer = FakeTokenizer()
+        records = [
+            {"prompt": "a", "chosen": "b", "rejected": "cc"},
+            {"prompt": "a", "chosen": "b", "rejected": "c" * 300},
+        ]
+        micro_batches, skipped = mt.build_length_bucketed_pair_batches(records, tokenizer, 4)
+        assert skipped == 1
+        assert micro_batches == [[0]]
+
+
+def test_sft_stage_caps_seq_len_and_disables_kv_cache():
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+
+    class TinyLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(40000, 4)  # FakeTokenizer uses ord(ch)
+            self.head = torch.nn.Linear(4, 40000)
+            self.config = SimpleNamespace(use_cache=True)
+            self.shapes: list[tuple[int, ...]] = []
+            self.checkpointing: dict | None = None
+
+        def gradient_checkpointing_enable(self, **kwargs):
+            self.checkpointing = kwargs
+
+        def forward(self, *, input_ids, attention_mask, labels, use_cache):
+            assert use_cache is False
+            self.shapes.append(tuple(input_ids.shape))
+            hidden = self.embed(input_ids) * attention_mask.unsqueeze(-1)
+            logits = self.head(hidden.cumsum(dim=1))
+            loss = torch.nn.functional.cross_entropy(
+                logits.view(-1, logits.size(-1)), labels.view(-1), ignore_index=-100,
+            )
+            return SimpleNamespace(loss=loss, logits=logits)
+
+    model = TinyLM()
+    records = [
+        {"prompt": "<app:generic><ctx>" + "あ" * 400 + "<in>ヨミ<out>", "completion": "読み"},
+        {"prompt": "<app:generic><ctx><in>ヨミ<out>", "completion": "読み"},
+        {"prompt": "<app:generic><ctx>", "completion": "い" * 300},  # outlier, dropped
+    ]
+    stats = mt._train_sft_stage(
+        model, FakeTokenizer(), records, stage_name="stage1",
+        lr_start=1e-3, lr_end=1e-4, batch_size=2, grad_accum=1,
+        warmup_ratio=0.03, deadline=time.time() + 60, torch=torch,
+    )
+    assert model.config.use_cache is False
+    assert model.checkpointing == {"gradient_checkpointing_kwargs": {"use_reentrant": False}}
+    assert max(shape[-1] for shape in model.shapes) <= mt.MAX_SEQ_LEN
+    assert stats["rows"] == 3
+    assert stats["trainable_rows"] == 2
+    assert stats["max_seq_len"] == mt.MAX_SEQ_LEN
+    assert stats["steps"] == 1
 
 
 # --------------------------------------------------------------------------
@@ -760,3 +887,16 @@ class TestPresets:
         assert smoke["stage2_count"] == 600
         assert smoke["stage3_rows"] == 300
         assert smoke["timeout"] == 1200
+
+    def test_micro_batches_keep_effective_batch_sizes(self):
+        """L4-safe micro-batches, unchanged effective batches (128 / 128 / 32)."""
+        for name, preset in mt.PRESETS.items():
+            assert preset["stage1_batch"] == 16, name
+            assert preset["stage1_grad_accum"] == 8, name
+            assert preset["stage2_batch"] == 16, name
+            assert preset["stage2_grad_accum"] == 8, name
+            assert preset["stage3_batch"] == 4, name
+            assert preset["stage3_grad_accum"] == 8, name
+            assert preset["stage1_batch"] * preset["stage1_grad_accum"] == 128, name
+            assert preset["stage2_batch"] * preset["stage2_grad_accum"] == 128, name
+            assert preset["stage3_batch"] * preset["stage3_grad_accum"] == 32, name

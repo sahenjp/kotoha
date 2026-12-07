@@ -74,6 +74,8 @@ __all__ = [
     "BASE_MODEL",
     "PRESETS",
     "CHUNK_SIZE",
+    "MAX_SEQ_LEN",
+    "LENGTH_BUCKET_SIZE",
     "hira_to_kata",
     "normalize_text",
     "resolve_ajimee_path",
@@ -83,6 +85,9 @@ __all__ = [
     "build_stage2_synthetic",
     "build_stage3_records",
     "encode_sft_example",
+    "truncate_sft_example",
+    "build_length_bucketed_micro_batches",
+    "build_length_bucketed_pair_batches",
     "cosine_lr_lambda",
     "consume_artifact_stream",
     "load_stage3_pairs",
@@ -103,6 +108,15 @@ _KATA_TO_HIRA = {kata: hira for hira, kata in _HIRA_TO_KATA.items()}
 
 #: Chunk size for the ``.remote_gen()`` artifact stream (16 MB, in [8, 16] MB).
 CHUNK_SIZE = 16 * 1024 * 1024
+
+#: Hard cap on a training sequence (left context is trimmed, completion is kept).
+#: ``batch=64`` * ``64,400``-token vocabulary logits needed >22 GB at 512 tokens;
+#: 256 tokens with micro-batch 16 fits comfortably under 6 GB on an L4.
+MAX_SEQ_LEN = 256
+
+#: Rows per length-bucketing group; sorting inside a group removes padding waste
+#: without needing a full-dataset sort of 400k examples.
+LENGTH_BUCKET_SIZE = 2048
 
 ML_ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = ML_ROOT.parent
@@ -247,19 +261,19 @@ PRESETS: dict[str, dict[str, Any]] = {
         "stage1_corpus_mix": 0.75,
         "stage1_lr_start": 5e-5,
         "stage1_lr_end": 5e-6,
-        "stage1_batch": 64,
-        "stage1_grad_accum": 2,
+        "stage1_batch": 16,
+        "stage1_grad_accum": 8,
         "stage2_count": 600,
         "stage2_replay": 0,
         "stage2_lr_start": 2e-5,
         "stage2_lr_end": 2e-6,
-        "stage2_batch": 64,
-        "stage2_grad_accum": 2,
+        "stage2_batch": 16,
+        "stage2_grad_accum": 8,
         "stage3_rows": 300,
         "stage3_lr_start": 5e-6,
         "stage3_lr_end": 5e-7,
-        "stage3_batch": 8,
-        "stage3_grad_accum": 4,
+        "stage3_batch": 4,
+        "stage3_grad_accum": 8,
         "warmup_ratio": 0.03,
         "simpo_beta": 2.0,
         "simpo_gamma": 0.5,
@@ -277,19 +291,19 @@ PRESETS: dict[str, dict[str, Any]] = {
         "stage1_corpus_mix": 0.75,
         "stage1_lr_start": 5e-5,
         "stage1_lr_end": 5e-6,
-        "stage1_batch": 64,
-        "stage1_grad_accum": 2,
+        "stage1_batch": 16,
+        "stage1_grad_accum": 8,
         "stage2_count": 40_000,
         "stage2_replay": 20_000,
         "stage2_lr_start": 2e-5,
         "stage2_lr_end": 2e-6,
-        "stage2_batch": 64,
-        "stage2_grad_accum": 2,
+        "stage2_batch": 16,
+        "stage2_grad_accum": 8,
         "stage3_rows": 18_000,
         "stage3_lr_start": 5e-6,
         "stage3_lr_end": 5e-7,
-        "stage3_batch": 8,
-        "stage3_grad_accum": 4,
+        "stage3_batch": 4,
+        "stage3_grad_accum": 8,
         "warmup_ratio": 0.03,
         "simpo_beta": 2.0,
         "simpo_gamma": 0.5,
@@ -706,6 +720,131 @@ def encode_sft_example(tokenizer: Any, prompt: str, target: str) -> dict[str, li
     input_ids = prompt_ids + target_ids + [int(eos_token_id)]
     labels = [-100] * len(prompt_ids) + target_ids + [int(eos_token_id)]
     return {"input_ids": input_ids, "labels": labels, "prompt_len": len(prompt_ids)}
+
+
+def _sft_lengths(tokenizer: Any, prompt: str, completion: str) -> tuple[int, int]:
+    """Token length of the prompt (with BOS) and of the labelled completion."""
+    prompt_len = len(tokenizer(prompt, add_special_tokens=True)["input_ids"])
+    completion_len = len(tokenizer(completion, add_special_tokens=False)["input_ids"]) + 1
+    return prompt_len, completion_len
+
+
+def _fits_completion(completion_len: int, max_seq_len: int = MAX_SEQ_LEN) -> bool:
+    """True when truncation can keep the whole completion: ``1 + completion`` fits."""
+    return completion_len < max_seq_len
+
+
+def truncate_sft_example(
+    encoded: dict[str, list[int]], max_seq_len: int = MAX_SEQ_LEN,
+) -> dict[str, list[int]] | None:
+    """Trim left context so the example fits ``max_seq_len``, keeping the completion.
+
+    BOS (index 0) is preserved and prompt tokens are dropped from the left, so
+    the labelled completion and its EOS always survive intact. Returns ``None``
+    when the completion alone exceeds the budget (an outlier to skip).
+    """
+    if len(encoded["input_ids"]) <= max_seq_len:
+        return encoded
+    prompt_len = int(encoded["prompt_len"])
+    keep_prompt = max_seq_len - (len(encoded["input_ids"]) - prompt_len)
+    if keep_prompt < 1:
+        return None
+    dropped = prompt_len - keep_prompt
+    return {
+        "input_ids": encoded["input_ids"][:1] + encoded["input_ids"][1 + dropped:],
+        "labels": [-100] * keep_prompt + encoded["labels"][prompt_len:],
+        "prompt_len": keep_prompt,
+    }
+
+
+def _bucket_micro_batches(
+    lengths: Sequence[int | None],
+    batch_size: int,
+    *,
+    bucket_size: int = LENGTH_BUCKET_SIZE,
+    seed: int = 0xB0A7,
+) -> list[list[int]]:
+    """Sort by length inside ``bucket_size`` groups, slice, then shuffle the batches.
+
+    ``lengths[i] is None`` marks a dropped outlier. Sorting collapses padding
+    waste (every micro-batch pads to its own longest member only) and shuffling
+    the resulting batches keeps gradient noise comparable to a random order.
+    """
+    rng = random.Random(seed)
+    micro_batches: list[list[int]] = []
+    for start in range(0, len(lengths), bucket_size):
+        measured = [
+            (length, start + offset)
+            for offset, length in enumerate(lengths[start:start + bucket_size])
+            if length is not None
+        ]
+        measured.sort()
+        group = [
+            [index for _, index in measured[i:i + batch_size]]
+            for i in range(0, len(measured), batch_size)
+        ]
+        rng.shuffle(group)
+        micro_batches.extend(group)
+    return micro_batches
+
+
+def build_length_bucketed_micro_batches(
+    records: Sequence[dict[str, Any]],
+    tokenizer: Any,
+    batch_size: int,
+    *,
+    max_seq_len: int = MAX_SEQ_LEN,
+    bucket_size: int = LENGTH_BUCKET_SIZE,
+    seed: int = 0xB0A7,
+) -> tuple[list[list[int]], int]:
+    """Length-bucketed SFT micro-batches as lists of record indices.
+
+    Examples whose completion cannot fit ``max_seq_len`` are skipped; every
+    other example is measured at its truncated length. Returns the micro-batches
+    plus the number of skipped outliers.
+    """
+    lengths: list[int | None] = []
+    for record in records:
+        prompt_len, completion_len = _sft_lengths(
+            tokenizer, record["prompt"], record["completion"],
+        )
+        lengths.append(
+            min(prompt_len + completion_len, max_seq_len)
+            if _fits_completion(completion_len, max_seq_len) else None
+        )
+    micro_batches = _bucket_micro_batches(
+        lengths, batch_size, bucket_size=bucket_size, seed=seed,
+    )
+    return micro_batches, sum(1 for length in lengths if length is None)
+
+
+def build_length_bucketed_pair_batches(
+    records: Sequence[dict[str, Any]],
+    tokenizer: Any,
+    batch_size: int,
+    *,
+    max_seq_len: int = MAX_SEQ_LEN,
+    bucket_size: int = LENGTH_BUCKET_SIZE,
+    seed: int = 0xB0A7,
+) -> tuple[list[list[int]], int]:
+    """Length-bucketed SimPO micro-batches; pairs over ``max_seq_len`` are dropped."""
+    lengths: list[int | None] = []
+    for record in records:
+        prompt_len, chosen_len = _sft_lengths(
+            tokenizer, record["prompt"], record["chosen"],
+        )
+        _, rejected_len = _sft_lengths(tokenizer, record["prompt"], record["rejected"])
+        if not (
+            _fits_completion(chosen_len, max_seq_len)
+            and _fits_completion(rejected_len, max_seq_len)
+        ):
+            lengths.append(None)
+            continue
+        lengths.append(min(prompt_len + max(chosen_len, rejected_len), max_seq_len))
+    micro_batches = _bucket_micro_batches(
+        lengths, batch_size, bucket_size=bucket_size, seed=seed,
+    )
+    return micro_batches, sum(1 for length in lengths if length is None)
 
 
 def cosine_lr_lambda(
@@ -1169,6 +1308,23 @@ def _collate_sft(
     }
 
 
+def _prep_model_for_training(model: Any) -> None:
+    """Drop the KV cache and enable activation checkpointing for a tight L4 budget."""
+    config = getattr(model, "config", None)
+    if config is not None:
+        config.use_cache = False
+    enable = getattr(model, "gradient_checkpointing_enable", None)
+    if enable is None:
+        return
+    try:
+        enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    except Exception:
+        try:
+            enable()
+        except Exception as exc:  # model without checkpointing support
+            _log(f"gradient checkpointing unavailable: {exc}")
+
+
 def _train_sft_stage(
     model: Any,
     tokenizer: Any,
@@ -1182,11 +1338,17 @@ def _train_sft_stage(
     warmup_ratio: float,
     deadline: float,
     torch: Any,
+    max_seq_len: int = MAX_SEQ_LEN,
 ) -> dict[str, Any]:
-    """Full-parameter BF16 causal-LM SFT with cosine LR + clipping 1.0."""
+    """Full-parameter BF16 causal-LM SFT with cosine LR + clipping 1.0.
+
+    Micro-batches are length-bucketed and capped at ``max_seq_len`` so padding
+    and logits stay small enough for a 22 GB L4 at ``batch_size=16``.
+    """
     from torch.optim.lr_scheduler import LambdaLR
 
     model.train()
+    _prep_model_for_training(model)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=lr_start, betas=(0.9, 0.95),
         weight_decay=0.01, fused=True,
@@ -1194,9 +1356,12 @@ def _train_sft_stage(
     rng = random.Random(0xC0FFEE)
     order = list(range(len(records)))
     rng.shuffle(order)
-    micro_batches = [
-        order[i:i + batch_size] for i in range(0, len(order), batch_size)
-    ]
+    ordered = [records[index] for index in order]
+    micro_batches, skipped = build_length_bucketed_micro_batches(
+        ordered, tokenizer, batch_size, max_seq_len=max_seq_len, seed=rng.randrange(2**31),
+    )
+    if skipped:
+        _log(f"{stage_name}: skipped {skipped} rows over {max_seq_len} tokens")
     total_steps = max(1, (len(micro_batches) + grad_accum - 1) // grad_accum)
     warmup_steps = max(1, int(total_steps * warmup_ratio))
     scheduler = LambdaLR(
@@ -1213,9 +1378,20 @@ def _train_sft_stage(
     for index, micro in enumerate(micro_batches):
         _ensure_budget(deadline, f"{stage_name} step {step + 1}/{total_steps}")
         examples = [
-            encode_sft_example(tokenizer, records[j]["prompt"], records[j]["completion"])
-            for j in micro
+            encoded
+            for encoded in (
+                truncate_sft_example(
+                    encode_sft_example(
+                        tokenizer, ordered[j]["prompt"], ordered[j]["completion"],
+                    ),
+                    max_seq_len,
+                )
+                for j in micro
+            )
+            if encoded is not None
         ]
+        if not examples:
+            continue
         batch = _collate_sft(examples, pad_id, torch, device)
         loss = model(**batch, use_cache=False).loss
         (loss / grad_accum).backward()
@@ -1231,12 +1407,18 @@ def _train_sft_stage(
                     f"{stage_name}: step {step}/{total_steps} "
                     f"loss={loss_sum / max(1, step):.4f}"
                 )
-    return {
+    stats = {
         "rows": len(records),
+        "trainable_rows": len(records) - skipped,
         "steps": step,
         "final_loss": loss_sum / max(1, step),
         "seconds": round(time.time() - started, 1),
+        "max_seq_len": max_seq_len,
     }
+    # Release VRAM so stage 1 -> 2 -> 3 never fragments the allocator.
+    del optimizer, scheduler
+    torch.cuda.empty_cache()
+    return stats
 
 
 def _mean_completion_logprobs(
@@ -1276,18 +1458,26 @@ def _train_simpo_stage(
     gamma: float,
     sft_anchor: float,
     torch: Any,
+    max_seq_len: int = MAX_SEQ_LEN,
 ) -> dict[str, Any]:
-    """Length-normalized SimPO + ``sft_anchor * NLL(chosen)`` (all differentiable)."""
+    """Length-normalized SimPO + ``sft_anchor * NLL(chosen)`` (all differentiable).
+
+    Pairs longer than ``max_seq_len`` are dropped (both sides must fit) and the
+    remainder is length-bucketed, so Stage 3 fits well under 8 GB of VRAM.
+    """
     import torch.nn.functional as F
 
     model.train()
+    _prep_model_for_training(model)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=lr_start, betas=(0.9, 0.95),
         weight_decay=0.01, fused=True,
     )
-    micro_batches = [
-        records[i:i + batch_size] for i in range(0, len(records), batch_size)
-    ]
+    micro_batches, skipped = build_length_bucketed_pair_batches(
+        records, tokenizer, batch_size, max_seq_len=max_seq_len, seed=0x51A9,
+    )
+    if skipped:
+        _log(f"stage3: dropped {skipped} pairs over {max_seq_len} tokens")
     total_steps = max(1, (len(micro_batches) + grad_accum - 1) // grad_accum)
     warmup_steps = max(1, int(total_steps * warmup_ratio))
     from torch.optim.lr_scheduler import LambdaLR
@@ -1305,16 +1495,31 @@ def _train_simpo_stage(
     optimizer.zero_grad(set_to_none=True)
     for index, micro in enumerate(micro_batches):
         _ensure_budget(deadline, f"stage3 step {step + 1}/{total_steps}")
-        chosen_examples = [
-            encode_sft_example(tokenizer, record["prompt"], record["chosen"])
-            for record in micro
+        pairs = [
+            (chosen, rejected)
+            for chosen, rejected in (
+                (
+                    truncate_sft_example(
+                        encode_sft_example(tokenizer, record["prompt"], record["chosen"]),
+                        max_seq_len,
+                    ),
+                    truncate_sft_example(
+                        encode_sft_example(tokenizer, record["prompt"], record["rejected"]),
+                        max_seq_len,
+                    ),
+                )
+                for record in (records[j] for j in micro)
+            )
+            if chosen is not None and rejected is not None
         ]
-        rejected_examples = [
-            encode_sft_example(tokenizer, record["prompt"], record["rejected"])
-            for record in micro
-        ]
-        chosen_lp = _mean_completion_logprobs(model, chosen_examples, pad_id, torch, device)
-        rejected_lp = _mean_completion_logprobs(model, rejected_examples, pad_id, torch, device)
+        if not pairs:
+            continue
+        chosen_lp = _mean_completion_logprobs(
+            model, [chosen for chosen, _ in pairs], pad_id, torch, device,
+        )
+        rejected_lp = _mean_completion_logprobs(
+            model, [rejected for _, rejected in pairs], pad_id, torch, device,
+        )
         simpo = -F.logsigmoid(beta * (chosen_lp - rejected_lp) - gamma)
         loss = (simpo - sft_anchor * chosen_lp).sum()
         (loss / grad_accum).backward()
@@ -1327,15 +1532,20 @@ def _train_simpo_stage(
             step += 1
             if step % 20 == 0 or step == total_steps:
                 _log(f"stage3: step {step}/{total_steps} loss={loss_sum / max(1, step):.4f}")
-    return {
+    stats = {
         "rows": len(records),
+        "trainable_rows": len(records) - skipped,
         "steps": step,
         "final_loss": loss_sum / max(1, step),
         "seconds": round(time.time() - started, 1),
         "beta": beta,
         "gamma": gamma,
         "sft_anchor": sft_anchor,
+        "max_seq_len": max_seq_len,
     }
+    del optimizer, scheduler
+    torch.cuda.empty_cache()
+    return stats
 
 
 def _export_gguf(model_dir: Path, workdir: Path) -> dict[str, Path]:
@@ -1544,6 +1754,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "tag": tag,
         "out_dir": args.out_dir,
         "base_model": BASE_MODEL,
+        "max_seq_len": MAX_SEQ_LEN,
+        "length_bucket_size": LENGTH_BUCKET_SIZE,
         "timeout": preset["timeout"],
         "stage1": {
             "streamed": preset["stage1_streamed"],
