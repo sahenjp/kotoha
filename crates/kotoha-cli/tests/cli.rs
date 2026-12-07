@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kotoha_context::{AppDomain, HistoryDb};
+use serde_json::json;
+
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_kotoha-cli")
 }
@@ -158,6 +161,125 @@ fn convert_single_shot_and_nbest_print_candidates() {
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     assert!(stdout.contains("今日"), "stdout: {stdout}");
     assert!(stdout.contains("cost="), "stdout: {stdout}");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn convert_jsonl_nbest_emits_ranked_surfaces_with_compatible_top1() {
+    let (root, kdict) = compile_fixture();
+    let requests = "{\"input\":\"ショウショウ\"}\nbad json\n{\"input\":\"\"}\n";
+    let batch = run_jsonl(&kdict, &["--nbest", "4"], requests);
+    let single = run_jsonl(&kdict, &["--nbest", "1"], requests);
+    assert_eq!(batch.len(), 3);
+    assert_eq!(single[0], json!({"output": "省省"}));
+    assert_eq!(batch[0]["output"], single[0]["output"]);
+    let candidates = batch[0]["candidates"]
+        .as_array()
+        .expect("array of surfaces");
+    assert_eq!(candidates.len(), 4);
+    assert_eq!(candidates[0], batch[0]["output"]);
+    for surface in ["省省", "省賞", "賞省", "賞賞"] {
+        assert!(candidates.contains(&json!(surface)), "missing {surface}");
+    }
+    assert_eq!(batch[1]["output"], "");
+    assert!(batch[1]["error"].is_string());
+    assert_eq!(batch[2], json!({"output": "", "candidates": []}));
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn convert_accepts_prompt_format_values_and_rejects_unknown_formats() {
+    let (root, kdict) = compile_fixture();
+    for format in ["auto", "zenz-v3", "kotoha-v1"] {
+        assert_eq!(
+            run_jsonl(
+                &kdict,
+                &["--prompt-format", format],
+                "{\"input\":\"キョウ\"}\n"
+            ),
+            [json!({"output": "今日"})]
+        );
+    }
+    let invalid = Command::new(binary())
+        .args(["convert", "--dict"])
+        .arg(&kdict)
+        .args(["--prompt-format", "unknown", "きょう"])
+        .output()
+        .expect("run convert");
+    assert_eq!(invalid.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(stderr.contains("auto, zenz-v3, kotoha-v1"), "{stderr}");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn import_mozkey_persists_accepted_rows_as_corrections() {
+    let root = test_dir("import-mozkey");
+    let tsv = root.join("history.tsv");
+    let sqlite = root.join("history.sqlite3");
+    fs::write(
+        &tsv,
+        concat!(
+            "  # Mozkey history\n",
+            "\n",
+            "v2\taccepted\tカナエ\tnoun\t佳苗\tmanual\r\n",
+            "v2\taccepted\tアライ\tnoun\t荒井\n",
+            "v2\trejected\tカナエ\tnoun\t香苗\tguard\n",
+            "v2\tblocked\tカナエ\tnoun\t叶え\n",
+            "accepted\tナカノ\tunused\t中野\tmanual\n",
+            "accepted\tミキ\tunused\t三木\n",
+            "rejected\tミキ\tunused\t美紀\n",
+            "blocked\tミキ\tunused\t幹\tguard\n",
+            "ヤマダ\t山田\n",
+            "テ\\tス\\nト\tA\\tB\\rC\\nD\\\\n\\q\\\n",
+            "\t空の読み\n",
+            "カラ\t\\n\\t\n",
+            "malformed\n",
+        ),
+    )
+    .expect("write mozkey dump");
+    let output = Command::new(binary())
+        .args(["import-mozkey", "--input"])
+        .arg(&tsv)
+        .arg("--history-db")
+        .arg(&sqlite)
+        .output()
+        .expect("run import-mozkey");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).expect("summary JSON");
+    assert_eq!(summary, json!({"imported": 6, "skipped": 9}));
+
+    let db = HistoryDb::open(&sqlite).expect("reopen history database");
+    assert_eq!(db.entry_count().expect("entry count"), 6);
+    for (reading, surface) in [
+        ("かなえ", "佳苗"),
+        ("あらい", "荒井"),
+        ("なかの", "中野"),
+        ("みき", "三木"),
+        ("やまだ", "山田"),
+        ("て\tす\nと", "A\tB\rC\nD\\n\\q\\"),
+    ] {
+        let hits = db
+            .query_for_reading(reading, "", AppDomain::General, 4)
+            .expect("history lookup");
+        assert_eq!(hits.matches.len(), 1, "{reading}");
+        assert_eq!(hits.matches[0].surface, surface);
+        assert_eq!(
+            db.correction_count(reading, surface)
+                .expect("correction count"),
+            1
+        );
+        assert_eq!(
+            db.correction_events(reading, surface)
+                .expect("correction events"),
+            1
+        );
+    }
+    drop(db);
     fs::remove_dir_all(root).expect("cleanup");
 }
 

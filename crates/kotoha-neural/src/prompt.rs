@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use kotoha_core::hira_to_kata;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,6 +35,20 @@ impl<'a> PromptInput<'a> {
 }
 
 impl PromptFormat {
+    pub fn detect_from_path(path: &Path) -> Self {
+        let filename = path.file_name().unwrap_or_default().to_ascii_lowercase();
+        let filename = filename.to_string_lossy();
+        if filename.contains("kotoha") || filename.contains("lfm2") {
+            Self::KotohaV1
+        } else {
+            Self::ZenzV3
+        }
+    }
+
+    pub fn adds_bos(self) -> bool {
+        matches!(self, Self::KotohaV1)
+    }
+
     pub fn render(&self, input: PromptInput<'_>) -> String {
         match self {
             Self::ZenzV3 => {
@@ -64,7 +80,29 @@ impl PromptFormat {
     pub fn stop_strings(&self) -> &'static [&'static str] {
         match self {
             Self::ZenzV3 => &["\u{EE00}", "\u{EE01}", "\u{EE02}", "\n", "</s>"],
-            Self::KotohaV1 => &["\n", "</s>"],
+            Self::KotohaV1 => &[
+                "<|end_of_text|>",
+                "<|im_end|>",
+                "\n",
+                "<app:",
+                "<ctx>",
+                "<in>",
+                "<out>",
+            ],
+        }
+    }
+
+    pub(crate) fn truncate_at_stop(self, text: &mut String) -> bool {
+        if let Some(index) = self
+            .stop_strings()
+            .iter()
+            .filter_map(|stop| text.find(stop))
+            .min()
+        {
+            text.truncate(index);
+            true
+        } else {
+            false
         }
     }
 }
@@ -127,5 +165,51 @@ mod tests {
             PromptFormat::ZenzV3.stop_strings(),
             ["\u{EE00}", "\u{EE01}", "\u{EE02}", "\n", "</s>"]
         );
+    }
+
+    #[test]
+    fn kotoha_stop_strings_cover_special_tokens_newline_and_prompt_markers() {
+        let format = PromptFormat::KotohaV1;
+        assert_eq!(
+            format.stop_strings(),
+            [
+                "<|end_of_text|>",
+                "<|im_end|>",
+                "\n",
+                "<app:",
+                "<ctx>",
+                "<in>",
+                "<out>"
+            ]
+        );
+        for stop in format.stop_strings() {
+            let mut output = format!("<春>です{stop}次\n");
+            assert!(format.truncate_at_stop(&mut output));
+            assert_eq!(output, "<春>です");
+        }
+        let mut partial = "<春>です<ct".to_owned();
+        assert!(!format.truncate_at_stop(&mut partial));
+    }
+
+    #[test]
+    fn only_kotoha_prompts_add_bos() {
+        assert!(PromptFormat::KotohaV1.adds_bos());
+        assert!(!PromptFormat::ZenzV3.adds_bos());
+    }
+
+    #[test]
+    fn detects_format_from_the_case_insensitive_filename() {
+        for file in ["models/KOTOHA-350M.gguf", "models/LfM2-350M.gguf"] {
+            assert_eq!(
+                PromptFormat::detect_from_path(Path::new(file)),
+                PromptFormat::KotohaV1
+            );
+        }
+        for file in ["kotoha/zenz-v3.gguf", "lfm2/model.gguf", ""] {
+            assert_eq!(
+                PromptFormat::detect_from_path(Path::new(file)),
+                PromptFormat::ZenzV3
+            );
+        }
     }
 }

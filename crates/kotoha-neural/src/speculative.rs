@@ -44,17 +44,26 @@ impl<'a> SpeculativeConverter<'a> {
     }
 
     pub fn convert(&mut self, reading: &str, context: &str) -> Result<SpeculativeConversion> {
-        let started = Instant::now();
-        let prompt = self
-            .prompt_format
-            .render(PromptInput::new(reading, context));
-        let prompt_tokens = self.engine.tokenize(&prompt)?;
-        let stop_tokens = self
-            .engine
-            .stop_tokens_for_strings(self.prompt_format.stop_strings())?;
-        let completion_budget = completion_budget(reading);
+        self.convert_with_metadata(
+            PromptInput::new(reading, context),
+            self.prompt_format,
+            &ConvertOptions::default(),
+        )
+    }
 
-        let mut prefix_constraint: Option<String> = None;
+    pub fn convert_with_metadata(
+        &mut self,
+        input: PromptInput<'_>,
+        format: PromptFormat,
+        options: &ConvertOptions<'_>,
+    ) -> Result<SpeculativeConversion> {
+        let started = Instant::now();
+        let prompt_tokens = self.engine.tokenize_prompt(input, format)?;
+        let stop_tokens = self.engine.stop_tokens_for_prompt(format)?;
+        let completion_budget = completion_budget(input.reading);
+        let kotoha = format == PromptFormat::KotohaV1;
+
+        let mut prefix_constraint = options.prefix_constraint.map(str::to_owned);
         let mut verify_calls = 0_usize;
         let mut total_evaluated_tokens = 0_usize;
         let mut max_cached_prefix_tokens = 0_usize;
@@ -64,21 +73,21 @@ impl<'a> SpeculativeConverter<'a> {
             rounds = round + 1;
             let paths = Lattice::new().convert_nbest(
                 self.lexicon,
-                reading,
+                input.reading,
                 1,
                 ConvertOptions {
                     prefix_constraint: prefix_constraint.as_deref(),
-                    max_nbest: 1,
-                    ..ConvertOptions::default()
+                    ..options.clone()
                 },
             );
 
-            let Some(draft) = paths.first() else {
+            let Some(draft) = paths.first().filter(|draft| !draft.surface.is_empty()) else {
                 let surface = self.neural_completion(
                     &prompt_tokens,
                     prefix_constraint.as_deref().unwrap_or_default(),
                     completion_budget,
                     &stop_tokens,
+                    format,
                 )?;
                 return Ok(SpeculativeConversion {
                     surface,
@@ -92,28 +101,12 @@ impl<'a> SpeculativeConverter<'a> {
                 });
             };
 
-            if draft.surface.is_empty() {
-                let surface = self.neural_completion(
-                    &prompt_tokens,
-                    prefix_constraint.as_deref().unwrap_or_default(),
-                    completion_budget,
-                    &stop_tokens,
-                )?;
-                return Ok(SpeculativeConversion {
-                    surface,
-                    rounds,
-                    verify_calls,
-                    used_oov_fallback: true,
-                    exhausted_rounds: false,
-                    total_evaluated_tokens,
-                    max_cached_prefix_tokens,
-                    latency: started.elapsed(),
-                });
+            let mut draft_tokens =
+                self.engine
+                    .tokenize_with_options(&draft.surface, false, true)?;
+            if kotoha {
+                draft_tokens.truncate(completion_budget);
             }
-
-            let draft_tokens = self
-                .engine
-                .tokenize_with_options(&draft.surface, false, true)?;
             let verified = self
                 .engine
                 .verify_draft(&prompt_tokens, &draft_tokens, &stop_tokens)?;
@@ -122,36 +115,28 @@ impl<'a> SpeculativeConverter<'a> {
             max_cached_prefix_tokens =
                 max_cached_prefix_tokens.max(verified.cached_prefix_tokens.max(0) as usize);
 
-            if verified.matched_all && verified.eos_after_draft {
-                return Ok(SpeculativeConversion {
-                    surface: draft.surface.clone(),
-                    rounds,
-                    verify_calls,
-                    used_oov_fallback: false,
-                    exhausted_rounds: false,
-                    total_evaluated_tokens,
-                    max_cached_prefix_tokens,
-                    latency: started.elapsed(),
-                });
-            }
-
             let accepted_token_count = if verified.matched_all {
                 draft_tokens.len()
             } else {
                 verified.mismatch_idx.max(0) as usize
             };
-            let accepted_text = if accepted_token_count == draft_tokens.len() {
+            let mut accepted_text = if !kotoha && accepted_token_count == draft_tokens.len() {
                 draft.surface.clone()
             } else {
                 self.engine
-                    .detokenize(&draft_tokens[..accepted_token_count.min(draft_tokens.len())])?
+                    .detokenize(&draft_tokens[..accepted_token_count])?
             };
 
-            if is_terminal_token(
-                verified.correction_token,
-                &stop_tokens,
-                self.engine.eos_token(),
-            ) {
+            if (kotoha
+                && (format.truncate_at_stop(&mut accepted_text)
+                    || accepted_token_count == completion_budget))
+                || (verified.matched_all && verified.eos_after_draft)
+                || is_terminal_token(
+                    verified.correction_token,
+                    &stop_tokens,
+                    self.engine.eos_token(),
+                )
+            {
                 return Ok(SpeculativeConversion {
                     surface: accepted_text,
                     rounds,
@@ -164,15 +149,51 @@ impl<'a> SpeculativeConverter<'a> {
                 });
             }
 
-            let correction_text = self.engine.detokenize(&[verified.correction_token])?;
-            let mut next_prefix = accepted_text;
-            next_prefix.push_str(&correction_text);
+            let next_prefix = if kotoha {
+                let mut accepted_tokens = draft_tokens[..accepted_token_count].to_vec();
+                accepted_tokens.push(verified.correction_token);
+                let mut text = self.engine.detokenize(&accepted_tokens)?;
+                let stopped = format.truncate_at_stop(&mut text)
+                    || accepted_tokens.len() == completion_budget;
+                // A token can end mid-character, or be impossible to recover
+                // by re-tokenizing its text. Continue from the verified IDs.
+                let needs_token_prefix = !stopped
+                    && self.engine.tokenize_with_options(&text, false, true)? != accepted_tokens;
+                if stopped || needs_token_prefix {
+                    let surface = if needs_token_prefix {
+                        self.complete_tokens(
+                            &prompt_tokens,
+                            accepted_tokens,
+                            completion_budget,
+                            &stop_tokens,
+                            format,
+                        )?
+                    } else {
+                        text
+                    };
+                    return Ok(SpeculativeConversion {
+                        surface,
+                        rounds,
+                        verify_calls,
+                        used_oov_fallback: needs_token_prefix,
+                        exhausted_rounds: false,
+                        total_evaluated_tokens,
+                        max_cached_prefix_tokens,
+                        latency: started.elapsed(),
+                    });
+                }
+                text
+            } else {
+                accepted_text.push_str(&self.engine.detokenize(&[verified.correction_token])?);
+                accepted_text
+            };
             if prefix_constraint.as_deref() == Some(next_prefix.as_str()) {
                 let surface = self.neural_completion(
                     &prompt_tokens,
                     &next_prefix,
                     completion_budget,
                     &stop_tokens,
+                    format,
                 )?;
                 return Ok(SpeculativeConversion {
                     surface,
@@ -189,8 +210,13 @@ impl<'a> SpeculativeConverter<'a> {
         }
 
         let prefix = prefix_constraint.unwrap_or_default();
-        let surface =
-            self.neural_completion(&prompt_tokens, &prefix, completion_budget, &stop_tokens)?;
+        let surface = self.neural_completion(
+            &prompt_tokens,
+            &prefix,
+            completion_budget,
+            &stop_tokens,
+            format,
+        )?;
         Ok(SpeculativeConversion {
             surface,
             rounds,
@@ -209,12 +235,22 @@ impl<'a> SpeculativeConverter<'a> {
         prefix: &str,
         max_new_tokens: usize,
         stop_tokens: &[i32],
+        format: PromptFormat,
     ) -> Result<String> {
         let prefix_tokens = if prefix.is_empty() {
             Vec::new()
         } else {
             self.engine.tokenize_with_options(prefix, false, true)?
         };
+        if format == PromptFormat::KotohaV1 {
+            return self.complete_tokens(
+                prompt_tokens,
+                prefix_tokens,
+                max_new_tokens,
+                stop_tokens,
+                format,
+            );
+        }
         let mut seed = prompt_tokens.to_vec();
         seed.extend_from_slice(&prefix_tokens);
         let generated = self
@@ -222,6 +258,25 @@ impl<'a> SpeculativeConverter<'a> {
             .generate_greedy(&seed, max_new_tokens, stop_tokens)?;
         let mut surface = prefix.to_string();
         surface.push_str(&self.engine.detokenize(&generated)?);
+        Ok(surface)
+    }
+
+    fn complete_tokens(
+        &mut self,
+        prompt_tokens: &[i32],
+        mut prefix_tokens: Vec<i32>,
+        budget: usize,
+        stop_tokens: &[i32],
+        format: PromptFormat,
+    ) -> Result<String> {
+        let remaining = budget.saturating_sub(prefix_tokens.len());
+        if remaining > 0 {
+            let mut seed = prompt_tokens.to_vec();
+            seed.extend_from_slice(&prefix_tokens);
+            prefix_tokens.extend(self.engine.generate_greedy(&seed, remaining, stop_tokens)?);
+        }
+        let mut surface = self.engine.detokenize(&prefix_tokens)?;
+        format.truncate_at_stop(&mut surface);
         Ok(surface)
     }
 }

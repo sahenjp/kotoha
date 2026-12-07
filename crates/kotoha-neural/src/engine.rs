@@ -2,6 +2,7 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
 use crate::ffi;
+use crate::prompt::{PromptFormat, PromptInput};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NeuralError {
@@ -113,6 +114,18 @@ impl LlamaEngine {
         self.tokenize_with_options(text, self.config.add_special, self.config.parse_special)
     }
 
+    pub fn tokenize_prompt(
+        &self,
+        input: PromptInput<'_>,
+        format: PromptFormat,
+    ) -> Result<Vec<i32>> {
+        self.tokenize_with_options(
+            &format.render(input),
+            format.adds_bos(),
+            self.config.parse_special,
+        )
+    }
+
     pub fn tokenize_with_options(
         &self,
         text: &str,
@@ -209,6 +222,28 @@ impl LlamaEngine {
             out.push(eos);
         }
         Ok(out)
+    }
+
+    pub(crate) fn stop_tokens_for_prompt(&self, format: PromptFormat) -> Result<Vec<i32>> {
+        if format == PromptFormat::ZenzV3 {
+            return self.stop_tokens_for_strings(format.stop_strings());
+        }
+
+        // Markers like <app: can span several tokens. Stopping on just one
+        // constituent token would also terminate valid text containing it.
+        let mut tokens = Vec::new();
+        for stop in format.stop_strings() {
+            if let [token] = self.tokenize_with_options(stop, false, true)?.as_slice()
+                && !tokens.contains(token)
+            {
+                tokens.push(*token);
+            }
+        }
+        let eos = self.eos_token();
+        if eos >= 0 && !tokens.contains(&eos) {
+            tokens.push(eos);
+        }
+        Ok(tokens)
     }
 
     pub fn verify_draft(

@@ -1,12 +1,12 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use kotoha_core::kata_to_hira;
+use kotoha_core::{ConvertOptions, DynamicEntry, HistoryBoosts, kata_to_hira};
 use kotoha_dict::CompiledDict;
 use kotoha_neural::speculative::completion_budget;
 use kotoha_neural::{
-    CompiledDictLexicon, LatticeRescorer, LlamaEngine, LlamaEngineConfig, NeuralError, PromptFormat,
-    PromptInput, SpeculativeConverter,
+    CompiledDictLexicon, LatticeRescorer, LlamaEngine, LlamaEngineConfig, NeuralError,
+    PromptFormat, PromptInput, SpeculativeConverter,
 };
 
 const MAX_ROUNDS: usize = 4;
@@ -40,11 +40,7 @@ fn engine_config(model: PathBuf) -> LlamaEngineConfig {
     }
 }
 
-fn greedy_convert(
-    model: PathBuf,
-    reading: &str,
-    context: &str,
-) -> (String, Duration) {
+fn greedy_convert(model: PathBuf, reading: &str, context: &str) -> (String, Duration) {
     let mut engine = LlamaEngine::new(engine_config(model)).expect("open llama model");
     let prompt = PromptFormat::ZenzV3.render(PromptInput::new(reading, context));
     let prompt_tokens = engine.tokenize(&prompt).expect("tokenize prompt");
@@ -185,7 +181,9 @@ fn real_llama_preserves_cache_after_oversized_inputs() {
     let prompt = PromptFormat::ZenzV3.render(PromptInput::new("きょうはいいてんきです", ""));
     let normal = engine.tokenize(&prompt).expect("tokenize normal prompt");
     assert!(normal.len() > 2);
-    let warm = engine.verify_draft(&normal, &[], &[]).expect("warm KV cache");
+    let warm = engine
+        .verify_draft(&normal, &[], &[])
+        .expect("warm KV cache");
 
     // Diverge early so premature trimming would discard most of the warm prefix.
     let different_token = i32::from(normal[1] == 0);
@@ -224,24 +222,91 @@ fn real_llama_preserves_cache_after_oversized_inputs() {
 }
 
 #[test]
-fn real_llama_rescores_with_lfm2_hybrid_memory() {
-    let models = Path::new("/home/sahen/Projects/IME/data/models");
-    let name = "LFM2-350M-Q4_K_M.gguf";
-    let model = [models.join(name), models.join("gguf").join(name)]
-        .into_iter()
-        .find(|model| model.is_file());
+fn real_llama_converts_and_rescores_kotoha_prompts_with_lfm2_hybrid_memory() {
     let dict = dict_path();
-    let Some(model) = model.filter(|_| dict.is_file()) else {
-        eprintln!("SKIP real_llama_rescores_with_lfm2_hybrid_memory: missing model or dictionary");
+    let model = std::env::var_os("KOTOHA_TEST_LFM2")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let models = dict.with_file_name("models");
+            let name = "LFM2-350M-Q4_K_M.gguf";
+            [models.join(name), models.join("gguf").join(name)]
+                .into_iter()
+                .find(|model| model.is_file())
+        });
+    let Some(model) = model.filter(|model| model.is_file() && dict.is_file()) else {
+        eprintln!(
+            "SKIP KotohaV1 LFM2 runtime: missing model or dictionary (set KOTOHA_TEST_LFM2/KOTOHA_TEST_KDICT)"
+        );
         return;
     };
 
+    let format = PromptFormat::detect_from_path(&model);
+    assert_eq!(format, PromptFormat::KotohaV1);
     let mut engine = LlamaEngine::new(engine_config(model)).expect("open LFM2 model");
     let dict = CompiledDict::open(&dict).expect("open compiled dictionary");
     let lexicon = CompiledDictLexicon(&dict);
-    let mut rescorer = LatticeRescorer::new(&mut engine, &lexicon, PromptFormat::ZenzV3);
+    let input = PromptInput::new("きょうはいいてんきです", "昨日は雨だった。")
+        .with_metadata("chat", "きょう=今日");
+    let tokens = engine
+        .tokenize_prompt(input, format)
+        .expect("tokenize Kotoha prompt");
+    let without_bos = engine
+        .tokenize(&format.render(input))
+        .expect("tokenize without BOS");
+    assert_eq!(tokens[0], 1);
+    assert_eq!(tokens[1..], without_bos);
+    assert_eq!(
+        engine.detokenize(&tokens).expect("read Kotoha prompt"),
+        format.render(input)
+    );
+
+    let mut stops = vec![engine.eos_token()];
+    for stop in format.stop_strings() {
+        if let [token] = engine
+            .tokenize(stop)
+            .expect("tokenize stop marker")
+            .as_slice()
+        {
+            stops.push(*token);
+        }
+    }
+    let greedy = engine
+        .generate_greedy(&tokens, completion_budget(input.reading), &stops)
+        .expect("Kotoha greedy generation");
+    let greedy = engine
+        .detokenize(&greedy)
+        .expect("detokenize greedy output");
+    let end = format
+        .stop_strings()
+        .iter()
+        .filter_map(|stop| greedy.find(stop))
+        .min()
+        .unwrap_or(greedy.len());
+
+    let boosts = HistoryBoosts::from([(
+        (input.reading.to_owned(), "今日も快晴です".to_owned()),
+        -500,
+    )]);
+    let options = ConvertOptions {
+        history_boosts: Some(&boosts),
+        dynamic_entries: vec![DynamicEntry {
+            reading: input.reading.to_owned(),
+            surface: "今日も快晴です".to_owned(),
+            lid: 0,
+            rid: 0,
+            cost: -2_000,
+        }],
+        ..ConvertOptions::default()
+    };
+    let conversion = SpeculativeConverter::new(&mut engine, &lexicon, format)
+        .convert_with_metadata(input, format, &options)
+        .expect("speculative Kotoha conversion");
+    assert!(conversion.verify_calls > 0);
+    assert_eq!(conversion.surface, greedy[..end]);
+
+    let mut rescorer = LatticeRescorer::new(&mut engine, &lexicon, format);
     let result = rescorer
-        .rescore("きょうはいいてんきです", "", 3)
+        .rescore_with_metadata(input, format, 3, &options)
         .expect("rescore three candidates with LFM2");
     assert_eq!(result.candidates.len(), 3);
     assert!(
@@ -249,5 +314,12 @@ fn real_llama_rescores_with_lfm2_hybrid_memory() {
             .candidates
             .iter()
             .all(|candidate| candidate.neural_logprob.is_finite())
+    );
+    assert!(
+        result
+            .candidates
+            .iter()
+            .any(|candidate| candidate.surface == "今日も快晴です"
+                && candidate.lattice_cost == -2500)
     );
 }

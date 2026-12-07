@@ -1,4 +1,5 @@
 mod hybrid;
+mod mozkey;
 
 use std::error::Error;
 use std::io::{BufRead, BufWriter, Write, stdin, stdout};
@@ -8,12 +9,13 @@ use std::time::Instant;
 use clap::{Parser, Subcommand, ValueEnum};
 use hybrid::{ContextHints, HistoryPair, VerifiedSpan};
 use kotoha_core::{
-    ConvertOptions, HistoryBoosts, Lattice, Lexicon, LatticePath, LiveSession, kata_to_hira,
+    ConvertOptions, HistoryBoosts, Lattice, LatticePath, Lexicon, LiveSession, kata_to_hira,
     segment_path,
 };
 use kotoha_dict::{CompiledDict, compile_mozc_dir};
 use kotoha_neural::{
-    LatticeRescorer, LlamaEngine, LlamaEngineConfig, PromptFormat, SpeculativeConverter,
+    LatticeRescorer, LlamaEngine, LlamaEngineConfig, PromptFormat, PromptInput,
+    SpeculativeConverter,
 };
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +84,23 @@ impl ConvertMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PromptFormatArg {
+    Auto,
+    ZenzV3,
+    KotohaV1,
+}
+
+impl PromptFormatArg {
+    fn resolve(self, model: Option<&Path>) -> PromptFormat {
+        match self {
+            Self::Auto => model.map_or(PromptFormat::default(), PromptFormat::detect_from_path),
+            Self::ZenzV3 => PromptFormat::ZenzV3,
+            Self::KotohaV1 => PromptFormat::KotohaV1,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Compile a Mozc OSS dictionary directory into a zero-copy .kdict file.
@@ -113,6 +132,9 @@ enum Commands {
         /// GGUF model for the neural stage; omit for pure Rust-Mozc conversion.
         #[arg(long)]
         model: Option<PathBuf>,
+        /// Neural prompt format. Auto infers it from the model filename.
+        #[arg(long, value_enum, default_value = "auto")]
+        prompt_format: PromptFormatArg,
         /// Conversion stage; defaults to `speculative` with `--model`, else `lattice`.
         #[arg(long, value_enum)]
         mode: Option<ConvertMode>,
@@ -133,6 +155,13 @@ enum Commands {
         use_context: bool,
         #[arg(value_name = "READING")]
         reading: Option<String>,
+    },
+    /// Import accepted Mozkey history from a TSV file.
+    ImportMozkey {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        history_db: PathBuf,
     },
     /// Demonstrate per-keystroke live conversion for a romaji input.
     Live {
@@ -168,6 +197,8 @@ struct JsonlRequest {
 struct JsonlResponse {
     output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    candidates: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
@@ -182,6 +213,7 @@ struct ConversionRequest<'a> {
 #[derive(Debug, Clone)]
 struct PipelineOptions {
     mode: ConvertMode,
+    prompt_format: PromptFormat,
     nbest: usize,
     prefix: Option<String>,
     use_history: bool,
@@ -235,7 +267,10 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Resolves the context tiers, or `None` without `--use-context`.
-    fn hints(&self, request: &ConversionRequest<'_>) -> Result<Option<ContextHints>, Box<dyn Error>> {
+    fn hints(
+        &self,
+        request: &ConversionRequest<'_>,
+    ) -> Result<Option<ContextHints>, Box<dyn Error>> {
         if !self.options.use_context {
             return Ok(None);
         }
@@ -253,14 +288,17 @@ impl<'a> Pipeline<'a> {
         request: &ConversionRequest<'_>,
         hints: Option<&ContextHints>,
     ) -> Option<HistoryBoosts> {
-        let mut boosts =
-            self.options
-                .use_history
-                .then(|| make_boosts(request.history, self.options.history_boost));
+        let mut boosts = self
+            .options
+            .use_history
+            .then(|| make_boosts(request.history, self.options.history_boost));
         if let Some(hints) = hints.filter(|hints| !hints.history_boosts.is_empty()) {
-            boosts
-                .get_or_insert_with(HistoryBoosts::new)
-                .extend(hints.history_boosts.iter().map(|(key, boost)| (key.clone(), *boost)));
+            boosts.get_or_insert_with(HistoryBoosts::new).extend(
+                hints
+                    .history_boosts
+                    .iter()
+                    .map(|(key, boost)| (key.clone(), *boost)),
+            );
         }
         boosts
     }
@@ -303,12 +341,29 @@ impl<'a> Pipeline<'a> {
         if self.options.mode == ConvertMode::Lattice {
             return Ok(self
                 .lattice_paths(request, 1)?
-                .first()
-                .map_or_else(String::new, |path| path.surface.clone()));
+                .into_iter()
+                .next()
+                .map_or_else(String::new, |path| path.surface));
         }
 
         let hints = self.hints(request)?;
-        let spans = hints.as_ref().map_or(&[][..], |hints| hints.spans.as_slice());
+        let format = self.options.prompt_format;
+        let boosts = if format == PromptFormat::KotohaV1 && hints.is_none() {
+            self.boosts(request, None)
+        } else {
+            None
+        };
+        let options = ConvertOptions {
+            prefix_constraint: self.options.prefix.as_deref(),
+            history_boosts: hints
+                .as_ref()
+                .map(|hints| &hints.history_boosts)
+                .or(boosts.as_ref()),
+            dynamic_entries: hints
+                .as_ref()
+                .map_or_else(Vec::new, |hints| hints.dynamic_entries.clone()),
+            ..ConvertOptions::default()
+        };
         let lexicon = self.lexicon;
         let engine = self
             .engine
@@ -317,26 +372,94 @@ impl<'a> Pipeline<'a> {
         match self.options.mode {
             ConvertMode::Lattice => unreachable!("lattice mode already converted"),
             ConvertMode::Speculative => {
-                let mut converter =
-                    SpeculativeConverter::new(engine, lexicon, PromptFormat::ZenzV3)
-                        .with_max_rounds(self.options.max_rounds);
-                convert_with_spans(&normalized, request.context, spans, |reading, context| {
-                    Ok(converter.convert(reading, context)?.surface)
-                })
+                let mut converter = SpeculativeConverter::new(engine, lexicon, format)
+                    .with_max_rounds(self.options.max_rounds);
+                convert_neural(
+                    format,
+                    &normalized,
+                    request,
+                    hints.as_ref(),
+                    &options,
+                    |input, options| {
+                        Ok(converter
+                            .convert_with_metadata(input, format, options)?
+                            .surface)
+                    },
+                )
             }
             ConvertMode::Rescore => {
-                let mut rescorer = LatticeRescorer::new(engine, lexicon, PromptFormat::ZenzV3);
-                convert_with_spans(&normalized, request.context, spans, |reading, context| {
-                    let result = rescorer.rescore(reading, context, self.options.top_k)?;
-                    Ok(result
-                        .candidates
-                        .into_iter()
-                        .next()
-                        .map_or_else(String::new, |candidate| candidate.surface))
-                })
+                let mut rescorer = LatticeRescorer::new(engine, lexicon, format);
+                convert_neural(
+                    format,
+                    &normalized,
+                    request,
+                    hints.as_ref(),
+                    &options,
+                    |input, options| {
+                        let result = rescorer.rescore_with_metadata(
+                            input,
+                            format,
+                            self.options.top_k,
+                            options,
+                        )?;
+                        Ok(result
+                            .candidates
+                            .into_iter()
+                            .next()
+                            .map_or_else(String::new, |candidate| candidate.surface))
+                    },
+                )
             }
         }
     }
+
+    fn convert_jsonl_request(
+        &mut self,
+        request: &ConversionRequest<'_>,
+    ) -> Result<JsonlResponse, Box<dyn Error>> {
+        let (output, candidates) = if self.mode() == ConvertMode::Lattice && self.options.nbest > 1
+        {
+            let candidates: Vec<_> = self
+                .lattice_paths(request, self.options.nbest)?
+                .into_iter()
+                .map(|path| path.surface)
+                .collect();
+            (
+                candidates.first().cloned().unwrap_or_default(),
+                Some(candidates),
+            )
+        } else {
+            (self.convert(request)?, None)
+        };
+        Ok(JsonlResponse {
+            output,
+            candidates,
+            error: None,
+        })
+    }
+}
+
+fn convert_neural(
+    format: PromptFormat,
+    reading: &str,
+    request: &ConversionRequest<'_>,
+    hints: Option<&ContextHints>,
+    options: &ConvertOptions<'_>,
+    mut convert: impl FnMut(PromptInput<'_>, &ConvertOptions<'_>) -> Result<String, Box<dyn Error>>,
+) -> Result<String, Box<dyn Error>> {
+    if format == PromptFormat::KotohaV1 {
+        let mut input = PromptInput::new(reading, request.context);
+        if let Some(hints) = hints {
+            input = input.with_metadata(request.app_domain, &hints.rag_context);
+        }
+        return convert(input, options);
+    }
+
+    let spans = hints.map_or(&[][..], |hints| hints.spans.as_slice());
+    let defaults = ConvertOptions::default();
+    convert_with_spans(reading, request.context, spans, |reading, context| {
+        convert(PromptInput::new(reading, context), &defaults)
+    })
 }
 
 /// Uses the committed surfaces verbatim and sends the intervening segments to
@@ -401,6 +524,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             use_history,
             history_boost,
             model,
+            prompt_format,
             mode,
             ngl,
             threads,
@@ -418,6 +542,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 &dict,
                 PipelineOptions {
                     mode,
+                    prompt_format: prompt_format.resolve(model.as_deref()),
                     nbest,
                     prefix,
                     use_history,
@@ -432,6 +557,13 @@ fn run() -> Result<(), Box<dyn Error>> {
                 jsonl,
                 reading.as_deref(),
             )
+        }
+        Commands::ImportMozkey { input, history_db } => {
+            println!(
+                "{}",
+                serde_json::to_string(&mozkey::import(&input, &history_db)?)?
+            );
+            Ok(())
         }
         Commands::Live { dict, romaji } => live_command(&dict, &romaji),
     }
@@ -546,31 +678,22 @@ fn convert_jsonl(pipeline: &mut Pipeline<'_>) -> Result<(), Box<dyn Error>> {
         if line.trim().is_empty() {
             continue;
         }
-        let response_text = match serde_json::from_str::<JsonlRequest>(&line) {
-            Ok(request) => {
-                let conversion = pipeline.convert(&ConversionRequest {
+        let response = serde_json::from_str::<JsonlRequest>(&line)
+            .map_err(|error| Box::new(error) as Box<dyn Error>)
+            .and_then(|request| {
+                pipeline.convert_jsonl_request(&ConversionRequest {
                     reading: &request.input,
                     context: &request.context,
                     history: &request.history,
                     app_domain: &request.app_domain,
-                });
-                match conversion {
-                    Ok(text) => serde_json::to_string(&JsonlResponse {
-                        output: text,
-                        error: None,
-                    })?,
-                    Err(error) => serde_json::to_string(&JsonlResponse {
-                        output: String::new(),
-                        error: Some(error.to_string()),
-                    })?,
-                }
-            }
-            Err(error) => serde_json::to_string(&JsonlResponse {
+                })
+            })
+            .unwrap_or_else(|error| JsonlResponse {
                 output: String::new(),
+                candidates: None,
                 error: Some(error.to_string()),
-            })?,
-        };
-        output.write_all(response_text.as_bytes())?;
+            });
+        serde_json::to_writer(&mut output, &response)?;
         output.write_all(b"\n")?;
         output.flush()?;
     }
@@ -629,7 +752,10 @@ mod tests {
 
     #[test]
     fn composed_left_context_appends_emitted_text_only_when_present() {
-        assert_eq!(composed_left_context("お世話になった", ""), "お世話になった");
+        assert_eq!(
+            composed_left_context("お世話になった", ""),
+            "お世話になった"
+        );
         assert_eq!(
             composed_left_context("お世話になった", "佳苗"),
             "お世話になった佳苗"
@@ -685,5 +811,90 @@ mod tests {
         assert!(!ConvertMode::Lattice.is_neural());
         assert!(ConvertMode::Speculative.is_neural());
         assert!(ConvertMode::Rescore.is_neural());
+    }
+
+    #[test]
+    fn automatic_prompt_format_uses_model_name_and_explicit_format_overrides_it() {
+        let kotoha = Some(Path::new("Kotoha-LFM2-350M.gguf"));
+        let zenz = Some(Path::new("zenz-v3.gguf"));
+        assert_eq!(
+            PromptFormatArg::Auto.resolve(kotoha),
+            PromptFormat::KotohaV1
+        );
+        assert_eq!(PromptFormatArg::Auto.resolve(zenz), PromptFormat::ZenzV3);
+        assert_eq!(PromptFormatArg::Auto.resolve(None), PromptFormat::ZenzV3);
+        assert_eq!(
+            PromptFormatArg::ZenzV3.resolve(kotoha),
+            PromptFormat::ZenzV3
+        );
+        assert_eq!(
+            PromptFormatArg::KotohaV1.resolve(zenz),
+            PromptFormat::KotohaV1
+        );
+    }
+
+    #[test]
+    fn kotoha_receives_the_whole_reading_with_guarded_history_and_domain() {
+        let history = [
+            HistoryPair {
+                reading: "カナエ".into(),
+                surface: "佳苗".into(),
+            },
+            HistoryPair {
+                reading: "アライ".into(),
+                surface: "荒井".into(),
+            },
+            HistoryPair {
+                reading: "ナカノ".into(),
+                surface: "中野".into(),
+            },
+        ];
+        let request = ConversionRequest {
+            reading: "かなえさんとなかのさんがふくをあらいます",
+            context: "先ほどは",
+            history: &history,
+            app_domain: "chat",
+        };
+        let hints = ContextHints::resolve(
+            request.reading,
+            request.context,
+            request.app_domain,
+            &history,
+        )
+        .expect("resolve");
+        assert_eq!(hints.spans.len(), 2);
+        let options = ConvertOptions {
+            dynamic_entries: hints.dynamic_entries.clone(),
+            history_boosts: Some(&hints.history_boosts),
+            ..ConvertOptions::default()
+        };
+        let mut calls = 0;
+        let output = convert_neural(
+            PromptFormat::KotohaV1,
+            request.reading,
+            &request,
+            Some(&hints),
+            &options,
+            |input, draft_options| {
+                calls += 1;
+                assert_eq!(
+                    input,
+                    PromptInput::new(request.reading, "先ほどは")
+                        .with_metadata("chat", "なかの=中野; かなえ=佳苗")
+                );
+                assert_eq!(draft_options.dynamic_entries, options.dynamic_entries);
+                assert_eq!(draft_options.history_boosts, options.history_boosts);
+                assert!(
+                    draft_options
+                        .dynamic_entries
+                        .iter()
+                        .all(|entry| entry.surface != "荒井")
+                );
+                Ok("model output".to_owned())
+            },
+        )
+        .expect("convert");
+        assert_eq!(calls, 1);
+        assert_eq!(output, "model output");
     }
 }

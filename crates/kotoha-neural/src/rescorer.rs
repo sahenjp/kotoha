@@ -49,20 +49,25 @@ impl<'a> LatticeRescorer<'a> {
     }
 
     pub fn rescore(&mut self, reading: &str, context: &str, top_k: usize) -> Result<RescoreResult> {
-        let started = Instant::now();
-        let prompt = self
-            .prompt_format
-            .render(PromptInput::new(reading, context));
-        let prompt_tokens = self.engine.tokenize(&prompt)?;
-        let paths = Lattice::new().convert_nbest(
-            self.lexicon,
-            reading,
+        self.rescore_with_metadata(
+            PromptInput::new(reading, context),
+            self.prompt_format,
             top_k,
-            ConvertOptions {
-                max_nbest: top_k.max(1),
-                ..ConvertOptions::default()
-            },
-        );
+            &ConvertOptions::default(),
+        )
+    }
+
+    pub fn rescore_with_metadata(
+        &mut self,
+        input: PromptInput<'_>,
+        format: PromptFormat,
+        top_k: usize,
+        options: &ConvertOptions<'_>,
+    ) -> Result<RescoreResult> {
+        let started = Instant::now();
+        let prompt_tokens = self.engine.tokenize_prompt(input, format)?;
+        let paths =
+            Lattice::new().convert_nbest(self.lexicon, input.reading, top_k, options.clone());
 
         let mut best_cost_by_surface: HashMap<String, i64> = HashMap::new();
         for path in paths {

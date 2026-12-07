@@ -1,21 +1,8 @@
 //! Multi-tier context resolution for the hybrid conversion pipeline.
 //!
-//! The Rust-Mozc lattice and `libllama` verifier know nothing about the user;
-//! this module is the only place where personal history and the active
-//! application domain enter a conversion.
-//!
-//! Two rules keep the neural stage from undoing what the user taught:
-//!
-//! 1. **Verified spans are authoritative.** A history pair the interference
-//!    guard accepted — `カナエ -> 佳苗` inside `かなえさんに`, but not inside
-//!    `ゆめをかなえる` — is remembered as a byte range of the reading together
-//!    with its surface. The pipeline renders those ranges from history and asks
-//!    the model for everything else, so the model can never overwrite them.
-//! 2. **Suppressed matches never reach the model.** `zenz-v3` was not trained
-//!    on `<app:domain>` or `<ctx_rag>` markers, and it happily rewrites a
-//!    proper noun back to the dictionary homophone. A suppressed match
-//!    therefore produces no span, no dynamic entry and no prompt change: the
-//!    speculative run stays byte-identical to a cold one.
+//! Accepted history shapes the lattice and populates the KotohaV1 prompt.
+//! For ZenzV3 the pipeline renders accepted spans directly and asks the model
+//! to convert the intervening text. The interference guard applies to both.
 
 use kotoha_context::history::classify_match;
 use kotoha_context::{AppDomain, ContextError, HistoryDb, HistoryMatch, domain_dynamic_entries};
@@ -54,6 +41,8 @@ pub struct ContextHints {
     pub history_boosts: HistoryBoosts,
     /// Accepted history spans, sorted by position and non-overlapping.
     pub spans: Vec<VerifiedSpan>,
+    /// Ranked history pairs for the KotohaV1 prompt.
+    pub rag_context: String,
 }
 
 impl ContextHints {
@@ -87,6 +76,12 @@ impl ContextHints {
         }
         let hits = db.query_for_reading(&target, left_context, domain, HINT_LIMIT)?;
         let spans = verified_spans(&target, &hits.matches);
+        let rag_context = hits
+            .rag_hints
+            .iter()
+            .map(|hit| format!("{}={}", hit.reading, hit.surface))
+            .collect::<Vec<_>>()
+            .join("; ");
         let mut dynamic_entries = domain_dynamic_entries(domain);
         for entry in hits.dynamic_entries {
             match dynamic_entries.iter_mut().find(|existing| {
@@ -104,6 +99,7 @@ impl ContextHints {
             dynamic_entries,
             history_boosts: hits.history_boosts,
             spans,
+            rag_context,
         })
     }
 }
@@ -249,7 +245,8 @@ mod tests {
     fn empty_history_and_empty_reading_stay_cold() {
         let hints = ContextHints::resolve("", "", "chat", &[]).expect("resolve");
         assert!(hints.spans.is_empty());
-        let hints = ContextHints::resolve("かなえ", "", "chat", &[pair("", "佳苗")]).expect("resolve");
+        let hints =
+            ContextHints::resolve("かなえ", "", "chat", &[pair("", "佳苗")]).expect("resolve");
         assert!(hints.spans.is_empty());
     }
 }

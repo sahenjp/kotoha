@@ -399,7 +399,8 @@ int32_t kotoha_llama_verify_draft(
                 return -50;
             }
             const int32_t prediction = argmax_token(logits, n_vocab);
-            if (prediction != draft[static_cast<size_t>(j)]) {
+            if (prediction != draft[static_cast<size_t>(j)] ||
+                is_stop_token(ctx, prediction, stop_tokens, n_stop)) {
                 matched_all = false;
                 mismatch_idx = j;
                 correction_token = prediction;
