@@ -132,7 +132,7 @@ cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
 ```json
 {
   "dict_path": "/usr/share/kotoha/mozc.kdict",
-  "model_path": "~/models/kotoha-lfm2-350m-Q4_K_M.gguf",
+  "model_path": "~/models/kotoha-lfm2-350m-v1-Q4_K_M.gguf",
   "prompt_format": "auto",
   "ngl": 99,
   "threads": 4,
@@ -157,16 +157,21 @@ A leading `~` is expanded against `$HOME`. Environment variables override the
 file, which is convenient for one-off runs:
 
 ```sh
-KOTOHA_MODEL_PATH=~/models/kotoha-lfm2-350m-Q4_K_M.gguf fcitx5 -rd
+KOTOHA_MODEL_PATH=~/models/kotoha-lfm2-350m-v1-Q4_K_M.gguf fcitx5 -rd
 ```
 
 Available overrides: `KOTOHA_CONFIG_PATH`, `KOTOHA_DICT_PATH`,
 `KOTOHA_MODEL_PATH`, `KOTOHA_NGL`, `KOTOHA_THREADS`, `KOTOHA_HISTORY_DB`,
 `KOTOHA_CLIPBOARD_RAG`.
 
-The model runs on a background thread: the lattice conversion stays instant, the
-verifier's preview replaces candidate 0 when it is still current, and a stale
-preview is dropped. Without a model, Kotoha is a plain Rust-Mozc IME.
+With `prompt_format` set to `auto`, `kotoha-lfm2-350m-v1-Q4_K_M.gguf` uses the
+Kotoha V1 prompt. The alternative `zenz-v3-medium-ultra-Q8_0.gguf` uses the
+Zenz V3 prompt.
+
+The addon loads the GGUF once at startup. After startup, inference runs
+asynchronously on a background thread while the lattice supplies the immediate
+conversion. The verifier's preview replaces candidate 0 if its request is still
+current. Without a usable model, the lattice handles conversion on its own.
 
 ## 7. Migrate Mozkey feedback
 
@@ -174,14 +179,11 @@ Mozkey/Mozc learning data lives in `mozkey-ibg` feedback files next to the
 profile. Import it so words you already taught the IME keep winning:
 
 ```sh
-kotoha-cli import-mozkey --help     # confirm the subcommand exists in your build
-kotoha-cli import-mozkey --mozkey-dir ~/.config/mozkey --db ~/.local/share/kotoha/history.db
+kotoha-cli import-mozkey --input ~/.config/mozkey-ibg/zenz_feedback.tsv --history-db ~/.local/share/kotoha/history.db
 ```
 
-The history database is a local SQLite file with the same reading/surface pairs
-the lattice boosts. If your `kotoha-cli` build does not ship `import-mozkey` yet,
-nothing is lost: Kotoha learns from every candidate correction you make, so the
-same pairs accumulate as you use it.
+The history database is a local SQLite file. The lattice boosts the imported
+reading and surface pairs alongside corrections made in Kotoha.
 
 ## 8. Verify the install
 
@@ -195,9 +197,6 @@ kotoha-cli convert --dict /usr/share/kotoha/mozc.kdict きょう
 # Fcitx5 sees the addon after a restart.
 fcitx5 -rd && fcitx5-remote -o
 ```
-
-Because the neural stage is asynchronous, a missing or broken model never blocks
-typing: it only means candidate 0 stays the lattice result.
 
 ## 9. Privacy and data locations
 
@@ -219,8 +218,8 @@ Kotoha is local-only: no network calls, no telemetry, no cloud model.
 | `[Kotoha: dictionary failed to load]` | the file exists but is not a valid `.kdict`; recompile it |
 | Kotoha missing from `fcitx5-configtool` | `/usr/lib/fcitx5/kotoha.so` not installed, or Fcitx5 not restarted |
 | No candidate window | only produced in selection mode: press `Space`/`Henkan` after typing |
-| Slow first conversion | the GGUF model is still loading; check the Fcitx5 log with `fcitx5 -rd --verbose` |
-| Model ignored | `enable_neural` is false, `model_path` is not a GGUF file, or the extension does not match `prompt_format` |
+| Slow addon startup | the addon is loading the GGUF; check the Fcitx5 log |
+| No neural preview | check that `enable_neural` is true and `model_path` points to a readable, supported GGUF file |
 
 Keyboard behaviour while composing: `Space`/`Henkan` convert, `Left`/`Right`
 move between segments, `Shift+Left`/`Shift+Right` resize a segment,

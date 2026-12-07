@@ -213,26 +213,25 @@ void KotohaEngine::run() {
         if (!kotoha::parseJson(result.get(), root)) {
             continue;
         }
-        const auto *revision = root.get("revision");
+        const auto *revisionField = root.get("revision");
+        const auto *revision = revisionField ? revisionField->unsignedInteger() : nullptr;
         const auto *surface = root.get("surface");
-        const double number = revision ? revision->number(-1) : -1;
-        if (number < 0 || !surface || !surface->string() || surface->string()->empty()) {
+        if (!revision || !surface || !surface->string() || surface->string()->empty()) {
             continue;
         }
-        const auto revisionValue = static_cast<uint64_t>(number);
         auto text = *surface->string();
         auto focus = std::move(job.first);
         // EventDispatcher::schedule is thread-safe by contract (5.1.x). The focus
         // reference and the addon pointer are both re-checked on the main loop,
         // so a closed window or a shutting-down addon is a no-op.
-        dispatcher_.schedule([lifetime = lifetime_, focus = std::move(focus), revisionValue,
+        dispatcher_.schedule([lifetime = lifetime_, focus = std::move(focus), revision = *revision,
                               text = std::move(text)] {
             auto *context = focus.get();
             auto *addon = lifetime->addon.load(std::memory_order_acquire);
             if (!context || !addon) {
                 return;
             }
-            addon->applyNeural(context, revisionValue, text);
+            addon->applyNeural(context, revision, text);
         });
     }
 }
@@ -394,7 +393,8 @@ void KotohaAddon::dispatchNeural(fcitx::InputContext *ic) {
 }
 
 void KotohaAddon::applyNeural(fcitx::InputContext *ic, uint64_t revision, std::string surface) {
-    if (!ic) {
+    if (!ic || !ic->hasFocus() || instance_->inputMethod(ic) != "kotoha" ||
+        ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive)) {
         return;
     }
     auto *state = ic->propertyFor(&stateFactory_);
@@ -524,8 +524,10 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     // lattice is fast); only the neural preview is dispatched to the worker.
     if ((sym == FcitxKey_space || sym == FcitxKey_Henkan) && composing &&
         !blockingModifier(key)) {
+        const bool wasSelecting = state->selecting();
         FfiString json(kotoha_session_convert_fast(session), &kotoha_string_free);
-        if (finishView(this, state, keyEvent, ic, std::move(json))) {
+        if (finishView(this, state, keyEvent, ic, std::move(json)) &&
+            !wasSelecting && state->selecting()) {
             dispatchNeural(ic);
         }
         return;

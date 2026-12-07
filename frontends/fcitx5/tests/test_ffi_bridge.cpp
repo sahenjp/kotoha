@@ -111,10 +111,10 @@ int main(int argc, char **argv) {
     ok &= view.mode == "Selecting" || fail("convert_fast did not enter Selecting");
     ok &= view.displayText == "今日" || fail("convert_fast display is not 今日: " + view.displayText);
 
-    // A stale or unrequested revision is dropped, but a view is still returned.
-    view = viewFrom(kotoha_session_apply_neural(session, 424242, "よみ"));
-    ok &= view.valid || fail("apply_neural returned no view");
-    ok &= view.displayText == "今日" || fail("a stale revision changed the preedit: " + view.displayText);
+    {
+        FfiString stale(kotoha_session_apply_neural(session, 424242, "よみ"), &kotoha_string_free);
+        ok &= !stale || fail("apply_neural returned a view for an unrequested result");
+    }
 
     // Mozc-style Escape: back to the preedit first, clear only on the second.
     view = viewFrom(kotoha_session_escape(session));
@@ -122,8 +122,17 @@ int main(int argc, char **argv) {
     ok &= view.displayText == "今日" || fail("Escape dropped the typed text: " + view.displayText);
     view = viewFrom(kotoha_session_escape(session));
     ok &= view.mode == "Direct" || fail("the second Escape did not clear the composition");
-    view = viewFrom(kotoha_session_apply_neural(session, 0, ""));
-    ok &= view.valid || fail("apply_neural with an empty surface returned no view");
+    {
+        FfiString empty(kotoha_session_apply_neural(session, 0, ""), &kotoha_string_free);
+        ok &= !empty || fail("apply_neural returned a view for an empty result");
+    }
+
+    // Worker replies use the full unsigned range for request IDs.
+    kotoha::JsonValue result;
+    const bool parsed = kotoha::parseJson(R"({"revision":18446744073709551615})", result);
+    const auto *revision = parsed ? result.get("revision") : nullptr;
+    const auto *id = revision ? revision->unsignedInteger() : nullptr;
+    ok &= (id && *id == UINT64_MAX) || fail("request ID lost precision in JSON");
 
     {
         FfiString dict(kotoha_default_dict_path(), &kotoha_string_free);

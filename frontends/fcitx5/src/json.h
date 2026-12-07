@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -14,7 +15,7 @@ namespace kotoha {
 struct JsonValue {
     using Array = std::vector<JsonValue>;
     using Object = std::map<std::string, JsonValue>;
-    using Data = std::variant<std::nullptr_t, bool, double, std::string, Array, Object>;
+    using Data = std::variant<std::nullptr_t, bool, uint64_t, double, std::string, Array, Object>;
     Data data = nullptr;
 
     const JsonValue *get(std::string_view key) const {
@@ -27,6 +28,7 @@ struct JsonValue {
     }
     const std::string *string() const { return std::get_if<std::string>(&data); }
     const Array *array() const { return std::get_if<Array>(&data); }
+    const uint64_t *unsignedInteger() const { return std::get_if<uint64_t>(&data); }
     bool boolean(bool fallback = false) const {
         if (const auto *value = std::get_if<bool>(&data)) {
             return *value;
@@ -34,6 +36,9 @@ struct JsonValue {
         return fallback;
     }
     double number(double fallback = 0) const {
+        if (const auto *value = unsignedInteger()) {
+            return static_cast<double>(*value);
+        }
         if (const auto *value = std::get_if<double>(&data)) {
             return *value;
         }
@@ -238,8 +243,16 @@ private:
         if (start == pos_) {
             return false;
         }
+        const auto token = input_.substr(start, pos_ - start);
+        uint64_t integer = 0;
+        const auto end = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), end, integer);
+        if (parsed.ec == std::errc{} && parsed.ptr == end) {
+            out.data = integer;
+            return true;
+        }
         try {
-            out.data = std::stod(std::string(input_.substr(start, pos_ - start)));
+            out.data = std::stod(std::string(token));
             return true;
         } catch (...) {
             return false;
