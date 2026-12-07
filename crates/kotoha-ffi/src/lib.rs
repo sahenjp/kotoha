@@ -1,29 +1,60 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::ffi::{CStr, CString, c_char};
+use std::fs::File;
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use kotoha_context::{ContextManager, ContextSnapshot, WlPasteProvider};
 use kotoha_core::{
-    CommitResult, Lexicon, LiveSession, SessionMode, SessionView, hira_to_kata, kata_to_hira,
-    romaji_to_hiragana, to_fullwidth, to_halfwidth,
+    CommitResult, HistoryBoosts, Lexicon, LiveSession, SessionMode, SessionView, hira_to_kata,
+    kata_to_hira, romaji_to_hiragana, to_fullwidth, to_halfwidth,
 };
-use kotoha_dict::CompiledDict;
+use kotoha_dict::{CompiledDict, DictError};
+use kotoha_neural::{LlamaEngine, LlamaEngineConfig, PromptFormat, SpeculativeConverter};
 use serde_json::Value;
+
+/// Optional GGUF model path; absent means pure Rust-Mozc conversion.
+const MODEL_PATH_ENV: &str = "KOTOHA_MODEL_PATH";
+/// Overrides the SQLite history location; `:memory:` disables persistence.
+const HISTORY_DB_ENV: &str = "KOTOHA_HISTORY_DB";
+/// Explicit opt-in for the RAM-only clipboard vocabulary.
+const CLIPBOARD_ENV: &str = "KOTOHA_CLIPBOARD_RAG";
+/// GPU layers handed to llama.cpp.
+const NGL_ENV: &str = "KOTOHA_NGL";
+/// Threads handed to llama.cpp.
+const THREADS_ENV: &str = "KOTOHA_THREADS";
+/// Verifier rounds per explicit conversion.
+const NEURAL_MAX_ROUNDS: usize = 3;
+/// Sentinel that keeps the history in RAM.
+const IN_MEMORY_HISTORY: &str = ":memory:";
+/// Minimum spacing between opt-in clipboard reads; the addon calls
+/// `set_context` on every key event and `wl-paste` must not run per keystroke.
+const CLIPBOARD_INGEST_INTERVAL: Duration = Duration::from_secs(2);
+
+static LOGGED_CONTEXT_FAILURE: AtomicBool = AtomicBool::new(false);
 
 pub struct KotohaEngine {
     dict: Arc<CompiledDict>,
+    history_path: Option<PathBuf>,
+    neural: Option<Arc<Mutex<LlamaEngine>>>,
 }
 
 pub struct KotohaSession {
     dict: Arc<CompiledDict>,
+    neural: Option<Arc<Mutex<LlamaEngine>>>,
+    context: Option<ContextManager>,
     live: LiveSession,
     app_program: String,
     surrounding_left: String,
     is_password: bool,
     script_override: Option<ScriptOverride>,
+    last_clipboard_ingest: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,25 +70,165 @@ struct ScriptOverride {
     scope: ScriptScope,
 }
 
+impl KotohaEngine {
+    fn open(
+        path: &Path,
+        history_path: Option<PathBuf>,
+        neural: Option<Arc<Mutex<LlamaEngine>>>,
+    ) -> Result<Self, DictError> {
+        Ok(Self {
+            dict: Arc::new(CompiledDict::open(path)?),
+            history_path,
+            neural,
+        })
+    }
+}
+
 impl KotohaSession {
-    fn new(dict: Arc<CompiledDict>) -> Self {
+    fn new(engine: &KotohaEngine) -> Self {
+        let mut context = open_context(engine.history_path.as_deref());
+        if let Some(context) = context.as_mut() {
+            context.set_clipboard_enabled(clipboard_enabled());
+        }
         Self {
-            dict,
+            dict: Arc::clone(&engine.dict),
+            neural: engine.neural.clone(),
+            context,
             live: LiveSession::new(),
             app_program: String::new(),
             surrounding_left: String::new(),
             is_password: false,
             script_override: None,
+            last_clipboard_ingest: None,
         }
-    }
-
-    fn lexicon(&self) -> DictLexicon {
-        DictLexicon(Arc::clone(&self.dict))
     }
 
     fn reset_live(&mut self) {
         self.live = LiveSession::new();
         self.script_override = None;
+    }
+
+    /// True when nothing about this focus may touch composition, history or
+    /// clipboard: an explicit password field, a password manager window, or
+    /// surrounding text that looks like a credential.
+    fn is_sensitive(&self) -> bool {
+        self.is_password
+            || self
+                .context
+                .as_ref()
+                .is_some_and(ContextManager::is_sensitive)
+    }
+
+    /// Reading the composition will hold once `extra` romaji arrives, so the
+    /// snapshot describes the text the lattice is about to convert.
+    fn predicted_reading(&self, extra: &str) -> String {
+        let view = self.live.view();
+        let mut reading = view.reading;
+        if !view.pending_romaji.is_empty() || !extra.is_empty() {
+            let mut romaji = view.pending_romaji;
+            romaji.push_str(extra);
+            reading.push_str(&romaji_to_hiragana(&romaji));
+        }
+        reading
+    }
+
+    fn snapshot_for(&mut self, reading: &str) -> ContextSnapshot {
+        if self.is_password {
+            return ContextSnapshot {
+                is_sensitive: true,
+                ..ContextSnapshot::default()
+            };
+        }
+        let Some(context) = self.context.as_mut() else {
+            return ContextSnapshot::default();
+        };
+        context.build_snapshot(reading).unwrap_or_else(|error| {
+            warn_once(|| format!("context lookup failed ({error}); continuing without hints"));
+            ContextSnapshot::default()
+        })
+    }
+
+    /// Applies an edit through the dictionary merged with the context
+    /// snapshot, and returns the snapshot so callers can reuse it.
+    fn apply_edit(
+        &mut self,
+        reading: &str,
+        operation: impl FnOnce(&mut LiveSession, &dyn Lexicon),
+    ) -> ContextSnapshot {
+        let snapshot = self.snapshot_for(reading);
+        let dict = Arc::clone(&self.dict);
+        let lexicon = ContextLexicon {
+            dict: dict.as_ref(),
+            snapshot: &snapshot,
+        };
+        operation(&mut self.live, &lexicon);
+        snapshot
+    }
+
+    /// Runs the speculative verifier on an explicit conversion when a model is
+    /// loaded and the focus is not sensitive.
+    fn apply_neural(&mut self, snapshot: &ContextSnapshot) {
+        let Some(neural) = self.neural.clone() else {
+            return;
+        };
+        if snapshot.is_sensitive || self.is_sensitive() {
+            return;
+        }
+        let view = self.live.view();
+        if view.mode != SessionMode::Selecting || view.reading.is_empty() {
+            return;
+        }
+        let dict = Arc::clone(&self.dict);
+        let lexicon = ContextLexicon {
+            dict: dict.as_ref(),
+            snapshot,
+        };
+        let mut guard = match neural.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                warn_once(|| {
+                    "neural engine lock is poisoned; keeping the lattice result".to_owned()
+                });
+                return;
+            }
+        };
+        let mut converter =
+            SpeculativeConverter::new(&mut guard, &lexicon, PromptFormat::default())
+                .with_max_rounds(NEURAL_MAX_ROUNDS);
+        match converter.convert(&view.reading, &snapshot.left_context) {
+            Ok(conversion) => {
+                if conversion.surface.trim().is_empty() {
+                    warn_once(|| {
+                        "neural conversion produced an empty surface; keeping the lattice result"
+                            .to_owned()
+                    });
+                    return;
+                }
+                let applied = self
+                    .live
+                    .apply_neural_result(view.revision, conversion.surface);
+                if !applied {
+                    warn_once(|| "neural draft was stale; keeping the lattice result".to_owned());
+                }
+            }
+            Err(error) => {
+                warn_once(|| {
+                    format!("neural conversion failed ({error}); keeping the lattice result")
+                });
+            }
+        }
+    }
+
+    fn record_commit(&mut self, reading: &str, text: &str, was_corrected: bool) {
+        if self.is_sensitive() {
+            return;
+        }
+        let Some(context) = self.context.as_mut() else {
+            return;
+        };
+        if let Err(error) = context.record_commit(reading, text, was_corrected) {
+            warn_once(|| format!("history write failed ({error}); continuing without learning"));
+        }
     }
 
     fn decorated_view(&self) -> SessionView {
@@ -72,40 +243,209 @@ impl KotohaSession {
     }
 }
 
-struct DictLexicon(Arc<CompiledDict>);
+/// The compiled dictionary merged with the runtime context tiers, so the
+/// lattice sees domain vocabulary and learned history without a rebuild.
+struct ContextLexicon<'a> {
+    dict: &'a CompiledDict,
+    snapshot: &'a ContextSnapshot,
+}
 
-impl Lexicon for DictLexicon {
+impl Lexicon for ContextLexicon<'_> {
     fn for_each_prefix_match<'a, F>(&'a self, reading: &str, mut f: F)
     where
         F: FnMut(usize, kotoha_core::EntryRef<'a>),
     {
-        self.0.for_each_prefix_match(reading, |len, entry| {
+        let boosts = &self.snapshot.history_boosts;
+        self.dict.for_each_prefix_match(reading, |len, entry| {
+            let cost = match boost_for(boosts, &reading[..len], entry.surface) {
+                Some(delta) => adjusted_cost(entry.cost, delta),
+                None => entry.cost,
+            };
             f(
                 len,
                 kotoha_core::EntryRef {
                     surface: entry.surface,
                     lid: entry.lid,
                     rid: entry.rid,
-                    cost: entry.cost,
+                    cost,
                 },
             );
         });
+        for entry in &self.snapshot.dynamic_entries {
+            if !entry.reading.is_empty() && reading.starts_with(entry.reading.as_str()) {
+                f(
+                    entry.reading.len(),
+                    kotoha_core::EntryRef {
+                        surface: &entry.surface,
+                        lid: entry.lid,
+                        rid: entry.rid,
+                        cost: entry.cost,
+                    },
+                );
+            }
+        }
     }
 
     fn connection_cost(&self, left_rid: u16, right_lid: u16) -> i32 {
-        self.0.connection_cost(left_rid, right_lid)
+        self.dict.connection_cost(left_rid, right_lid)
     }
 
     fn boundary_prefix_cost(&self, lid: u16) -> i32 {
-        self.0.boundary_prefix_cost(lid)
+        self.dict.boundary_prefix_cost(lid)
     }
 
     fn boundary_suffix_cost(&self, rid: u16) -> i32 {
-        self.0.boundary_suffix_cost(rid)
+        self.dict.boundary_suffix_cost(rid)
     }
 
     fn is_segment_boundary(&self, left_rid: u16, right_lid: u16) -> bool {
-        self.0.is_segment_boundary(left_rid, right_lid)
+        self.dict.is_segment_boundary(left_rid, right_lid)
+    }
+}
+
+fn boost_for(boosts: &HistoryBoosts, reading: &str, surface: &str) -> Option<i32> {
+    if boosts.is_empty() {
+        return None;
+    }
+    if let Some((_, delta)) = boosts.iter().find(|((stored, surface_stored), _)| {
+        stored.as_str() == reading && surface_stored == surface
+    }) {
+        return Some(*delta);
+    }
+    if reading
+        .chars()
+        .any(|ch| ('\u{30a1}'..='\u{30ff}').contains(&ch))
+    {
+        let hiragana = kata_to_hira(reading);
+        return boosts
+            .iter()
+            .find(|((stored, surface_stored), _)| {
+                stored.as_str() == hiragana && surface_stored == surface
+            })
+            .map(|(_, delta)| *delta);
+    }
+    None
+}
+
+fn adjusted_cost(cost: i16, delta: i32) -> i16 {
+    i16::try_from((i32::from(cost) + delta).clamp(i32::from(i16::MIN), i32::from(i16::MAX)))
+        .unwrap_or(cost)
+}
+
+fn warn(message: impl std::fmt::Display) {
+    eprintln!("kotoha-ffi: {message}");
+}
+
+fn warn_once(message: impl FnOnce() -> String) {
+    if !LOGGED_CONTEXT_FAILURE.swap(true, Ordering::Relaxed) {
+        warn(message());
+    }
+}
+
+fn env_trimmed(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn env_i32(key: &str, default: i32) -> i32 {
+    env_trimmed(key)
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|value| *value >= 0)
+        .unwrap_or(default)
+}
+
+fn clipboard_enabled() -> bool {
+    env_trimmed(CLIPBOARD_ENV)
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+fn resolve_history_path() -> Option<PathBuf> {
+    resolve_history_path_from(|key| std::env::var(key).ok())
+}
+
+/// `KOTOHA_HISTORY_DB`, else `$XDG_DATA_HOME/kotoha/history.db`, else
+/// `~/.local/share/kotoha/history.db`. `None` keeps the history in RAM.
+fn resolve_history_path_from(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let trimmed = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(explicit) = trimmed(lookup(HISTORY_DB_ENV)) {
+        return (explicit != IN_MEMORY_HISTORY).then(|| PathBuf::from(explicit));
+    }
+    let data_home = trimmed(lookup("XDG_DATA_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| trimmed(lookup("HOME")).map(|home| PathBuf::from(home).join(".local/share")))?;
+    Some(data_home.join("kotoha").join("history.db"))
+}
+
+/// Opens the history database, degrading to an in-memory one so a read-only
+/// home directory can never break input.
+fn open_context(history_path: Option<&Path>) -> Option<ContextManager> {
+    if let Some(path) = history_path {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            warn(format_args!(
+                "history directory {} is unusable ({error}); keeping history in RAM",
+                parent.display()
+            ));
+            return ContextManager::in_memory().ok();
+        }
+        match ContextManager::open(path) {
+            Ok(context) => return Some(context),
+            Err(error) => warn(format_args!(
+                "history database {} is unusable ({error}); keeping history in RAM",
+                path.display()
+            )),
+        }
+    }
+    ContextManager::in_memory().ok()
+}
+
+fn looks_like_gguf(path: &Path) -> bool {
+    let mut magic = [0_u8; 4];
+    match File::open(path) {
+        Ok(mut file) => file.read_exact(&mut magic).is_ok() && &magic == b"GGUF",
+        Err(_) => false,
+    }
+}
+
+/// Loads the optional neural rescorer. Any failure is logged and degrades to
+/// pure Rust-Mozc conversion.
+fn load_neural() -> Option<Arc<Mutex<LlamaEngine>>> {
+    let path = PathBuf::from(env_trimmed(MODEL_PATH_ENV)?);
+    if !path.is_file() {
+        warn(format_args!(
+            "{MODEL_PATH_ENV}={} is not a file; continuing without the neural rescorer",
+            path.display()
+        ));
+        return None;
+    }
+    if !looks_like_gguf(&path) {
+        warn(format_args!(
+            "{MODEL_PATH_ENV}={} is not a GGUF file; continuing without the neural rescorer",
+            path.display()
+        ));
+        return None;
+    }
+    let mut config = LlamaEngineConfig::new(path.clone());
+    config.n_gpu_layers = env_i32(NGL_ENV, 99);
+    config.n_threads = env_i32(THREADS_ENV, 4).max(1);
+    match LlamaEngine::new(config) {
+        Ok(engine) => Some(Arc::new(Mutex::new(engine))),
+        Err(error) => {
+            warn(format_args!(
+                "failed to load {} ({error}); continuing without the neural rescorer",
+                path.display()
+            ));
+            None
+        }
     }
 }
 
@@ -168,7 +508,7 @@ fn view_json(session: &KotohaSession, passthrough: bool) -> serde_json::Result<S
         );
         object.insert(
             "is_password_field".to_owned(),
-            Value::Bool(session.is_password),
+            Value::Bool(session.is_sensitive()),
         );
         object.insert(
             "candidate_index".to_owned(),
@@ -230,13 +570,9 @@ fn session_view_response(
     string_or_null(view_json(session, false))
 }
 
-fn clear_script_and_edit(
-    session: &mut KotohaSession,
-    operation: impl FnOnce(&mut KotohaSession, &DictLexicon),
-) {
-    session.script_override = None;
-    let lexicon = session.lexicon();
-    operation(session, &lexicon);
+fn passthrough_response(session: &mut KotohaSession) -> *mut c_char {
+    session.reset_live();
+    string_or_null(view_json(session, true))
 }
 
 #[unsafe(no_mangle)]
@@ -270,10 +606,8 @@ pub unsafe extern "C" fn kotoha_engine_new(
                 return ptr::null_mut();
             }
         };
-        match CompiledDict::open(Path::new(path)) {
-            Ok(dict) => Box::into_raw(Box::new(KotohaEngine {
-                dict: Arc::new(dict),
-            })),
+        match KotohaEngine::open(Path::new(path), resolve_history_path(), load_neural()) {
+            Ok(engine) => Box::into_raw(Box::new(engine)),
             Err(error) => {
                 set_error(out_err, error.to_string());
                 ptr::null_mut()
@@ -297,8 +631,8 @@ pub unsafe extern "C" fn kotoha_session_new(engine: *const KotohaEngine) -> *mut
         if engine.is_null() {
             return ptr::null_mut();
         }
-        let dict = Arc::clone(&unsafe { &*engine }.dict);
-        Box::into_raw(Box::new(KotohaSession::new(dict)))
+        let session = KotohaSession::new(unsafe { &*engine });
+        Box::into_raw(Box::new(session))
     })
 }
 
@@ -326,7 +660,18 @@ pub unsafe extern "C" fn kotoha_session_set_context(
         session.app_program = c_string_lossy(app_program);
         session.surrounding_left = c_string_lossy(surrounding_left);
         session.is_password = is_password;
-        if is_password {
+        let program = session.app_program.clone();
+        let clipboard_due = session
+            .last_clipboard_ingest
+            .is_none_or(|last| last.elapsed() >= CLIPBOARD_INGEST_INTERVAL);
+        if let Some(context) = session.context.as_mut() {
+            context.set_focus(&program, None, Some(&session.surrounding_left), is_password);
+            if clipboard_due && context.clipboard().enabled() && !context.is_sensitive() {
+                context.ingest_clipboard(&WlPasteProvider, &program);
+                session.last_clipboard_ingest = Some(Instant::now());
+            }
+        }
+        if session.is_sensitive() {
             session.reset_live();
         }
     });
@@ -341,15 +686,16 @@ pub unsafe extern "C" fn kotoha_session_key_ascii(
         if session.is_null() {
             return ptr::null_mut();
         }
-        if unsafe { &*session }.is_password {
-            let session = unsafe { &mut *session };
-            session.reset_live();
-            return string_or_null(view_json(session, true));
+        if unsafe { &*session }.is_sensitive() {
+            return passthrough_response(unsafe { &mut *session });
         }
         session_view_response(session, |session| {
+            session.script_override = None;
             if ch.is_ascii_graphic() || ch == b' ' {
-                clear_script_and_edit(session, |session, lexicon| {
-                    session.live.push_ascii(char::from(ch), lexicon);
+                let character = char::from(ch);
+                let reading = session.predicted_reading(&character.to_string());
+                session.apply_edit(&reading, |live, lexicon| {
+                    live.push_ascii(character, lexicon);
                 });
             }
         })
@@ -360,8 +706,10 @@ pub unsafe extern "C" fn kotoha_session_key_ascii(
 pub unsafe extern "C" fn kotoha_session_backspace(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            clear_script_and_edit(session, |session, lexicon| {
-                session.live.backspace(lexicon);
+            session.script_override = None;
+            let reading = session.predicted_reading("");
+            session.apply_edit(&reading, |live, lexicon| {
+                live.backspace(lexicon);
             });
         })
     })
@@ -371,9 +719,12 @@ pub unsafe extern "C" fn kotoha_session_backspace(session: *mut KotohaSession) -
 pub unsafe extern "C" fn kotoha_session_convert(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            clear_script_and_edit(session, |session, lexicon| {
-                session.live.convert(lexicon);
+            session.script_override = None;
+            let reading = session.predicted_reading("");
+            let snapshot = session.apply_edit(&reading, |live, lexicon| {
+                live.convert(lexicon);
             });
+            session.apply_neural(&snapshot);
         })
     })
 }
@@ -446,8 +797,10 @@ pub unsafe extern "C" fn kotoha_session_resize_segment(
 ) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            clear_script_and_edit(session, |session, lexicon| {
-                session.live.resize_segment(delta_chars as isize, lexicon);
+            session.script_override = None;
+            let reading = session.predicted_reading("");
+            session.apply_edit(&reading, |live, lexicon| {
+                live.resize_segment(delta_chars as isize, lexicon);
             });
         })
     })
@@ -493,12 +846,20 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
             .strip_suffix(&pending)
             .unwrap_or(&view.display_text)
             .to_owned();
+        let scripted = session
+            .script_override
+            .is_some_and(|script| script.revision == view.revision);
         let core_commit = session.live.commit();
         session.script_override = None;
 
         let mut text = active;
         text.push_str(&romaji_to_hiragana(&pending));
         let was_corrected = core_commit.was_corrected || text != core_commit.text;
+        // F6-F10 transliterate the composition; the user is changing the script
+        // of this commit, not teaching the lexicon that きょう is written キョウ.
+        if !scripted {
+            session.record_commit(&core_commit.reading, &text, was_corrected);
+        }
         string_or_null(serde_json::to_string(&CommitResult {
             text,
             reading: core_commit.reading,
@@ -521,7 +882,7 @@ pub unsafe extern "C" fn kotoha_session_is_composing(session: *const KotohaSessi
     guard_bool(|| {
         !session.is_null()
             && unsafe { &*session }.live.view().mode != SessionMode::Direct
-            && !unsafe { &*session }.is_password
+            && !unsafe { &*session }.is_sensitive()
     })
 }
 
@@ -537,23 +898,30 @@ pub unsafe extern "C" fn kotoha_string_free(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kotoha_context::{AppDomain, HistoryDb};
     use kotoha_dict::{InputEntry, compile_from_entries};
     use serde_json::Value;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
-    fn fixture_path() -> PathBuf {
-        let entries = vec![
+    fn fixture_entries() -> Vec<InputEntry> {
+        vec![
             InputEntry::new("きょう", "今日", 1, 1, 100),
             InputEntry::new("きょう", "京", 1, 1, 200),
             InputEntry::new("きょう", "教", 1, 1, 300),
             InputEntry::new("は", "は", 2, 2, 0),
             InputEntry::new("あめ", "雨", 3, 3, 0),
             InputEntry::new("あめ", "飴", 3, 3, 100),
-        ];
+            InputEntry::new("いちがつついたち", "１月１日", 1, 1, 400),
+            InputEntry::new("いちがつついたち", "1月1日", 1, 1, 900),
+        ]
+    }
+
+    fn fixture_path() -> PathBuf {
+        let entries = fixture_entries();
         let pos_size = 4;
         let connection = vec![0; pos_size * pos_size];
         let boundary = vec![0; pos_size];
@@ -567,11 +935,37 @@ mod tests {
             &segmenter,
         )
         .expect("fixture compiles");
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("kotoha-ffi-test-{}-{id}.kdict", std::process::id()));
+        let path = temp_path("dictionary", "kdict");
         fs::write(&path, bytes).expect("fixture writes");
         path
+    }
+
+    /// Isolated path per test; the real history database is never touched.
+    fn temp_path(tag: &str, extension: &str) -> PathBuf {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "kotoha-ffi-{tag}-{}-{id}.{extension}",
+            std::process::id()
+        ))
+    }
+
+    fn engine_for(path: &Path, history_path: Option<PathBuf>) -> *mut KotohaEngine {
+        let engine = KotohaEngine::open(path, history_path, None).expect("engine opens");
+        Box::into_raw(Box::new(engine))
+    }
+
+    fn session_for(engine: *mut KotohaEngine) -> *mut KotohaSession {
+        let session = unsafe { kotoha_session_new(engine) };
+        assert!(!session.is_null());
+        session
+    }
+
+    fn set_app(session: *mut KotohaSession, program: &str) {
+        let program = CString::new(program).unwrap();
+        let empty = CString::new("").unwrap();
+        unsafe {
+            kotoha_session_set_context(session, program.as_ptr(), empty.as_ptr(), false);
+        }
     }
 
     unsafe fn take_json(ptr: *mut c_char) -> Value {
@@ -588,17 +982,27 @@ mod tests {
         view
     }
 
+    fn candidate_position(view: &Value, surface: &str) -> Option<usize> {
+        view["candidates"]
+            .as_array()?
+            .iter()
+            .position(|candidate| candidate.as_str() == Some(surface))
+    }
+
+    fn history_entries(path: &Path) -> i64 {
+        HistoryDb::open(path)
+            .expect("history opens")
+            .entry_count()
+            .expect("entry count")
+    }
+
     #[test]
     fn c_abi_roundtrip_conversion_selection_and_commit() {
         let path = fixture_path();
-        let path_c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        let mut error = ptr::null_mut();
-        let engine = unsafe { kotoha_engine_new(path_c.as_ptr(), &mut error) };
-        assert!(!engine.is_null(), "error: {error:?}");
+        let engine = engine_for(&path, None);
         assert_eq!(kotoha_abi_version(), 1);
 
-        let session = unsafe { kotoha_session_new(engine) };
-        assert!(!session.is_null());
+        let session = session_for(engine);
         let view = unsafe { type_text(session, "kyou") };
         assert_eq!(view["reading"], "きょう");
         assert_eq!(view["display_text"], "今日");
@@ -637,6 +1041,7 @@ mod tests {
         assert!(unsafe { kotoha_session_convert(ptr::null_mut()) }.is_null());
         assert!(!unsafe { kotoha_session_is_composing(ptr::null()) });
         unsafe {
+            kotoha_session_set_context(ptr::null_mut(), ptr::null(), ptr::null(), true);
             kotoha_session_free(ptr::null_mut());
             kotoha_engine_free(ptr::null_mut());
             kotoha_string_free(ptr::null_mut());
@@ -646,9 +1051,8 @@ mod tests {
     #[test]
     fn password_field_passthrough_drops_composition() {
         let path = fixture_path();
-        let path_c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        let engine = unsafe { kotoha_engine_new(path_c.as_ptr(), ptr::null_mut()) };
-        let session = unsafe { kotoha_session_new(engine) };
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
         let composing = unsafe { type_text(session, "k") };
         assert_eq!(composing["composing"], true);
 
@@ -674,9 +1078,8 @@ mod tests {
     #[test]
     fn segment_resize_moves_japanese_character_boundaries() {
         let path = fixture_path();
-        let path_c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        let engine = unsafe { kotoha_engine_new(path_c.as_ptr(), ptr::null_mut()) };
-        let session = unsafe { kotoha_session_new(engine) };
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
         unsafe { type_text(session, "kyouhaame") };
         let converted = unsafe { take_json(kotoha_session_convert(session)) };
         assert_eq!(converted["mode"], "Selecting");
@@ -701,11 +1104,10 @@ mod tests {
     #[test]
     fn f6_to_f10_script_conversions_affect_view_and_commit() {
         let path = fixture_path();
-        let path_c = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        let engine = unsafe { kotoha_engine_new(path_c.as_ptr(), ptr::null_mut()) };
+        let engine = engine_for(&path, None);
 
         for (kind, expected) in [(0, "きょう"), (1, "キョウ"), (2, "ｷｮｳ")] {
-            let session = unsafe { kotoha_session_new(engine) };
+            let session = session_for(engine);
             unsafe { type_text(session, "kyou") };
             let view = unsafe { take_json(kotoha_session_convert_script(session, kind)) };
             assert_eq!(view["display_text"], expected, "kind={kind}");
@@ -715,7 +1117,7 @@ mod tests {
         }
 
         for (kind, expected) in [(3, "ｈｅｌｌｏ"), (4, "hello")] {
-            let session = unsafe { kotoha_session_new(engine) };
+            let session = session_for(engine);
             unsafe { type_text(session, "hello") };
             let view = unsafe { take_json(kotoha_session_convert_script(session, kind)) };
             assert_eq!(view["display_text"], expected, "kind={kind}");
@@ -724,7 +1126,7 @@ mod tests {
             unsafe { kotoha_session_free(session) };
         }
 
-        let session = unsafe { kotoha_session_new(engine) };
+        let session = session_for(engine);
         unsafe { type_text(session, "kyou") };
         assert!(unsafe { kotoha_session_convert_script(session, 5) }.is_null());
         unsafe {
@@ -732,5 +1134,253 @@ mod tests {
             kotoha_engine_free(engine);
         }
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn history_learning_persists_a_correction_and_feeds_the_next_conversion() {
+        let dict = fixture_path();
+        let history = temp_path("history", "db");
+        let engine = engine_for(&dict, Some(history.clone()));
+
+        let session = session_for(engine);
+        set_app(session, "code");
+        unsafe { type_text(session, "ichigatsutsuitachi") };
+        let converted = unsafe { take_json(kotoha_session_convert(session)) };
+        assert_eq!(converted["display_text"], "１月１日");
+        let position = candidate_position(&converted, "1月1日").expect("1月1日 is a candidate");
+        let selected = unsafe { take_json(kotoha_session_select_candidate(session, position)) };
+        assert_eq!(selected["display_text"], "1月1日");
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "1月1日");
+        assert_eq!(commit["reading"], "いちがつついたち");
+        assert_eq!(commit["was_corrected"], true);
+        unsafe { kotoha_session_free(session) };
+
+        assert_eq!(
+            history_entries(&history),
+            1,
+            "the correction reached SQLite"
+        );
+
+        let session = session_for(engine);
+        set_app(session, "code");
+        let typed = unsafe { type_text(session, "ichigatsutsuitachi") };
+        assert_eq!(
+            typed["display_text"], "1月1日",
+            "the learned surface is injected through ContextLexicon"
+        );
+        let converted = unsafe { take_json(kotoha_session_convert(session)) };
+        assert_eq!(converted["display_text"], "1月1日");
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "1月1日");
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(dict);
+        let _ = fs::remove_file(&history);
+    }
+
+    #[test]
+    fn app_domain_injects_code_vocabulary() {
+        let dict = fixture_path();
+        let engine = engine_for(&dict, None);
+
+        let session = session_for(engine);
+        set_app(session, "code");
+        let view = unsafe { type_text(session, "pururiku") };
+        assert_eq!(view["reading"], "ぷるりく");
+        assert_eq!(view["display_text"], "プルリク");
+        let converted = unsafe { take_json(kotoha_session_convert(session)) };
+        assert_eq!(converted["candidates"][0], "プルリク");
+
+        let chat = session_for(engine);
+        set_app(chat, "discord");
+        let chat_view = unsafe { type_text(chat, "pururiku") };
+        assert_eq!(
+            chat_view["display_text"], "ぷるりく",
+            "the code lexicon must not leak into chat"
+        );
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_session_free(chat);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(dict);
+    }
+
+    #[test]
+    fn password_field_records_nothing_in_the_history() {
+        let dict = fixture_path();
+        let history = temp_path("password", "db");
+        let engine = engine_for(&dict, Some(history.clone()));
+
+        let session = session_for(engine);
+        let app = CString::new("firefox").unwrap();
+        let left = CString::new("").unwrap();
+        unsafe {
+            kotoha_session_set_context(session, app.as_ptr(), left.as_ptr(), true);
+        }
+        let typed = unsafe { type_text(session, "kyou") };
+        assert_eq!(typed["passthrough"], true);
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "");
+        assert_eq!(commit["reading"], "");
+        unsafe { kotoha_session_free(session) };
+
+        assert_eq!(
+            history_entries(&history),
+            0,
+            "a password field stored nothing"
+        );
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(dict);
+        let _ = fs::remove_file(&history);
+    }
+
+    #[test]
+    fn script_conversion_commits_teach_nothing_while_candidate_choices_do() {
+        let dict = fixture_path();
+        let history = temp_path("scripted", "db");
+        let engine = engine_for(&dict, Some(history.clone()));
+
+        let session = session_for(engine);
+        set_app(session, "code");
+        unsafe { type_text(session, "kyou") };
+        unsafe { take_json(kotoha_session_convert_script(session, 1)) };
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "キョウ");
+        unsafe { kotoha_session_free(session) };
+        assert_eq!(
+            history_entries(&history),
+            0,
+            "F7 transliteration must not poison the lexicon with キョウ"
+        );
+
+        let session = session_for(engine);
+        set_app(session, "code");
+        unsafe { type_text(session, "kyou") };
+        let converted = unsafe { take_json(kotoha_session_convert(session)) };
+        assert_eq!(converted["display_text"], "今日", "no learning leaked in");
+        unsafe { take_json(kotoha_session_next_candidate(session)) };
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "京");
+        assert_eq!(commit["was_corrected"], true);
+        unsafe { kotoha_session_free(session) };
+        assert_eq!(history_entries(&history), 1, "a real correction is learned");
+
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(dict);
+        let _ = fs::remove_file(&history);
+    }
+
+    #[test]
+    fn context_lexicon_merges_domain_entries_with_history_boosts() {
+        let path = fixture_path();
+        let dict = CompiledDict::open(&path).expect("dictionary opens");
+        let snapshot = ContextSnapshot {
+            dynamic_entries: kotoha_context::domain_dynamic_entries(AppDomain::Code),
+            history_boosts: [((String::from("きょう"), String::from("京")), -5_000)]
+                .into_iter()
+                .collect(),
+            ..ContextSnapshot::default()
+        };
+        let lexicon = ContextLexicon {
+            dict: &dict,
+            snapshot: &snapshot,
+        };
+
+        let mut kyou_costs = Vec::new();
+        lexicon.for_each_prefix_match("きょう", |len, entry| {
+            if len == "きょう".len() {
+                kyou_costs.push((entry.surface.to_owned(), entry.cost));
+            }
+        });
+        let mut code_surfaces = Vec::new();
+        lexicon.for_each_prefix_match("ぷるりく", |len, entry| {
+            code_surfaces.push((len, entry.surface.to_owned(), entry.cost));
+        });
+        assert_eq!(
+            code_surfaces,
+            vec![("ぷるりく".len(), "プルリク".to_owned(), -9_000)],
+            "domain entries are reachable through the lattice window"
+        );
+        let kyoto = kyou_costs
+            .iter()
+            .find(|(surface, _)| surface == "京")
+            .map(|(_, cost)| *cost)
+            .expect("京 is offered by the dictionary");
+        let today = kyou_costs
+            .iter()
+            .find(|(surface, _)| surface == "今日")
+            .map(|(_, cost)| *cost)
+            .expect("今日 is offered by the dictionary");
+        assert_eq!(kyoto, adjusted_cost(200, -5_000));
+        assert_eq!(today, 100);
+        assert!(
+            kyoto < today,
+            "the history boost lifts the corrected surface"
+        );
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn history_path_resolution_honours_env_xdg_and_memory() {
+        assert_eq!(
+            resolve_history_path_from(|key| match key {
+                HISTORY_DB_ENV => Some(" /tmp/custom.db ".to_owned()),
+                _ => None,
+            }),
+            Some(PathBuf::from("/tmp/custom.db"))
+        );
+        assert_eq!(
+            resolve_history_path_from(|key| match key {
+                HISTORY_DB_ENV => Some(IN_MEMORY_HISTORY.to_owned()),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_history_path_from(|key| match key {
+                "XDG_DATA_HOME" => Some("/var/data".to_owned()),
+                _ => None,
+            }),
+            Some(PathBuf::from("/var/data/kotoha/history.db"))
+        );
+        assert_eq!(
+            resolve_history_path_from(|key| match key {
+                "HOME" => Some("/home/tester".to_owned()),
+                _ => None,
+            }),
+            Some(PathBuf::from("/home/tester/.local/share/kotoha/history.db"))
+        );
+        assert_eq!(resolve_history_path_from(|_| None), None);
+    }
+
+    #[test]
+    fn unwritable_history_directory_degrades_to_memory() {
+        let path = fixture_path();
+        let blocked = temp_path("blocked", "db");
+        fs::write(&blocked, b"not a directory").expect("blocker file");
+        let nested = blocked.join("nested").join("history.db");
+
+        let engine = engine_for(&path, Some(nested.clone()));
+        let session = session_for(engine);
+        set_app(session, "code");
+        let view = unsafe { type_text(session, "kyou") };
+        assert_eq!(view["display_text"], "今日");
+        let view = unsafe { type_text(session, "pururiku") };
+        assert_eq!(
+            view["display_text"], "今日プルリク",
+            "domain entries still apply without a history database"
+        );
+        assert!(!nested.exists(), "the unusable path was never created");
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(blocked);
     }
 }
