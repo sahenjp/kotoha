@@ -4,6 +4,9 @@ members = [
     "crates/kotoha-dict",
     "crates/kotoha-core",
     "crates/kotoha-cli",
+    "crates/kotoha-context",
+    "crates/kotoha-neural",
+    "crates/kotoha-ffi",
 ]
 
 [workspace.package]
@@ -16,6 +19,8 @@ thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
+rusqlite = "0.32"
+cc = "1"
 
 [profile.release]
 lto = "thin"
