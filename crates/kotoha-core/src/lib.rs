@@ -4,7 +4,7 @@ pub mod live;
 pub mod romaji;
 pub mod segmenter;
 
-pub use lattice::{ConvertOptions, HistoryBoosts, Lattice, LatticeNode, LatticePath};
+pub use lattice::{ConvertOptions, DynamicEntry, HistoryBoosts, Lattice, LatticeNode, LatticePath};
 pub use lexicon::{EntryRef, Lexicon, MemoryLexicon};
 pub use live::{CommitResult, LiveSession, SessionMode, SessionView};
 pub use romaji::{

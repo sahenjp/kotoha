@@ -1,6 +1,6 @@
 use kotoha_core::{
-    ConvertOptions, EntryRef, HistoryBoosts, Lattice, LatticePath, Lexicon, LiveSession,
-    MemoryLexicon, SessionMode, SessionView, segment_candidates, segment_path,
+    ConvertOptions, DynamicEntry, EntryRef, HistoryBoosts, Lattice, LatticePath, Lexicon,
+    LiveSession, MemoryLexicon, SessionMode, SessionView, segment_candidates, segment_path,
 };
 use std::collections::HashMap;
 
@@ -96,7 +96,7 @@ fn viterbi_and_backward_astar_match_exhaustive_paths() {
                     history_boosts: Some(&boosts),
                     ..Default::default()
                 };
-                let paths = Lattice.convert_nbest(&lexicon, reading, 128, options);
+                let paths = Lattice.convert_nbest(&lexicon, reading, 128, options.clone());
                 assert!(
                     paths
                         .windows(2)
@@ -247,7 +247,12 @@ fn draft_finds_the_best_completion_and_allows_recovery_after_rejection() {
         max_nbest: 2,
         ..Default::default()
     };
-    assert_eq!(Lattice.convert_nbest(&lexicon, reading, 10, opts).len(), 2);
+    assert_eq!(
+        Lattice
+            .convert_nbest(&lexicon, reading, 10, opts.clone())
+            .len(),
+        2
+    );
     assert!(Lattice.convert_nbest(&lexicon, reading, 0, opts).is_empty());
     for invalid in [1, reading.len() + 1, usize::MAX] {
         assert!(
@@ -355,7 +360,9 @@ fn bunsetsu_candidates_use_context_and_include_deduplicated_script_variants() {
         forced_boundaries: &[9],
         ..Default::default()
     };
-    let best = Lattice.convert_nbest(&lexicon, reading, 1, opts).remove(0);
+    let best = Lattice
+        .convert_nbest(&lexicon, reading, 1, opts.clone())
+        .remove(0);
     let segments = segment_path(&lexicon, reading, &best, opts.forced_boundaries);
     assert_eq!(
         segments
@@ -490,4 +497,58 @@ fn fresh_neural_surface_preserves_nonfirst_focus_and_commits_without_correction(
     assert_eq!(commit.text, "今日は雨が降る");
     assert_eq!(commit.reading, "きょうはあめ");
     assert!(!commit.was_corrected);
+}
+
+#[test]
+fn dynamic_entries_are_injected_at_every_character_boundary_and_win_top_conversion() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("きょう", "今日", 1, 1, 0);
+    lexicon.insert("です", "です", 2, 2, 0);
+    let dynamic_entries = vec![
+        DynamicEntry {
+            reading: "いちがつついたち".into(),
+            surface: "1月1日".into(),
+            lid: 7,
+            rid: 7,
+            cost: 0,
+        },
+        DynamicEntry {
+            reading: "こたは".into(),
+            surface: "湖多葉".into(),
+            lid: 8,
+            rid: 8,
+            cost: 0,
+        },
+    ];
+
+    let paths = Lattice.convert_nbest(
+        &lexicon,
+        "きょういちがつついたちです",
+        1,
+        ConvertOptions {
+            dynamic_entries: dynamic_entries.clone(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(paths[0].surface, "今日1月1日です");
+    let date = paths[0]
+        .nodes
+        .iter()
+        .find(|node| node.surface == "1月1日")
+        .expect("dynamic entry node");
+    assert!(!date.is_unknown);
+    assert_eq!((date.lid, date.rid, date.word_cost), (7, 7, 0));
+
+    let paths = Lattice.convert_nbest(
+        &lexicon,
+        "こたは",
+        1,
+        ConvertOptions {
+            dynamic_entries,
+            ..Default::default()
+        },
+    );
+    assert_eq!(paths[0].surface, "湖多葉");
+    assert_eq!(paths[0].nodes.len(), 1);
+    assert_eq!(paths[0].nodes[0].surface, "湖多葉");
 }
