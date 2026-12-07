@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(Fcitx5Core REQUIRED)
 include(CTest)
+include(GNUInstallDirs)
 
 set(KOTOHA_FFI_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release" CACHE PATH
     "Directory containing libkotoha_ffi.so and kotoha_ffi_testgen")
@@ -21,11 +22,18 @@ add_library(kotoha_ffi SHARED IMPORTED GLOBAL)
 set_target_properties(kotoha_ffi PROPERTIES IMPORTED_LOCATION "${KOTOHA_FFI_LIBRARY}")
 
 add_library(kotoha SHARED src/kotoha_addon.cpp)
-set_target_properties(kotoha PROPERTIES PREFIX "" BUILD_RPATH "${KOTOHA_FFI_LIB_DIR}")
+# The addon lives in <libdir>/fcitx5 and its FFI library next to the other system
+# libraries, so an installed kotoha.so never needs the Cargo build directory (or
+# LD_LIBRARY_PATH) to resolve libkotoha_ffi.so.
+set_target_properties(kotoha PROPERTIES
+    PREFIX ""
+    BUILD_RPATH "${KOTOHA_FFI_LIB_DIR}"
+    INSTALL_RPATH "$ORIGIN/..;${CMAKE_INSTALL_FULL_LIBDIR}")
 target_include_directories(kotoha PRIVATE "${KOTOHA_FFI_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(kotoha PRIVATE Fcitx5::Core kotoha_ffi)
 
-install(TARGETS kotoha LIBRARY DESTINATION lib/fcitx5)
+install(TARGETS kotoha LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/fcitx5")
+install(FILES "${KOTOHA_FFI_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(FILES data/kotoha-addon.conf DESTINATION share/fcitx5/addon RENAME kotoha.conf)
 install(FILES data/kotoha.conf DESTINATION share/fcitx5/inputmethod)
 

@@ -117,7 +117,9 @@ bool plainPrintableAscii(const fcitx::Key &key, uint8_t *ch) {
 
 KotohaAddon::KotohaAddon(fcitx::Instance *instance)
     : stateFactory_([this](fcitx::InputContext &) { return new KotohaState(engine_.get()); }) {
-    instance->inputContextManager().registerProperty("kotoha", &stateFactory_);
+    // The engine must be open before the property is registered: fcitx builds a
+    // KotohaState for every already-focused InputContext while registering, and
+    // those sessions must never be created against a null engine.
     const std::string path = resolveDictionaryPath();
     char *error = nullptr;
     engine_.reset(kotoha_engine_new(path.c_str(), &error));
@@ -128,6 +130,7 @@ KotohaAddon::KotohaAddon(fcitx::Instance *instance)
     if (error) {
         kotoha_string_free(error);
     }
+    instance->inputContextManager().registerProperty("kotoha", &stateFactory_);
 }
 
 std::vector<fcitx::InputMethodEntry> KotohaAddon::listInputMethods() {
@@ -206,6 +209,12 @@ bool finishView(KotohaAddon *addon, KotohaState *state, fcitx::KeyEvent &keyEven
     }
     state->setMode(view.mode);
     addon->updateUI(ic, view);
+    if (view.passthrough) {
+        // updateUI cleared the preedit and candidates: the engine refused to
+        // compose in this focus, so the key belongs to the application and
+        // accepting it here would swallow it.
+        return true;
+    }
     keyEvent.filterAndAccept();
     return true;
 }
@@ -230,11 +239,14 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         return;
     }
     auto *session = state->session();
-    const bool password = ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
+    // Neither password fields nor any other sensitive surface may be inspected:
+    // surrounding text stays unread and the session is told to pass through.
+    const bool sensitive =
+        ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive);
     const std::string program = ic->program();
-    const std::string left = surroundingLeft(ic);
-    kotoha_session_set_context(session, program.c_str(), left.c_str(), password);
-    if (password) {
+    const std::string left = sensitive ? std::string() : surroundingLeft(ic);
+    kotoha_session_set_context(session, program.c_str(), left.c_str(), sensitive);
+    if (sensitive) {
         state->setMode("Direct");
         clearUI(ic);
         return;

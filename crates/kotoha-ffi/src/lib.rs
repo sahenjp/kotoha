@@ -54,8 +54,29 @@ pub struct KotohaSession {
     surrounding_left: String,
     is_password: bool,
     script_override: Option<ScriptOverride>,
+    neural_presentation: Option<NeuralPresentation>,
     last_clipboard_ingest: Option<Instant>,
 }
+
+/// The verifier's whole-composition preview, paired with the revision it was
+/// produced for. kotoha-core keeps the preview beside the lattice segments
+/// instead of inside them, so the presented view is rebuilt from it: the
+/// preedit, the focused candidate list and the committed text then all show
+/// the same surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NeuralPresentation {
+    revision: u64,
+    surface: String,
+}
+
+// The threading contract documented in include/kotoha.h: an engine may be
+// shared across threads, a session may only move between them.
+const _: () = {
+    const fn require_send_sync<T: Send + Sync>() {}
+    const fn require_send<T: Send>() {}
+    require_send_sync::<KotohaEngine>();
+    require_send::<KotohaSession>();
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScriptScope {
@@ -99,6 +120,7 @@ impl KotohaSession {
             surrounding_left: String::new(),
             is_password: false,
             script_override: None,
+            neural_presentation: None,
             last_clipboard_ingest: None,
         }
     }
@@ -106,6 +128,7 @@ impl KotohaSession {
     fn reset_live(&mut self) {
         self.live = LiveSession::new();
         self.script_override = None;
+        self.neural_presentation = None;
     }
 
     /// True when nothing about this focus may touch composition, history or
@@ -204,10 +227,7 @@ impl KotohaSession {
                     });
                     return;
                 }
-                let applied = self
-                    .live
-                    .apply_neural_result(view.revision, conversion.surface);
-                if !applied {
+                if !self.adopt_neural_surface(view.revision, conversion.surface) {
                     warn_once(|| "neural draft was stale; keeping the lattice result".to_owned());
                 }
             }
@@ -217,6 +237,28 @@ impl KotohaSession {
                 });
             }
         }
+    }
+
+    /// Adopts the verifier's preview as the presented composition. The lattice
+    /// itself is untouched, so the next candidate choice still comes from the
+    /// exact ranks the user sees behind the preview.
+    fn adopt_neural_surface(&mut self, revision: u64, surface: String) -> bool {
+        if !self.live.apply_neural_result(revision, surface.clone()) {
+            return false;
+        }
+        self.neural_presentation = Some(NeuralPresentation { revision, surface });
+        true
+    }
+
+    /// Drops a neural preview on both layers. `next_candidate` is the only core
+    /// operation that clears the override, so a forward/back pair restores the
+    /// selected candidate while the presented lattice becomes authoritative.
+    fn drop_neural_preview(&mut self) {
+        if self.neural_presentation.take().is_none() {
+            return;
+        }
+        self.live.next_candidate();
+        self.live.prev_candidate();
     }
 
     fn record_commit(&mut self, reading: &str, text: &str, was_corrected: bool) {
@@ -233,6 +275,9 @@ impl KotohaSession {
 
     fn decorated_view(&self) -> SessionView {
         let mut view = self.live.view();
+        if let Some(presentation) = self.active_presentation(view.revision) {
+            apply_neural_presentation(&mut view, presentation);
+        }
         if let Some(script) = self
             .script_override
             .filter(|script| script.revision == view.revision)
@@ -240,6 +285,14 @@ impl KotohaSession {
             apply_script_override(&mut view, script);
         }
         view
+    }
+
+    /// The preview the user is looking at for this revision, if any. Anything
+    /// that moves the composition advances the revision and retires it.
+    fn active_presentation(&self, revision: u64) -> Option<&NeuralPresentation> {
+        self.neural_presentation
+            .as_ref()
+            .filter(|presentation| presentation.revision == revision)
     }
 }
 
@@ -486,6 +539,32 @@ fn apply_script_override(view: &mut SessionView, script: ScriptOverride) {
     view.display_text = display;
 }
 
+/// Presents a whole-composition preview as one segment whose candidate 0 is the
+/// preview itself. Displaying it this way is what keeps the preedit, the
+/// candidate list and the commit text on exactly the same string.
+fn apply_neural_presentation(view: &mut SessionView, presentation: &NeuralPresentation) {
+    let surface = presentation.surface.clone();
+    let mut candidates = Vec::with_capacity(view.candidates.len() + 1);
+    candidates.push(surface.clone());
+    candidates.extend(
+        view.candidates
+            .iter()
+            .filter(|candidate| **candidate != surface)
+            .cloned(),
+    );
+    let mut display = surface.clone();
+    display.push_str(&view.pending_romaji);
+    view.segments = vec![kotoha_core::Segment {
+        start: 0,
+        end: view.reading.len(),
+        reading: view.reading.clone(),
+        surface,
+    }];
+    view.focused_segment = 0;
+    view.candidates = candidates;
+    view.display_text = display;
+}
+
 fn candidate_index(view: &SessionView) -> Option<usize> {
     let segment = view.segments.get(view.focused_segment)?;
     view.candidates
@@ -720,11 +799,18 @@ pub unsafe extern "C" fn kotoha_session_convert(session: *mut KotohaSession) -> 
     guard_ptr(|| {
         session_view_response(session, |session| {
             session.script_override = None;
+            let entering_selection = session.live.view().mode != SessionMode::Selecting;
             let reading = session.predicted_reading("");
             let snapshot = session.apply_edit(&reading, |live, lexicon| {
                 live.convert(lexicon);
             });
-            session.apply_neural(&snapshot);
+            // Only the transition into selection previews the verifier: a later
+            // Space press cycles the lattice candidates the user is looking at,
+            // so re-running the verifier there would replace the candidate that
+            // was just displayed.
+            if entering_selection {
+                session.apply_neural(&snapshot);
+            }
         })
     })
 }
@@ -759,12 +845,23 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
             session.script_override = None;
             let view = session.live.view();
             let count = view.candidates.len();
-            if view.mode == SessionMode::Selecting && index < count && count > 0 {
-                let current = candidate_index(&view).unwrap_or(0);
-                let steps = (index + count - current) % count;
-                for _ in 0..steps {
-                    session.live.next_candidate();
-                }
+            if view.mode != SessionMode::Selecting || count == 0 {
+                return;
+            }
+            // A live preview occupies presented slot 0 while the lattice ranks
+            // stay untouched behind it, so the displayed index is shifted.
+            let offset = if session.active_presentation(view.revision).is_some() {
+                1
+            } else {
+                0
+            };
+            let Some(target) = index.checked_sub(offset).filter(|target| *target < count) else {
+                return;
+            };
+            let current = candidate_index(&view).unwrap_or(0);
+            let steps = (target + count - current) % count;
+            for _ in 0..steps {
+                session.live.next_candidate();
             }
         })
     })
@@ -775,6 +872,7 @@ pub unsafe extern "C" fn kotoha_session_next_segment(session: *mut KotohaSession
     guard_ptr(|| {
         session_view_response(session, |session| {
             session.script_override = None;
+            session.drop_neural_preview();
             session.live.next_segment();
         })
     })
@@ -785,6 +883,7 @@ pub unsafe extern "C" fn kotoha_session_prev_segment(session: *mut KotohaSession
     guard_ptr(|| {
         session_view_response(session, |session| {
             session.script_override = None;
+            session.drop_neural_preview();
             session.live.prev_segment();
         })
     })
@@ -989,6 +1088,32 @@ mod tests {
             .position(|candidate| candidate.as_str() == Some(surface))
     }
 
+    /// The current view without going through an operation that edits it.
+    fn current_view(session: *mut KotohaSession) -> Value {
+        let session = unsafe { &*session };
+        serde_json::from_str(&view_json(session, false).expect("view json")).expect("view value")
+    }
+
+    /// The candidate the presentation marks as focused.
+    fn focused_candidate(view: &Value) -> String {
+        let index = view["candidate_index"].as_u64().expect("focused candidate") as usize;
+        view["candidates"][index]
+            .as_str()
+            .expect("candidate surface")
+            .to_owned()
+    }
+
+    /// The text the preedit renders: segment surfaces in order, then pending
+    /// romaji. It must always equal `display_text`, which is what gets committed.
+    fn preedit_text(view: &Value) -> String {
+        let mut text = String::new();
+        for segment in view["segments"].as_array().into_iter().flatten() {
+            text.push_str(segment["surface"].as_str().unwrap_or_default());
+        }
+        text.push_str(view["pending_romaji"].as_str().unwrap_or_default());
+        text
+    }
+
     fn history_entries(path: &Path) -> i64 {
         HistoryDb::open(path)
             .expect("history opens")
@@ -1022,6 +1147,66 @@ mod tests {
         assert_eq!(commit["reading"], "きょう");
         assert!(!unsafe { kotoha_session_is_composing(session) });
 
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    /// kotoha-core keeps a verifier preview beside the lattice segments instead
+    /// of inside them, so the view has to present it: the preedit, the candidate
+    /// list and the commit must never disagree, and cycling candidates must not
+    /// be overwritten by a second preview.
+    #[test]
+    fn neural_preview_keeps_display_candidates_and_commit_identical() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+
+        // Entering selection adopts the preview and commit emits exactly it.
+        let session = session_for(engine);
+        unsafe { type_text(session, "kyouhaame") };
+        let converted = unsafe { take_json(kotoha_session_convert(session)) };
+        assert_eq!(converted["mode"], "Selecting");
+        assert_eq!(converted["display_text"], preedit_text(&converted));
+        let revision = converted["revision"].as_u64().expect("revision");
+        let preview = "今日は雨が";
+        assert!(unsafe { &mut *session }.adopt_neural_surface(revision, preview.to_owned()));
+
+        let previewed = current_view(session);
+        assert_eq!(previewed["display_text"], preview);
+        assert_eq!(preedit_text(&previewed), preview, "the preedit shows the preview");
+        assert_eq!(previewed["segments"].as_array().expect("segments").len(), 1);
+        assert_eq!(previewed["segments"][0]["surface"], preview);
+        assert_eq!(previewed["candidates"][0], preview);
+        assert_eq!(focused_candidate(&previewed), preview);
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], preview);
+        assert_eq!(commit["reading"], "きょうはあめ");
+        unsafe { kotoha_session_free(session) };
+
+        // convert -> next_candidate -> commit emits the displayed candidate, and
+        // a further Space press cycles the lattice instead of re-previewing.
+        let session = session_for(engine);
+        unsafe { type_text(session, "kyouhaame") };
+        let converted = unsafe { take_json(kotoha_session_convert(session)) };
+        let revision = converted["revision"].as_u64().expect("revision");
+        assert!(unsafe { &mut *session }.adopt_neural_surface(revision, preview.to_owned()));
+
+        let cycled = unsafe { take_json(kotoha_session_next_candidate(session)) };
+        assert_eq!(cycled["mode"], "Selecting");
+        assert_ne!(cycled["display_text"], preview, "the preview was retired");
+        assert_eq!(cycled["display_text"], preedit_text(&cycled));
+        assert!(
+            candidate_position(&cycled, &focused_candidate(&cycled)).is_some(),
+            "the selected candidate is listed"
+        );
+
+        let re_cycled = unsafe { take_json(kotoha_session_convert(session)) };
+        assert_ne!(re_cycled["display_text"], preview);
+        assert_eq!(re_cycled["display_text"], preedit_text(&re_cycled));
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], re_cycled["display_text"]);
         unsafe {
             kotoha_session_free(session);
             kotoha_engine_free(engine);
