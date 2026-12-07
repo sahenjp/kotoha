@@ -39,10 +39,25 @@ impl PromptFormat {
                 let reading = reading_to_katakana(input.reading);
                 format!("\u{EE02}{}\u{EE00}{reading}\u{EE01}", input.context)
             }
-            Self::KotohaV1 => format!(
-                "<app:{}><rag:{}><ctx>{}<in>{}<out>",
-                input.app_domain, input.rag, input.context, input.reading
-            ),
+            Self::KotohaV1 => {
+                let domain = if input.app_domain.is_empty() {
+                    "generic"
+                } else {
+                    input.app_domain
+                };
+                let mut prompt = format!("<app:{domain}>");
+                if !input.rag.is_empty() {
+                    prompt.push_str("<rag:");
+                    prompt.push_str(input.rag);
+                    prompt.push('>');
+                }
+                prompt.push_str("<ctx>");
+                prompt.push_str(input.context);
+                prompt.push_str("<in>");
+                prompt.push_str(input.reading);
+                prompt.push_str("<out>");
+                prompt
+            }
         }
     }
 
@@ -87,6 +102,23 @@ mod tests {
         let prompt = PromptFormat::KotohaV1
             .render(PromptInput::new("きょう", "天気").with_metadata("editor", "買い物"));
         assert_eq!(prompt, "<app:editor><rag:買い物><ctx>天気<in>きょう<out>");
+    }
+
+    #[test]
+    fn kotoha_v1_empty_rag_omits_the_tag_and_empty_domain_defaults_to_generic() {
+        let input = PromptInput::new("きょう", "天気");
+        assert_eq!(
+            PromptFormat::KotohaV1.render(input),
+            "<app:generic><ctx>天気<in>きょう<out>"
+        );
+        assert_eq!(
+            PromptFormat::KotohaV1.render(input.with_metadata("editor", "")),
+            "<app:editor><ctx>天気<in>きょう<out>"
+        );
+        assert_eq!(
+            PromptFormat::KotohaV1.render(input.with_metadata("", "買い物")),
+            "<app:generic><rag:買い物><ctx>天気<in>きょう<out>"
+        );
     }
 
     #[test]

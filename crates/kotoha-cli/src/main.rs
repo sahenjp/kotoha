@@ -300,103 +300,73 @@ impl<'a> Pipeline<'a> {
         if normalized.is_empty() {
             return Ok(String::new());
         }
-        match self.options.mode {
-            ConvertMode::Lattice => Ok(self
+        if self.options.mode == ConvertMode::Lattice {
+            return Ok(self
                 .lattice_paths(request, 1)?
                 .first()
-                .map_or_else(String::new, |path| path.surface.clone())),
-            ConvertMode::Speculative => {
-                let hints = self.hints(request)?;
-                self.speculative(&normalized, request.context, hints.as_ref())
-            }
-            ConvertMode::Rescore => {
-                let top_k = self.options.top_k;
-                let lexicon = self.lexicon;
-                let engine = self
-                    .engine
-                    .as_mut()
-                    .ok_or("rescore mode requires --model")?;
-                let result = LatticeRescorer::new(engine, lexicon, PromptFormat::ZenzV3).rescore(
-                    &normalized,
-                    request.context,
-                    top_k,
-                )?;
-                Ok(result
-                    .candidates
-                    .first()
-                    .map_or_else(String::new, |candidate| candidate.surface.clone()))
-            }
+                .map_or_else(String::new, |path| path.surface.clone()));
         }
-    }
 
-    /// Speculative verification, splicing the spans history already settled.
-    ///
-    /// A cold context (no accepted history) is one plain speculative pass, so
-    /// items without personal data convert exactly as they do today. When
-    /// history did settle a span, the model renders the segments around it and
-    /// the span surface is taken from history verbatim; segments after a span
-    /// see the text produced so far as their left context.
-    fn speculative(
-        &mut self,
-        reading: &str,
-        context: &str,
-        hints: Option<&ContextHints>,
-    ) -> Result<String, Box<dyn Error>> {
-        let max_rounds = self.options.max_rounds;
+        let hints = self.hints(request)?;
+        let spans = hints.as_ref().map_or(&[][..], |hints| hints.spans.as_slice());
         let lexicon = self.lexicon;
         let engine = self
             .engine
             .as_mut()
-            .ok_or("speculative mode requires --model")?;
-        let spans: &[VerifiedSpan] = hints.map_or(&[], |hints| hints.spans.as_slice());
-        if spans.is_empty() {
-            return speculative_surface(engine, lexicon, max_rounds, reading, context);
-        }
-
-        let mut output = String::new();
-        let mut cursor = 0;
-        for span in spans {
-            let segment = &reading[cursor..span.start];
-            if !segment.is_empty() {
-                let left_context = composed_left_context(context, &output);
-                output.push_str(&speculative_surface(
-                    engine,
-                    lexicon,
-                    max_rounds,
-                    segment,
-                    &left_context,
-                )?);
+            .ok_or("speculative/rescore mode requires --model")?;
+        match self.options.mode {
+            ConvertMode::Lattice => unreachable!("lattice mode already converted"),
+            ConvertMode::Speculative => {
+                let mut converter =
+                    SpeculativeConverter::new(engine, lexicon, PromptFormat::ZenzV3)
+                        .with_max_rounds(self.options.max_rounds);
+                convert_with_spans(&normalized, request.context, spans, |reading, context| {
+                    Ok(converter.convert(reading, context)?.surface)
+                })
             }
-            output.push_str(&span.surface);
-            cursor = span.end;
+            ConvertMode::Rescore => {
+                let mut rescorer = LatticeRescorer::new(engine, lexicon, PromptFormat::ZenzV3);
+                convert_with_spans(&normalized, request.context, spans, |reading, context| {
+                    let result = rescorer.rescore(reading, context, self.options.top_k)?;
+                    Ok(result
+                        .candidates
+                        .into_iter()
+                        .next()
+                        .map_or_else(String::new, |candidate| candidate.surface))
+                })
+            }
         }
-        let tail = &reading[cursor..];
-        if !tail.is_empty() {
-            let left_context = composed_left_context(context, &output);
-            output.push_str(&speculative_surface(
-                engine,
-                lexicon,
-                max_rounds,
-                tail,
-                &left_context,
-            )?);
-        }
-        Ok(output)
     }
 }
 
-/// One speculative round-trip over a reading segment.
-fn speculative_surface(
-    engine: &mut LlamaEngine,
-    lexicon: &dyn Lexicon,
-    max_rounds: usize,
+/// Uses the committed surfaces verbatim and sends the intervening segments to
+/// the model with the caller's context and the conversion emitted so far.
+fn convert_with_spans(
     reading: &str,
     context: &str,
+    spans: &[VerifiedSpan],
+    mut convert_segment: impl FnMut(&str, &str) -> Result<String, Box<dyn Error>>,
 ) -> Result<String, Box<dyn Error>> {
-    let conversion = SpeculativeConverter::new(engine, lexicon, PromptFormat::ZenzV3)
-        .with_max_rounds(max_rounds)
-        .convert(reading, context)?;
-    Ok(conversion.surface)
+    if spans.is_empty() {
+        return convert_segment(reading, context);
+    }
+
+    let mut output = String::new();
+    let mut cursor = 0;
+    for span in spans {
+        let segment = &reading[cursor..span.start];
+        if !segment.is_empty() {
+            let left_context = composed_left_context(context, &output);
+            output.push_str(&convert_segment(segment, &left_context)?);
+        }
+        output.push_str(&span.surface);
+        cursor = span.end;
+    }
+    if cursor < reading.len() {
+        let left_context = composed_left_context(context, &output);
+        output.push_str(&convert_segment(&reading[cursor..], &left_context)?);
+    }
+    Ok(output)
 }
 
 /// Left context for a segment: the caller's text plus what was just produced.
@@ -665,6 +635,30 @@ mod tests {
             "お世話になった佳苗"
         );
         assert_eq!(composed_left_context("", "佳苗"), "佳苗");
+    }
+
+    #[test]
+    fn neural_conversion_preserves_every_accepted_history_occurrence() {
+        let reading = "かなえさん、かなえさん";
+        let history = [HistoryPair {
+            reading: "かなえ".to_owned(),
+            surface: "佳苗".to_owned(),
+        }];
+        let hints = ContextHints::resolve(reading, "", "generic", &history).expect("resolve");
+        let mut segments = Vec::new();
+        let output = convert_with_spans(reading, "", &hints.spans, |segment, context| {
+            segments.push((segment.to_owned(), context.to_owned()));
+            Ok(segment.to_owned())
+        })
+        .expect("convert");
+        assert_eq!(output, "佳苗さん、佳苗さん");
+        assert_eq!(
+            segments,
+            [
+                ("さん、".to_owned(), "佳苗".to_owned()),
+                ("さん".to_owned(), "佳苗さん、佳苗".to_owned()),
+            ]
+        );
     }
 
     #[test]

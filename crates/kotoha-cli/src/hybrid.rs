@@ -17,9 +17,9 @@
 //!    therefore produces no span, no dynamic entry and no prompt change: the
 //!    speculative run stays byte-identical to a cold one.
 
-use kotoha_context::history::{classify_match, normalize_reading};
+use kotoha_context::history::classify_match;
 use kotoha_context::{AppDomain, ContextError, HistoryDb, HistoryMatch, domain_dynamic_entries};
-use kotoha_core::{DynamicEntry, HistoryBoosts};
+use kotoha_core::{DynamicEntry, HistoryBoosts, kata_to_hira};
 use serde::Deserialize;
 
 /// Hints requested from the history store per conversion.
@@ -77,7 +77,7 @@ impl ContextHints {
         history: &[HistoryPair],
     ) -> Result<Self, ContextError> {
         let domain = AppDomain::from_tag(app_domain);
-        let target = normalize_reading(reading);
+        let target = kata_to_hira(reading);
         let mut db = HistoryDb::open_in_memory()?;
         for pair in history {
             if pair.reading.trim().is_empty() || pair.surface.trim().is_empty() {
@@ -119,15 +119,17 @@ fn verified_spans(target: &str, matches: &[HistoryMatch]) -> Vec<VerifiedSpan> {
         if hit.reading.is_empty() {
             continue;
         }
-        let Some(start) = accepted_occurrence(target, &hit.reading) else {
-            continue;
-        };
-        pooled.push(VerifiedSpan {
-            start,
-            end: start + hit.reading.len(),
-            surface: hit.surface.clone(),
-            score: hit.score,
-        });
+        for (start, matched) in target.match_indices(hit.reading.as_str()) {
+            let end = start + matched.len();
+            if classify_match(target, start, end).is_accepted() {
+                pooled.push(VerifiedSpan {
+                    start,
+                    end,
+                    surface: hit.surface.clone(),
+                    score: hit.score,
+                });
+            }
+        }
     }
     pooled.sort_by(|left, right| {
         right
@@ -146,14 +148,6 @@ fn verified_spans(target: &str, matches: &[HistoryMatch]) -> Vec<VerifiedSpan> {
     }
     spans.sort_by_key(|span| span.start);
     spans
-}
-
-/// First occurrence of `needle` whose surroundings make it a word.
-fn accepted_occurrence(target: &str, needle: &str) -> Option<usize> {
-    target
-        .match_indices(needle)
-        .map(|(start, _)| start)
-        .find(|&start| classify_match(target, start, start + needle.len()).is_accepted())
 }
 
 #[cfg(test)]

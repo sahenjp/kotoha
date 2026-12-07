@@ -230,7 +230,8 @@ impl HistoryDb {
         let context_key = context_tokens(left_context).join(TOKEN_SEPARATOR);
         let correction = i64::from(was_corrected);
         let now = epoch_seconds();
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             UPSERT_ENTRY,
             params![
                 reading_hira,
@@ -242,17 +243,12 @@ impl HistoryDb {
             ],
         )?;
         if was_corrected {
-            self.conn.execute(
+            tx.execute(
                 INSERT_CORRECTION_EVENT,
-                params![
-                    normalize_reading(reading),
-                    surface,
-                    app_domain.as_tag(),
-                    context_key,
-                    now
-                ],
+                params![reading_hira, surface, app_domain.as_tag(), context_key, now],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -710,6 +706,26 @@ mod tests {
         assert_eq!(normalize_reading("カナエ"), "かなえ");
         assert_eq!(normalize_reading(" かなえ "), "かなえ");
         assert_eq!(normalize_reading("イチガツツイタチ"), "いちがつついたち");
+    }
+
+    #[test]
+    fn record_commit_rolls_back_when_the_correction_event_fails() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER reject_correction BEFORE INSERT ON correction_events
+                 BEGIN SELECT RAISE(ABORT, 'correction rejected'); END;",
+            )
+            .expect("create trigger");
+
+        assert!(
+            db.record_commit("かなえ", "佳苗", AppDomain::Chat, "", true)
+                .is_err()
+        );
+        let hits = db
+            .query_for_reading("かなえ", "", AppDomain::Chat, 4)
+            .expect("query");
+        assert!(hits.matches.is_empty());
     }
 
     #[test]

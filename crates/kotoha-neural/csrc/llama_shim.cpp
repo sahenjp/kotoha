@@ -9,7 +9,6 @@
 #include <limits>
 #include <mutex>
 #include <new>
-#include <unordered_set>
 #include <vector>
 
 struct KotohaLlama {
@@ -23,6 +22,23 @@ struct KotohaLlama {
 };
 
 namespace {
+
+struct BatchGuard {
+    explicit BatchGuard(int32_t n_tokens) : batch(llama_batch_init(n_tokens, 0, 1)) {}
+    ~BatchGuard() { llama_batch_free(batch); }
+
+    BatchGuard(const BatchGuard &) = delete;
+    BatchGuard &operator=(const BatchGuard &) = delete;
+
+    bool valid(int32_t n_tokens) const {
+        return batch.token != nullptr && batch.pos != nullptr && batch.seq_id != nullptr &&
+            batch.n_seq_id != nullptr && batch.logits != nullptr &&
+            std::all_of(batch.seq_id, batch.seq_id + n_tokens,
+                        [](const llama_seq_id *ids) { return ids != nullptr; });
+    }
+
+    llama_batch batch;
+};
 
 void quiet_log_callback(enum ggml_log_level, const char *, void *) {}
 
@@ -38,6 +54,11 @@ void init_backend_once() {
 
 bool valid_tokens(const int32_t *tokens, int32_t n_tokens) {
     return n_tokens >= 0 && (n_tokens == 0 || tokens != nullptr);
+}
+
+bool fits_context(const KotohaLlama *engine, int32_t n_prompt, int32_t n_following = 0) {
+    const uint32_t total = static_cast<uint32_t>(n_prompt) + static_cast<uint32_t>(n_following);
+    return total <= engine->n_ctx && total <= static_cast<uint32_t>(INT32_MAX);
 }
 
 std::vector<llama_token> copy_tokens(const int32_t *tokens, int32_t n_tokens) {
@@ -58,114 +79,65 @@ size_t raw_lcp(const std::vector<llama_token> &cached, const std::vector<llama_t
     return i;
 }
 
-int clear_or_trim_cache(KotohaLlama *engine, int32_t lcp) {
-    llama_memory_t mem = llama_get_memory(engine->ctx);
-    if (lcp == 0) {
-        llama_memory_clear(mem, false);
-        return 0;
-    }
-    return llama_memory_seq_rm(mem, 0, lcp, -1) ? 0 : -20;
+void clear_cache(KotohaLlama *engine) {
+    llama_memory_clear(llama_get_memory(engine->ctx), false);
+    engine->cached_tokens.clear();
 }
 
-// Prepares sequence 0 so that exactly target[0..lcp) remains cached.  When the
-// first draft/scored token must be predicted, the caller passes n_prompt so
-// the final prompt token is re-evaluated and therefore has valid logits.
-int prepare_prefix_cache(
+int decode_cached_suffix(
     KotohaLlama *engine,
-    const std::vector<llama_token> &target,
-    int32_t n_prompt,
-    int32_t *out_lcp) {
-    int32_t lcp = static_cast<int32_t>(raw_lcp(engine->cached_tokens, target));
-    if (n_prompt > 0) {
-        lcp = std::min(lcp, n_prompt - 1);
-    } else {
-        lcp = 0;
-    }
-
-    const int rc = clear_or_trim_cache(engine, lcp);
-    if (rc != 0) {
-        engine->cached_tokens.clear();
-        llama_memory_clear(llama_get_memory(engine->ctx), false);
-        return rc;
-    }
-    *out_lcp = lcp;
-    return 0;
-}
-
-int decode_suffix(
-    KotohaLlama *engine,
-    const std::vector<llama_token> &target,
-    int32_t lcp,
-    const std::unordered_set<int32_t> &logit_positions,
-    std::vector<int32_t> &output_ordinals) {
-    if (lcp < 0 || static_cast<size_t>(lcp) > target.size()) {
-        return -21;
-    }
-    const int32_t n_suffix = static_cast<int32_t>(target.size()) - lcp;
-    if (n_suffix <= 0) {
-        return -22;
-    }
-    if (static_cast<uint32_t>(n_suffix) > engine->n_batch) {
+    std::vector<llama_token> &target,
+    int32_t first_logit_pos,
+    int32_t &lcp) {
+    const int32_t n_target = static_cast<int32_t>(target.size());
+    // Re-evaluate at least the final prompt token to get its logits.
+    lcp = std::min(static_cast<int32_t>(raw_lcp(engine->cached_tokens, target)), first_logit_pos);
+    if (static_cast<uint32_t>(n_target - lcp) > engine->n_batch) {
         return -23;
     }
-    if (target.size() > engine->n_ctx) {
-        return -24;
+
+    llama_memory_t mem = llama_get_memory(engine->ctx);
+    if (lcp == 0 || !llama_memory_seq_rm(mem, 0, lcp, -1)) {
+        // Recurrent and hybrid models can require a full sequence reset.
+        clear_cache(engine);
+        lcp = 0;
+        if (static_cast<uint32_t>(n_target) > engine->n_batch) {
+            return -23;
+        }
+    } else {
+        engine->cached_tokens.resize(static_cast<size_t>(lcp));
     }
 
-    llama_batch batch = llama_batch_init(n_suffix, 0, 1);
-    if (batch.token == nullptr || batch.pos == nullptr || batch.seq_id == nullptr ||
-        batch.n_seq_id == nullptr || batch.logits == nullptr) {
-        if (batch.token != nullptr || batch.pos != nullptr || batch.seq_id != nullptr ||
-            batch.n_seq_id != nullptr || batch.logits != nullptr) {
-            llama_batch_free(batch);
-        }
+    const int32_t n_suffix = n_target - lcp;
+    BatchGuard guard(n_suffix);
+    if (!guard.valid(n_suffix)) {
         return -25;
     }
 
-    output_ordinals.assign(static_cast<size_t>(n_suffix), -1);
-    int32_t output_count = 0;
+    llama_batch &batch = guard.batch;
     batch.n_tokens = n_suffix;
-    batch.embd = nullptr;
     for (int32_t i = 0; i < n_suffix; ++i) {
         const int32_t global_pos = lcp + i;
         batch.token[i] = target[static_cast<size_t>(global_pos)];
         batch.pos[i] = global_pos;
         batch.n_seq_id[i] = 1;
         batch.seq_id[i][0] = 0;
-        const bool wants_logits = logit_positions.count(global_pos) != 0;
-        batch.logits[i] = wants_logits ? 1 : 0;
-        if (wants_logits) {
-            output_ordinals[static_cast<size_t>(i)] = output_count++;
-        }
+        batch.logits[i] = global_pos >= first_logit_pos ? 1 : 0;
     }
 
-    const int rc = llama_decode(engine->ctx, batch);
-    llama_batch_free(batch);
-    if (rc != 0) {
-        engine->cached_tokens.clear();
-        llama_memory_clear(llama_get_memory(engine->ctx), false);
+    if (llama_decode(engine->ctx, batch) != 0) {
+        clear_cache(engine);
         return -30;
     }
 
-    engine->cached_tokens = target;
+    engine->cached_tokens.swap(target);
     return 0;
 }
 
-const float *logits_at_global_position(
-    KotohaLlama *engine,
-    int32_t lcp,
-    const std::vector<int32_t> &output_ordinals,
-    int32_t global_pos) {
-    if (global_pos < lcp) {
-        return nullptr;
-    }
-    const size_t batch_index = static_cast<size_t>(global_pos - lcp);
-    if (batch_index >= output_ordinals.size() || output_ordinals[batch_index] < 0) {
-        return nullptr;
-    }
+const float *logits_at_global_position(KotohaLlama *engine, int32_t lcp, int32_t global_pos) {
     // llama_get_logits_ith takes the original batch token index for
     // non-negative ids; output_ids then maps it to the compact output row.
-    return llama_get_logits_ith(engine->ctx, static_cast<int32_t>(batch_index));
+    return llama_get_logits_ith(engine->ctx, global_pos - lcp);
 }
 
 int32_t argmax_token(const float *logits, int32_t n_vocab) {
@@ -215,28 +187,20 @@ int decode_one_appended_token(KotohaLlama *engine, int32_t token) {
     if (engine->cached_tokens.size() >= engine->n_ctx) {
         return -40;
     }
-    llama_batch batch = llama_batch_init(1, 0, 1);
-    if (batch.token == nullptr || batch.pos == nullptr || batch.seq_id == nullptr ||
-        batch.n_seq_id == nullptr || batch.logits == nullptr) {
-        if (batch.token != nullptr || batch.pos != nullptr || batch.seq_id != nullptr ||
-            batch.n_seq_id != nullptr || batch.logits != nullptr) {
-            llama_batch_free(batch);
-        }
+    BatchGuard guard(1);
+    if (!guard.valid(1)) {
         return -41;
     }
+    llama_batch &batch = guard.batch;
     batch.n_tokens = 1;
-    batch.embd = nullptr;
     batch.token[0] = token;
     batch.pos[0] = static_cast<llama_pos>(engine->cached_tokens.size());
     batch.n_seq_id[0] = 1;
     batch.seq_id[0][0] = 0;
     batch.logits[0] = 1;
 
-    const int rc = llama_decode(engine->ctx, batch);
-    llama_batch_free(batch);
-    if (rc != 0) {
-        engine->cached_tokens.clear();
-        llama_memory_clear(llama_get_memory(engine->ctx), false);
+    if (llama_decode(engine->ctx, batch) != 0) {
+        clear_cache(engine);
         return -42;
     }
     engine->cached_tokens.push_back(token);
@@ -402,8 +366,11 @@ int32_t kotoha_llama_verify_draft(
         n_prompt <= 0 || n_draft < 0) {
         return -2;
     }
-    if (static_cast<uint32_t>(n_draft + 1) > ctx->max_outputs) {
+    if (static_cast<uint32_t>(n_draft) >= ctx->max_outputs) {
         return -26;
+    }
+    if (!fits_context(ctx, n_prompt, n_draft)) {
+        return -24;
     }
 
     try {
@@ -411,21 +378,10 @@ int32_t kotoha_llama_verify_draft(
         const std::vector<llama_token> draft = copy_tokens(draft_tokens, n_draft);
         target.insert(target.end(), draft.begin(), draft.end());
 
-        int32_t lcp = 0;
-        int rc = prepare_prefix_cache(ctx, target, n_prompt, &lcp);
-        if (rc != 0) {
-            return rc;
-        }
-
         const int32_t first_prediction_pos = n_prompt - 1;
         const int32_t final_prediction_pos = n_prompt + n_draft - 1;
-        std::unordered_set<int32_t> logit_positions;
-        for (int32_t pos = first_prediction_pos; pos <= final_prediction_pos; ++pos) {
-            logit_positions.insert(pos);
-        }
-
-        std::vector<int32_t> output_ordinals;
-        rc = decode_suffix(ctx, target, lcp, logit_positions, output_ordinals);
+        int32_t lcp = 0;
+        const int rc = decode_cached_suffix(ctx, target, first_prediction_pos, lcp);
         if (rc != 0) {
             return rc;
         }
@@ -438,7 +394,7 @@ int32_t kotoha_llama_verify_draft(
 
         for (int32_t j = 0; j < n_draft; ++j) {
             const int32_t pos = n_prompt - 1 + j;
-            const float *logits = logits_at_global_position(ctx, lcp, output_ordinals, pos);
+            const float *logits = logits_at_global_position(ctx, lcp, pos);
             if (logits == nullptr) {
                 return -50;
             }
@@ -452,8 +408,7 @@ int32_t kotoha_llama_verify_draft(
             sum_logprob += logprob_token(logits, n_vocab, draft[static_cast<size_t>(j)]);
         }
 
-        const float *final_logits =
-            logits_at_global_position(ctx, lcp, output_ordinals, final_prediction_pos);
+        const float *final_logits = logits_at_global_position(ctx, lcp, final_prediction_pos);
         if (final_logits == nullptr) {
             return -51;
         }
@@ -469,10 +424,11 @@ int32_t kotoha_llama_verify_draft(
         out_result->correction_token = correction_token;
         out_result->eos_after_draft = eos_after_draft ? 1 : 0;
         out_result->sum_logprob = sum_logprob;
-        out_result->evaluated_tokens = static_cast<int32_t>(target.size()) - lcp;
+        out_result->evaluated_tokens = final_prediction_pos + 1 - lcp;
         out_result->cached_prefix_tokens = lcp;
         return 0;
     } catch (...) {
+        clear_cache(ctx);
         return -99;
     }
 }
@@ -492,8 +448,11 @@ int32_t kotoha_llama_score_candidate(
         !valid_tokens(cand_tokens, n_cand) || n_prompt <= 0 || n_cand < 0) {
         return -2;
     }
-    if (static_cast<uint32_t>(n_cand + 1) > ctx->max_outputs) {
+    if (static_cast<uint32_t>(n_cand) >= ctx->max_outputs) {
         return -27;
+    }
+    if (!fits_context(ctx, n_prompt, n_cand)) {
+        return -24;
     }
 
     try {
@@ -501,21 +460,10 @@ int32_t kotoha_llama_score_candidate(
         const std::vector<llama_token> candidate = copy_tokens(cand_tokens, n_cand);
         target.insert(target.end(), candidate.begin(), candidate.end());
 
-        int32_t lcp = 0;
-        int rc = prepare_prefix_cache(ctx, target, n_prompt, &lcp);
-        if (rc != 0) {
-            return rc;
-        }
-
         const int32_t first_prediction_pos = n_prompt - 1;
         const int32_t final_prediction_pos = n_prompt + n_cand - 1;
-        std::unordered_set<int32_t> logit_positions;
-        for (int32_t pos = first_prediction_pos; pos <= final_prediction_pos; ++pos) {
-            logit_positions.insert(pos);
-        }
-
-        std::vector<int32_t> output_ordinals;
-        rc = decode_suffix(ctx, target, lcp, logit_positions, output_ordinals);
+        int32_t lcp = 0;
+        const int rc = decode_cached_suffix(ctx, target, first_prediction_pos, lcp);
         if (rc != 0) {
             return rc;
         }
@@ -523,15 +471,13 @@ int32_t kotoha_llama_score_candidate(
         const int32_t n_vocab = llama_vocab_n_tokens(ctx->vocab);
         double sum = 0.0;
         for (int32_t j = 0; j < n_cand; ++j) {
-            const float *logits =
-                logits_at_global_position(ctx, lcp, output_ordinals, n_prompt - 1 + j);
+            const float *logits = logits_at_global_position(ctx, lcp, first_prediction_pos + j);
             if (logits == nullptr) {
                 return -50;
             }
             sum += logprob_token(logits, n_vocab, candidate[static_cast<size_t>(j)]);
         }
-        const float *final_logits =
-            logits_at_global_position(ctx, lcp, output_ordinals, final_prediction_pos);
+        const float *final_logits = logits_at_global_position(ctx, lcp, final_prediction_pos);
         if (final_logits == nullptr) {
             return -51;
         }
@@ -539,6 +485,7 @@ int32_t kotoha_llama_score_candidate(
         *out_sum_logprob = static_cast<float>(sum);
         return 0;
     } catch (...) {
+        clear_cache(ctx);
         return -99;
     }
 }
@@ -561,19 +508,14 @@ int32_t kotoha_llama_generate_greedy(
         (max_new_tokens > 0 && out_tokens == nullptr)) {
         return -2;
     }
+    if (!fits_context(ctx, n_prompt)) {
+        return -24;
+    }
 
     try {
         std::vector<llama_token> prompt = copy_tokens(prompt_tokens, n_prompt);
         int32_t lcp = 0;
-        int rc = prepare_prefix_cache(ctx, prompt, n_prompt, &lcp);
-        if (rc != 0) {
-            return rc;
-        }
-
-        std::unordered_set<int32_t> logit_positions;
-        logit_positions.insert(n_prompt - 1);
-        std::vector<int32_t> output_ordinals;
-        rc = decode_suffix(ctx, prompt, lcp, logit_positions, output_ordinals);
+        int rc = decode_cached_suffix(ctx, prompt, n_prompt - 1, lcp);
         if (rc != 0) {
             return rc;
         }
@@ -584,7 +526,7 @@ int32_t kotoha_llama_generate_greedy(
             const int32_t last_pos = static_cast<int32_t>(ctx->cached_tokens.size()) - 1;
             const float *logits = nullptr;
             if (last_pos == n_prompt - 1 && produced == 0) {
-                logits = logits_at_global_position(ctx, lcp, output_ordinals, last_pos);
+                logits = logits_at_global_position(ctx, lcp, last_pos);
             } else {
                 logits = llama_get_logits_ith(ctx->ctx, 0);
             }
@@ -608,6 +550,7 @@ int32_t kotoha_llama_generate_greedy(
         *out_len = produced;
         return 0;
     } catch (...) {
+        clear_cache(ctx);
         return -99;
     }
 }
