@@ -56,8 +56,10 @@ ms/query = mean latency per query in milliseconds.
 ## Conclusions
 
 * On Vulkan0 the LFM2-350M hybrids are the fastest 350M-class prefillers by a
-  wide margin (Conv-stack friendly kernels), while remaining roughly an order
-  of magnitude above the Zenz reference on decode for the same content.
+  wide margin (Conv-stack friendly kernels): `LFM2-350M-Q4_K_M` reaches
+  ~1.84x the `tg32` and ~1.89x the `pp64` throughput of
+  `zenz-v3-medium-ultra`, and ~1.94x the `tg32` of `nagamochi-v1-stage1`,
+  while compressing 1.20x more characters per token.
 * The Zenz small model keeps the lowest absolute latency per query, which
   matters for keystroke-level IME latency budgets; LFM2/llm-jp trade latency
   for compression and context capability.

@@ -22,6 +22,7 @@ from train.dataset_builder import (
     build_stage1_record,
     build_stage2_curated_examples,
     build_stage2_history_records,
+    enforce_stage3_budget,
     format_kotoha_prompt,
     harvest_mozc_hard_negatives,
     kotoha_cli_converter,
@@ -38,6 +39,7 @@ from train.train_kotoha import (
     dpo_loss,
     dry_run,
     gguf_conversion_commands,
+    grad_accum_plan,
     load_and_validate_dataset,
     resolve_config,
     simpo_loss,
@@ -51,6 +53,10 @@ MOZC_KDICT = Path("/home/sahen/Projects/IME/data/mozc.kdict")
 # A deterministic fake tokenizer: 1 token per character. Good enough to test
 # mask boundaries and budgets without any heavy dependency.
 class FakeTokenizer:
+    # Deliberately NOT 1: the teacher labels must never contain the mask/1
+    # sentinel, so a distinct EOS value makes any regression obvious.
+    eos_token_id = 7
+
     def encode(self, text: str) -> list[int]:
         return [ord(c) for c in text]
 
@@ -326,14 +332,36 @@ class TestStage3Harvest:
 
 class TestLossMask:
     def test_mask_boundaries(self):
-        mask = sft_loss_mask(prompt_len=7, total_len=11)
-        assert mask == [-100] * 7 + [1] * 4
+        labels = sft_loss_mask([1, 2, 3], [4, 5], eos_token_id=7)
+        assert labels == [-100, -100, -100, 4, 5, 7]
 
     def test_mask_requires_completion(self):
         with pytest.raises(ValueError):
-            sft_loss_mask(prompt_len=5, total_len=5)
+            sft_loss_mask([1, 2], [], eos_token_id=7)
         with pytest.raises(ValueError):
-            sft_loss_mask(prompt_len=6, total_len=5)
+            sft_loss_mask([1, 2], [3], eos_token_id=None)
+
+    def test_teacher_labels_are_real_ids_plus_eos_never_1(self):
+        tokenizer = FakeTokenizer()
+        prompt = format_kotoha_prompt(reading="かなえ", target="")
+        example = build_sft_example(prompt, "佳苗", tokenizer)
+        completion_ids = [ord(c) for c in "佳苗"]
+        # Prompt positions masked; completion carries REAL token ids + EOS.
+        assert example["labels"][: example["prompt_len"]] == [-100] * example["prompt_len"]
+        assert example["labels"][example["prompt_len"]:] == completion_ids + [7]
+        assert 1 not in example["labels"]  # never the 1 mask/BOS sentinel
+        # input_ids align 1:1 with labels (prompt + completion + single EOS).
+        assert len(example["input_ids"]) == len(example["labels"])
+        assert example["input_ids"][example["prompt_len"]:] == completion_ids + [7]
+
+    def test_teacher_labels_reject_tokenizer_without_eos(self):
+        class NoEos:
+            def encode(self, text: str) -> list[int]:
+                return [ord(c) for c in text]
+
+        prompt = format_kotoha_prompt(reading="かなえ", target="")
+        with pytest.raises(ValueError, match="eos_token_id"):
+            build_sft_example(prompt, "佳苗", NoEos())
 
     def test_build_sft_example(self):
         tokenizer = FakeTokenizer()
@@ -342,8 +370,7 @@ class TestLossMask:
         # prompt + completion + single EOS token
         assert example["prompt_len"] == len(prompt)
         assert example["input_ids"][: example["prompt_len"]] == [ord(c) for c in prompt]
-        assert example["labels"][: example["prompt_len"]] == [-100] * len(prompt)
-        assert example["labels"][example["prompt_len"]:] == [1] * (2 + 1)
+        assert example["labels"][example["prompt_len"]:] == [ord("佳"), ord("苗"), 7]
         # Mask counts match token counts.
         assert len(example["labels"]) == len(example["input_ids"])
         assert sum(1 for x in example["labels"] if x == -100) == example["prompt_len"]
@@ -546,3 +573,189 @@ class TestTrainingCLI:
         write_jsonl(harvested, path)
         assert path.exists()
         assert "chosen" in json.loads(path.read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------
+# P1 critic fixes: teacher labels, grad-accum plan, stage-to-stage chaining
+# --------------------------------------------------------------------------
+
+class TestGradAccumPlan:
+    def test_even_dataset_triggers_updates(self):
+        # 8 micro-steps / grad_accum 4: updates on every 4th micro-step.
+        plan = grad_accum_plan(8, 4)
+        assert plan == [False, False, False, True, False, False, False, True]
+        assert sum(plan) == 2
+
+    def test_tail_remainder_is_flushed(self):
+        # 6 micro-steps / grad_accum 4: the final flag must fire so the
+        # 2 accumulated micro-batches are not dropped at epoch end.
+        plan = grad_accum_plan(6, 4)
+        assert plan == [False, False, False, True, False, True]
+        assert sum(plan) == 2
+
+    def test_exact_division_has_no_extra_flush(self):
+        assert grad_accum_plan(2, 2) == [False, True]
+        assert grad_accum_plan(4, 2) == [False, True, False, True]
+
+    def test_rejects_nonpositive_accum_or_steps(self):
+        with pytest.raises(ValueError):
+            grad_accum_plan(4, 0)
+        with pytest.raises(ValueError):
+            grad_accum_plan(-1, 4)
+
+
+class TestBaseModelChaining:
+    @staticmethod
+    def make_args(**overrides):
+        return TestTrainingCLI.make_args(**overrides)
+
+    def test_resolve_config_accepts_local_checkpoint_dir(self, tmp_path: Path):
+        # Stage-to-stage chaining: --base-model must accept ANY local
+        # checkpoint directory (e.g. Stage 1's --out-dir), not just presets.
+        config = resolve_config(self.make_args(base_model=str(tmp_path)))
+        assert config.base_model == str(tmp_path)
+
+    def test_resolve_config_rejects_missing_checkpoint_path(self, tmp_path: Path):
+        with pytest.raises(ValueError, match="local checkpoint"):
+            resolve_config(self.make_args(base_model=str(tmp_path / "missing")))
+
+    def test_cli_main_dry_run_accepts_local_checkpoint_dir(self, tmp_path: Path, capsys):
+        from train.train_kotoha import main
+
+        records = build_stage1_code_mix_records()
+        path = tmp_path / "stage1.jsonl"
+        write_jsonl(records, path)
+        code = main([
+            "--stage", "1", "--preset", "rtx3070_lora",
+            "--base-model", str(tmp_path),
+            "--train-jsonl", str(path),
+            "--out-dir", str(tmp_path / "out-stage1"),
+            "--dry-run",
+        ])
+        assert code == 0
+        out = capsys.readouterr().out
+        assert f'"base_model": "{tmp_path}"' in out
+        assert "convert_hf_to_gguf.py" in out
+
+
+# --------------------------------------------------------------------------
+# P2 critic fixes: stage 3 budget, nbest=1 CLI parsing, KotohaV1 parity
+# --------------------------------------------------------------------------
+
+class TestStage3Budget:
+    def test_harvest_trims_stage3_prompt_to_budget(self):
+        harvested = harvest_mozc_hard_negatives(
+            [("かなえ", "佳苗")],
+            convert_fn=lambda r, k: ["叶え", "佳苗"],
+            left_ctx="あ" * 1000, budget_tokens=64,
+        )
+        assert harvested, "must still harvest after trimming context"
+        assert len(harvested[0]["prompt"]) <= 64
+        parsed = parse_kotoha_prompt(harvested[0]["prompt"])
+        assert parsed.reading == "かなえ"
+
+    def test_harvest_trims_rag_when_context_alone_cannot_fit(self):
+        harvested = harvest_mozc_hard_negatives(
+            [("かなえ", "佳苗")],
+            convert_fn=lambda r, k: ["叶え", "佳苗"],
+            domain="code", rag="clipboard:" + "あ" * 100, budget_tokens=48,
+        )
+        assert harvested
+        assert len(harvested[0]["prompt"]) <= 48
+        assert "<rag:" in harvested[0]["prompt"]  # trimmed, not dropped
+
+    def test_harvest_raises_when_reading_alone_exceeds_budget(self):
+        with pytest.raises(ValueError, match="exceeds token budget"):
+            harvest_mozc_hard_negatives(
+                [("あ" * 100, "読")], convert_fn=lambda r, k: ["ミス"],
+                budget_tokens=32,
+            )
+
+    def test_load_and_validate_trims_oversized_stage3_prompt(self, tmp_path: Path):
+        prompt = format_kotoha_prompt(
+            domain="code", rag="clipboard:def f():",
+            left_ctx="あ" * 1000, reading="かなえ",
+        )
+        record = {"prompt": prompt, "chosen": "佳苗", "rejected": "叶え"}
+        path = tmp_path / "s3.jsonl"
+        write_jsonl([record], path)
+        loaded = load_and_validate_dataset([str(path)], stage=3, max_prompt_tokens=128)
+        assert len(loaded[0]["prompt"]) <= 128
+        assert loaded[0]["chosen"] == "佳苗"
+        # The trimmed prompt must still be a valid, reversible Kotoha prompt.
+        assert parse_kotoha_prompt(loaded[0]["prompt"]).format() == loaded[0]["prompt"]
+
+    def test_load_and_validate_stage3_enforces_budget(self, tmp_path: Path):
+        record = {
+            "prompt": format_kotoha_prompt(reading="あ" * 200, target=""),
+            "chosen": "読", "rejected": "ミス",
+        }
+        path = tmp_path / "s3.jsonl"
+        write_jsonl([record], path)
+        with pytest.raises(ValueError, match="exceeds token budget"):
+            load_and_validate_dataset([str(path)], stage=3, max_prompt_tokens=32)
+
+
+class TestKotohaCliConverterNbest:
+    class _Proc:
+        def __init__(self, stdout: str):
+            self.returncode = 0
+            self.stdout = stdout
+            self.stderr = ""
+
+    def test_nbest1_single_line_output(self, monkeypatch: pytest.MonkeyPatch):
+        proc = self._Proc("今日\n")
+        monkeypatch.setattr(
+            "train.dataset_builder.subprocess.run", lambda *a, **k: proc,
+        )
+        convert = kotoha_cli_converter("dict.d", "kotoha-cli")
+        assert convert("きょう", 1) == ["今日"]
+
+    def test_nbest_rejects_nonpositive(self):
+        convert = kotoha_cli_converter("dict.d", "kotoha-cli")
+        with pytest.raises(ValueError, match="nbest"):
+            convert("きょう", 0)
+
+    def test_nbest_multi_ranked_tab_output(self, monkeypatch: pytest.MonkeyPatch):
+        proc = self._Proc(
+            "0\t今日\tcost=12\tsegments=きょう/う\n1\t今日伊藤\tcost=98\tsegments=きょう/う\n"
+        )
+        monkeypatch.setattr(
+            "train.dataset_builder.subprocess.run", lambda *a, **k: proc,
+        )
+        convert = kotoha_cli_converter("dict.d", "kotoha-cli")
+        assert convert("きょう", 2) == ["今日", "今日伊藤"]
+
+    def test_ranked_output_dedupes_and_caps_at_nbest(self, monkeypatch: pytest.MonkeyPatch):
+        proc = self._Proc("0\t本\tcost=1\tsegments=ほん\n1\t本\tcost=9\tsegments=ほん\n")
+        monkeypatch.setattr(
+            "train.dataset_builder.subprocess.run", lambda *a, **k: proc,
+        )
+        convert = kotoha_cli_converter("dict.d", "kotoha-cli")
+        assert convert("ほん", 2) == ["本"]
+
+
+class TestKotohaV1GoldenParity:
+    def test_generic_golden_no_rag(self):
+        prompt = format_kotoha_prompt(reading="ゆめをかなえる", target="夢を叶える")
+        assert prompt == "<app:generic><ctx><in>ゆめをかなえる<out>夢を叶える"
+        assert parse_kotoha_prompt(prompt).format() == prompt
+
+    def test_code_rag_golden(self):
+        prompt = format_kotoha_prompt(
+            domain="code", rag="clipboard:def fuse():", left_ctx="前の文",
+            reading="ギットでコミットする", target="gitでコミットする",
+        )
+        assert prompt == (
+            "<app:code><rag:clipboard:def fuse():><ctx>前の文"
+            "<in>ギットでコミットする<out>gitでコミットする"
+        )
+        assert parse_kotoha_prompt(prompt).format() == prompt
+
+    def test_curated_suites_byte_parity(self):
+        """Every generated record round-trips byte-exactly through the parser."""
+        suites = build_stage2_curated_examples()
+        suites["stage1"] = build_stage1_code_mix_records()
+        for records in suites.values():
+            for record in records:
+                assert parse_kotoha_prompt(record["prompt"]).format() == record["prompt"]
