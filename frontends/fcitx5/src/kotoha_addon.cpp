@@ -32,36 +32,35 @@ public:
         : session_(engine ? kotoha_session_new(engine) : nullptr, &kotoha_session_free) {}
 
     ::KotohaSession *session() const { return session_.get(); }
+    const std::string &mode() const { return mode_; }
     bool selecting() const { return mode_ == "Selecting"; }
     void setMode(std::string mode) { mode_ = std::move(mode); }
+
+    /// Muhenkan alternates between hiragana and katakana.
+    bool katakana() const { return katakana_; }
+    void toggleKatakana() { katakana_ = !katakana_; }
+    void resetScript() { katakana_ = false; }
+
+    /// The missing-dictionary notice is shown once per focus.
+    bool notified() const { return notified_; }
+    void markNotified() { notified_ = true; }
+
 private:
     using SessionPtr = std::unique_ptr<::KotohaSession, decltype(&kotoha_session_free)>;
     SessionPtr session_;
     std::string mode_ = "Direct";
+    bool katakana_ = false;
+    bool notified_ = false;
 };
 
 namespace {
 
-std::string resolveDictionaryPath() {
-    if (const char *env = std::getenv("KOTOHA_DICT_PATH"); env && *env) {
-        return env;
+std::string defaultDictionaryPath() {
+    FfiString path(kotoha_default_dict_path(), &kotoha_string_free);
+    if (!path) {
+        return {};
     }
-    std::vector<std::filesystem::path> candidates;
-    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
-        candidates.emplace_back(std::filesystem::path(xdg) / "kotoha" / "mozc.kdict");
-    }
-    if (const char *home = std::getenv("HOME"); home && *home) {
-        candidates.emplace_back(std::filesystem::path(home) / ".local" / "share" / "kotoha" /
-                                "mozc.kdict");
-    }
-    candidates.emplace_back("/usr/share/kotoha/mozc.kdict");
-    for (const auto &path : candidates) {
-        if (std::filesystem::exists(path)) {
-            return path.string();
-        }
-    }
-    return candidates.empty() ? std::string("/usr/share/kotoha/mozc.kdict")
-                              : candidates.back().string();
+    return path.get();
 }
 
 size_t utf8Step(unsigned char lead) {
@@ -113,24 +112,187 @@ bool plainPrintableAscii(const fcitx::Key &key, uint8_t *ch) {
     return true;
 }
 
+/// A selectable candidate: clicking it applies that rank through the FFI and
+/// repaints the preedit, instead of silently doing nothing.
+class KotohaCandidateWord final : public fcitx::CandidateWord {
+public:
+    KotohaCandidateWord(KotohaAddon *addon, size_t index, const std::string &text)
+        : CandidateWord(fcitx::Text(text)), addon_(addon), index_(index) {}
+
+    void select(fcitx::InputContext *ic) const override { addon_->selectCandidate(ic, index_); }
+
+private:
+    KotohaAddon *addon_;
+    size_t index_;
+};
+
 } // namespace
 
-KotohaAddon::KotohaAddon(fcitx::Instance *instance)
-    : stateFactory_([this](fcitx::InputContext &) { return new KotohaState(engine_.get()); }) {
-    // The engine must be open before the property is registered: fcitx builds a
-    // KotohaState for every already-focused InputContext while registering, and
-    // those sessions must never be created against a null engine.
-    const std::string path = resolveDictionaryPath();
+namespace kotoha {
+
+KotohaEngine::KotohaEngine(std::shared_ptr<AddonLifetime> lifetime,
+                           fcitx::EventDispatcher &dispatcher)
+    : lifetime_(std::move(lifetime)), dispatcher_(dispatcher) {
+    const std::string path = defaultDictionaryPath();
+    const bool present = !path.empty() && std::filesystem::exists(path);
+    if (!present) {
+        failure_ = "[Kotoha: mozc.kdict not found]";
+        FCITX_ERROR() << "kotoha: no dictionary at " << (path.empty() ? "(none)" : path)
+                      << "; run `kotoha-cli compile` and install mozc.kdict";
+        return;
+    }
     char *error = nullptr;
     engine_.reset(kotoha_engine_new(path.c_str(), &error));
     if (!engine_) {
+        failure_ = "[Kotoha: dictionary failed to load]";
         FCITX_ERROR() << "kotoha: failed to open dictionary " << path << ": "
                       << (error ? error : "unknown error");
     }
     if (error) {
         kotoha_string_free(error);
     }
+    hasNeural_ = engine_ && kotoha_engine_has_neural(engine_.get());
+    if (hasNeural_) {
+        thread_ = std::thread([this] { run(); });
+    }
+}
+
+KotohaEngine::~KotohaEngine() { stop(); }
+
+void KotohaEngine::stop() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) {
+            return;
+        }
+        stopping_ = true;
+        pending_.reset();
+    }
+    wake_.notify_all();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void KotohaEngine::submit(fcitx::TrackableObjectReference<fcitx::InputContext> ic,
+                          std::string request) {
+    if (!hasNeural_ || ic.isNull() || request.empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) {
+            return;
+        }
+        // Coalescing: newer input supersedes pending work, so rapid typing never
+        // builds a backlog.
+        pending_.emplace(std::make_pair(std::move(ic), std::move(request)));
+    }
+    wake_.notify_one();
+}
+
+void KotohaEngine::run() {
+    for (;;) {
+        std::pair<fcitx::TrackableObjectReference<fcitx::InputContext>, std::string> job;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            wake_.wait(lock, [this] { return stopping_ || pending_.has_value(); });
+            if (stopping_) {
+                return;
+            }
+            job = std::move(*pending_);
+            pending_.reset();
+        }
+
+        FfiString result(kotoha_engine_infer_neural(engine_.get(), job.second.c_str()),
+                         &kotoha_string_free);
+        if (!result) {
+            continue;
+        }
+        kotoha::JsonValue root;
+        if (!kotoha::parseJson(result.get(), root)) {
+            continue;
+        }
+        const auto *revision = root.get("revision");
+        const auto *surface = root.get("surface");
+        const double number = revision ? revision->number(-1) : -1;
+        if (number < 0 || !surface || !surface->string() || surface->string()->empty()) {
+            continue;
+        }
+        const auto revisionValue = static_cast<uint64_t>(number);
+        auto text = *surface->string();
+        auto focus = std::move(job.first);
+        // EventDispatcher::schedule is thread-safe by contract (5.1.x). The focus
+        // reference and the addon pointer are both re-checked on the main loop,
+        // so a closed window or a shutting-down addon is a no-op.
+        dispatcher_.schedule([lifetime = lifetime_, focus = std::move(focus), revisionValue,
+                              text = std::move(text)] {
+            auto *context = focus.get();
+            auto *addon = lifetime->addon.load(std::memory_order_acquire);
+            if (!context || !addon) {
+                return;
+            }
+            addon->applyNeural(context, revisionValue, text);
+        });
+    }
+}
+
+} // namespace kotoha
+
+namespace {
+
+bool finishView(KotohaAddon *addon, KotohaState *state, fcitx::KeyEvent &keyEvent,
+                fcitx::InputContext *ic, FfiString json) {
+    if (!json) {
+        return false;
+    }
+    const auto view = kotoha::parseSessionView(json.get());
+    if (!view.valid) {
+        return false;
+    }
+    state->setMode(view.mode);
+    addon->updateUI(ic, view);
+    if (view.passthrough) {
+        // updateUI cleared the preedit and candidates: the engine refused to
+        // compose in this focus, so the key belongs to the application and
+        // accepting it here would swallow it.
+        return true;
+    }
+    keyEvent.filterAndAccept();
+    return true;
+}
+
+std::string commitText(const char *json) {
+    kotoha::JsonValue root;
+    if (!kotoha::parseJson(json, root)) {
+        return {};
+    }
+    return kotoha::jsonString(root, "text");
+}
+
+} // namespace
+
+KotohaAddon::KotohaAddon(fcitx::Instance *instance)
+    : instance_(instance),
+      lifetime_(std::make_shared<kotoha::AddonLifetime>()),
+      engine_(std::make_unique<kotoha::KotohaEngine>(lifetime_, instance->eventDispatcher())),
+      stateFactory_([this](fcitx::InputContext &) { return new KotohaState(engine_->handle()); }) {
+    lifetime_->addon.store(this, std::memory_order_release);
+    if (!engine_->loaded()) {
+        FCITX_ERROR() << "kotoha: " << engine_->failure();
+    } else if (!engine_->hasNeural()) {
+        FCITX_WARN() << "kotoha: no GGUF model configured; using Rust-Mozc conversion only";
+    }
+    // The engine must be open before the property is registered: fcitx builds a
+    // KotohaState for every already-focused InputContext while registering, and
+    // those sessions must never be created against a null engine.
     instance->inputContextManager().registerProperty("kotoha", &stateFactory_);
+}
+
+KotohaAddon::~KotohaAddon() {
+    // Invalidate scheduled worker results before the callbacks can outlive us.
+    lifetime_->addon.store(nullptr, std::memory_order_release);
+    engine_->stop();
 }
 
 std::vector<fcitx::InputMethodEntry> KotohaAddon::listInputMethods() {
@@ -184,8 +346,8 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
             labels.push_back(std::to_string(i) + ".");
         }
         candidates->setLabels(labels);
-        for (const auto &candidate : view.candidates) {
-            candidates->append<fcitx::DisplayOnlyCandidateWord>(fcitx::Text(candidate));
+        for (size_t index = 0; index < view.candidates.size(); ++index) {
+            candidates->append<KotohaCandidateWord>(this, index, view.candidates[index]);
         }
         if (view.candidateIndex >= 0) {
             candidates->setGlobalCursorIndex(view.candidateIndex);
@@ -197,36 +359,81 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
 }
 
-namespace {
-bool finishView(KotohaAddon *addon, KotohaState *state, fcitx::KeyEvent &keyEvent,
-                fcitx::InputContext *ic, FfiString json) {
+void KotohaAddon::noteUnusableEngine(fcitx::InputContext *ic) {
+    auto *state = ic->propertyFor(&stateFactory_);
+    if (!state || state->notified()) {
+        // Already explained once; the key reaches the application untouched.
+        return;
+    }
+    state->markNotified();
+    fcitx::Text notice(engine_->failure());
+    notice.setCursor(static_cast<int>(notice.textLength()));
+    auto &panel = ic->inputPanel();
+    panel.reset();
+    panel.setPreedit(notice);
+    panel.setClientPreedit(notice);
+    ic->updatePreedit();
+    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+    // Not filtered: the application keeps receiving keys, the IME only explains
+    // why it is doing nothing.
+}
+
+void KotohaAddon::dispatchNeural(fcitx::InputContext *ic) {
+    if (!engine_->hasNeural()) {
+        return;
+    }
+    auto *state = ic->propertyFor(&stateFactory_);
+    if (!state || !state->session()) {
+        return;
+    }
+    FfiString request(kotoha_session_prepare_neural(state->session()), &kotoha_string_free);
+    if (!request) {
+        return;
+    }
+    engine_->submit(ic->watch(), std::string(request.get()));
+}
+
+void KotohaAddon::applyNeural(fcitx::InputContext *ic, uint64_t revision, std::string surface) {
+    if (!ic) {
+        return;
+    }
+    auto *state = ic->propertyFor(&stateFactory_);
+    if (!state || !state->session()) {
+        return;
+    }
+    FfiString json(
+        kotoha_session_apply_neural(state->session(), revision, surface.c_str()),
+        &kotoha_string_free);
     if (!json) {
-        return false;
+        return;
     }
     const auto view = kotoha::parseSessionView(json.get());
     if (!view.valid) {
-        return false;
+        return;
     }
     state->setMode(view.mode);
-    addon->updateUI(ic, view);
-    if (view.passthrough) {
-        // updateUI cleared the preedit and candidates: the engine refused to
-        // compose in this focus, so the key belongs to the application and
-        // accepting it here would swallow it.
-        return true;
-    }
-    keyEvent.filterAndAccept();
-    return true;
+    updateUI(ic, view);
 }
 
-std::string commitText(const char *json) {
-    kotoha::JsonValue root;
-    if (!kotoha::parseJson(json, root)) {
-        return {};
+void KotohaAddon::selectCandidate(fcitx::InputContext *ic, size_t index) {
+    if (!ic) {
+        return;
     }
-    return kotoha::jsonString(root, "text");
+    auto *state = ic->propertyFor(&stateFactory_);
+    if (!state || !state->session()) {
+        return;
+    }
+    FfiString json(kotoha_session_select_candidate(state->session(), index), &kotoha_string_free);
+    if (!json) {
+        return;
+    }
+    const auto view = kotoha::parseSessionView(json.get());
+    if (!view.valid) {
+        return;
+    }
+    state->setMode(view.mode);
+    updateUI(ic, view);
 }
-} // namespace
 
 void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent &keyEvent) {
     FCITX_UNUSED(entry);
@@ -234,7 +441,14 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         return;
     }
     auto *ic = keyEvent.inputContext();
-    auto *state = ic ? ic->propertyFor(&stateFactory_) : nullptr;
+    if (!ic) {
+        return;
+    }
+    if (!engine_->loaded()) {
+        noteUnusableEngine(ic);
+        return;
+    }
+    auto *state = ic->propertyFor(&stateFactory_);
     if (!state || !state->session()) {
         return;
     }
@@ -255,6 +469,7 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     const auto key = keyEvent.key();
     const auto sym = key.sym();
     const bool composing = kotoha_session_is_composing(session);
+    const bool shift = key.states().test(fcitx::KeyState::Shift);
 
     if ((sym == FcitxKey_Return || sym == FcitxKey_KP_Enter) && composing &&
         !blockingModifier(key)) {
@@ -270,13 +485,22 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         }
         return;
     }
+
+    // Mozc behaviour: Escape steps out of conversion into the preedit and only
+    // the second Escape clears the composition.
     if (sym == FcitxKey_Escape && composing && !blockingModifier(key)) {
-        finishView(this, state, keyEvent, ic, FfiString(kotoha_session_reset(session), &kotoha_string_free));
+        finishView(this, state, keyEvent, ic,
+                   FfiString(kotoha_session_escape(session), &kotoha_string_free));
         return;
     }
+
     if (sym == FcitxKey_BackSpace && composing && !blockingModifier(key)) {
-        finishView(this, state, keyEvent, ic,
-                   FfiString(kotoha_session_backspace(session), &kotoha_string_free));
+        const bool updated = finishView(this, state, keyEvent, ic,
+                                        FfiString(kotoha_session_backspace(session),
+                                                  &kotoha_string_free));
+        if (updated) {
+            dispatchNeural(ic);
+        }
         return;
     }
 
@@ -290,18 +514,42 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             return;
         }
         FfiString json(kotoha_session_key_ascii(session, ascii), &kotoha_string_free);
-        finishView(this, state, keyEvent, ic, std::move(json));
+        if (finishView(this, state, keyEvent, ic, std::move(json))) {
+            dispatchNeural(ic);
+        }
         return;
     }
 
-    if (sym == FcitxKey_space && composing && !blockingModifier(key)) {
-        // In selecting mode convert() itself advances to the next candidate in kotoha-core.
-        FfiString json(kotoha_session_convert(session), &kotoha_string_free);
-        finishView(this, state, keyEvent, ic, std::move(json));
+    // Space and Henkan both convert. The conversion itself is synchronous (the
+    // lattice is fast); only the neural preview is dispatched to the worker.
+    if ((sym == FcitxKey_space || sym == FcitxKey_Henkan) && composing &&
+        !blockingModifier(key)) {
+        FfiString json(kotoha_session_convert_fast(session), &kotoha_string_free);
+        if (finishView(this, state, keyEvent, ic, std::move(json))) {
+            dispatchNeural(ic);
+        }
         return;
     }
 
-    const bool shift = key.states().test(fcitx::KeyState::Shift);
+    // Muhenkan alternates hiragana and katakana, exactly like F6/F7.
+    if (sym == FcitxKey_Muhenkan && composing && !blockingModifier(key)) {
+        state->toggleKatakana();
+        const auto kind = static_cast<uint8_t>(state->katakana() ? 1 : 0);
+        finishView(this, state, keyEvent, ic,
+                   FfiString(kotoha_session_convert_script(session, kind), &kotoha_string_free));
+        return;
+    }
+
+    // Zenkaku_Hankaku belongs to the global fcitx trigger binding. While
+    // composing it is consumed so it cannot reach the application, and the
+    // composition is left untouched.
+    if (sym == FcitxKey_Zenkaku_Hankaku) {
+        if (composing && !blockingModifier(key)) {
+            keyEvent.filterAndAccept();
+        }
+        return;
+    }
+
     if (composing && !blockingModifier(key) && shift &&
         (sym == FcitxKey_Left || sym == FcitxKey_Right)) {
         const int32_t delta = sym == FcitxKey_Right ? 1 : -1;
@@ -311,25 +559,22 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     }
     if (state->selecting() && !blockingModifier(key) && !shift &&
         (sym == FcitxKey_Left || sym == FcitxKey_Right)) {
-        FfiString json(sym == FcitxKey_Right
-                           ? kotoha_session_next_segment(session)
-                           : kotoha_session_prev_segment(session),
+        FfiString json(sym == FcitxKey_Right ? kotoha_session_next_segment(session)
+                                             : kotoha_session_prev_segment(session),
                        &kotoha_string_free);
         finishView(this, state, keyEvent, ic, std::move(json));
         return;
     }
     if (state->selecting() && !blockingModifier(key) &&
         (sym == FcitxKey_Up || sym == FcitxKey_Down)) {
-        FfiString json(sym == FcitxKey_Down
-                           ? kotoha_session_next_candidate(session)
-                           : kotoha_session_prev_candidate(session),
+        FfiString json(sym == FcitxKey_Down ? kotoha_session_next_candidate(session)
+                                            : kotoha_session_prev_candidate(session),
                        &kotoha_string_free);
         finishView(this, state, keyEvent, ic, std::move(json));
         return;
     }
 
-    if (composing && !blockingModifier(key) && sym >= FcitxKey_F6 &&
-        sym <= FcitxKey_F10) {
+    if (composing && !blockingModifier(key) && sym >= FcitxKey_F6 && sym <= FcitxKey_F10) {
         const auto kind = static_cast<uint8_t>(static_cast<uint32_t>(sym) -
                                                static_cast<uint32_t>(FcitxKey_F6));
         finishView(this, state, keyEvent, ic,
@@ -347,6 +592,7 @@ void KotohaAddon::reset(const fcitx::InputMethodEntry &entry, fcitx::InputContex
     if (auto *state = ic->propertyFor(&stateFactory_); state && state->session()) {
         FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
         state->setMode("Direct");
+        state->resetScript();
     }
     clearUI(ic);
 }

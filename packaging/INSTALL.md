@@ -1,0 +1,231 @@
+# Kotoha installation
+
+Kotoha is a Japanese input method engine for Fcitx5 on Arch/CachyOS. It runs a
+Rust-Mozc lattice locally and, when a GGUF checkpoint is configured, verifies the
+conversion with `llama.cpp` on a background thread.
+
+This guide is self-contained: it covers the packaged install, the manual file
+layout, Fcitx5 wiring, dictionary and model configuration, and the privacy rules
+the engine enforces.
+
+- [1. Install the package](#1-install-the-package)
+- [2. Build a package yourself](#2-build-a-package-yourself)
+- [3. Manual file layout](#3-manual-file-layout)
+- [4. Enable Kotoha in Fcitx5](#4-enable-kotoha-in-fcitx5)
+- [5. Provide a dictionary](#5-provide-a-dictionary)
+- [6. Configure the neural stage](#6-configure-the-neural-stage)
+- [7. Migrate Mozkey feedback](#7-migrate-mozkey-feedback)
+- [8. Verify the install](#8-verify-the-install)
+- [9. Privacy and data locations](#9-privacy-and-data-locations)
+- [10. Troubleshooting](#10-troubleshooting)
+
+## 1. Install the package
+
+```sh
+sudo pacman -U kotoha-ime-0.1.0-1-x86_64.pkg.tar.zst
+fcitx5 -rd
+```
+
+`pacman` prints the post-install notes, including a reminder when the package was
+built without `data/mozc.kdict`.
+
+## 2. Build a package yourself
+
+The PKGBUILD builds the checkout it lives in, so the package can include the
+91 MB compiled dictionary at `data/mozc.kdict`:
+
+```sh
+cd packaging/arch
+makepkg -f          # add -s to install the build dependencies automatically
+ls *.pkg.tar.zst
+```
+
+Package another checkout by pointing `KOTOHA_SOURCE` at it:
+
+```sh
+KOTOHA_SOURCE=/path/to/kotoha makepkg -f
+```
+
+Neither `LD_LIBRARY_PATH` nor `RUSTC_WRAPPER` from your shell may influence the
+build; the PKGBUILD clears both.
+
+## 3. Manual file layout
+
+The package installs exactly these paths:
+
+| Path | Purpose |
+| --- | --- |
+| `/usr/bin/kotoha-cli` | dictionary compiler and conversion CLI |
+| `/usr/lib/libkotoha_ffi.so` | C ABI shared library |
+| `/usr/lib/fcitx5/kotoha.so` | Fcitx5 addon (resolves `libkotoha_ffi.so` through RPATH) |
+| `/usr/share/fcitx5/addon/kotoha.conf` | addon registration |
+| `/usr/share/fcitx5/inputmethod/kotoha.conf` | input method entry |
+| `/usr/share/kotoha/config.json.example` | documented configuration example |
+| `/usr/share/kotoha/mozc.kdict` | compiled dictionary (when built with one) |
+
+Installing by hand means copying those files to those destinations and then
+restarting Fcitx5. Do not copy the libraries into a per-user prefix: the addon is
+loaded by the system Fcitx5 and looks for its dependency next to itself and in
+`/usr/lib`.
+
+## 4. Enable Kotoha in Fcitx5
+
+Either use the GUI:
+
+```sh
+fcitx5-configtool
+```
+
+and add `Kotoha` from the *Input Method* tab, or edit `~/.config/fcitx5/profile`
+while Fcitx5 is **stopped** (`fcitx5-remote -q` then `pkill fcitx5`):
+
+```ini
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=kotoha
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=kotoha
+Layout=
+
+[GroupOrder]
+0=Default
+```
+
+Start Fcitx5 again with `fcitx5 -d`. Switching to Kotoha is then the usual
+Fcitx5 trigger key (`Ctrl+Space` by default).
+
+## 5. Provide a dictionary
+
+Kotoha needs a compiled `.kdict`. The lookup order is:
+
+1. `KOTOHA_DICT_PATH`
+2. `dict_path` in `~/.config/kotoha/config.json`
+3. `~/.local/share/kotoha/mozc.kdict`
+4. `/usr/share/kotoha/mozc.kdict`
+
+Compile one from a Mozc OSS sources tree:
+
+```sh
+kotoha-cli compile --mozc-dir /path/to/mozc/src/data --out mozc.kdict
+install -Dm644 mozc.kdict ~/.local/share/kotoha/mozc.kdict
+```
+
+If no dictionary is found, Kotoha says so once per text field instead of failing
+silently: the preedit shows `[Kotoha: mozc.kdict not found]` and your keys keep
+going to the application.
+
+## 6. Configure the neural stage
+
+The neural verifier is optional. Copy the example and edit `model_path`:
+
+```sh
+mkdir -p ~/.config/kotoha
+cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
+```
+
+```json
+{
+  "dict_path": "/usr/share/kotoha/mozc.kdict",
+  "model_path": "~/models/kotoha-lfm2-350m-Q4_K_M.gguf",
+  "prompt_format": "auto",
+  "ngl": 99,
+  "threads": 4,
+  "enable_neural": true,
+  "enable_clipboard_rag": false,
+  "history_db_path": null
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `dict_path` | compiled dictionary; `null` uses the lookup order above |
+| `model_path` | GGUF checkpoint; `null` disables the neural stage |
+| `prompt_format` | `auto` (Kotoha/LFM2 by filename, else Zenz V3), `kotoha_v1`, `zenz_v3` |
+| `ngl` | layers offloaded to the GPU (`0` = CPU only) |
+| `threads` | llama.cpp CPU threads |
+| `enable_neural` | master switch for the neural stage |
+| `enable_clipboard_rag` | opt-in, RAM-only clipboard vocabulary (needs `wl-clipboard`) |
+| `history_db_path` | history database, `:memory:` to keep it in RAM, `null` = `$XDG_DATA_HOME/kotoha/history.db` |
+
+A leading `~` is expanded against `$HOME`. Environment variables override the
+file, which is convenient for one-off runs:
+
+```sh
+KOTOHA_MODEL_PATH=~/models/kotoha-lfm2-350m-Q4_K_M.gguf fcitx5 -rd
+```
+
+Available overrides: `KOTOHA_CONFIG_PATH`, `KOTOHA_DICT_PATH`,
+`KOTOHA_MODEL_PATH`, `KOTOHA_NGL`, `KOTOHA_THREADS`, `KOTOHA_HISTORY_DB`,
+`KOTOHA_CLIPBOARD_RAG`.
+
+The model runs on a background thread: the lattice conversion stays instant, the
+verifier's preview replaces candidate 0 when it is still current, and a stale
+preview is dropped. Without a model, Kotoha is a plain Rust-Mozc IME.
+
+## 7. Migrate Mozkey feedback
+
+Mozkey/Mozc learning data lives in `mozkey-ibg` feedback files next to the
+profile. Import it so words you already taught the IME keep winning:
+
+```sh
+kotoha-cli import-mozkey --help     # confirm the subcommand exists in your build
+kotoha-cli import-mozkey --mozkey-dir ~/.config/mozkey --db ~/.local/share/kotoha/history.db
+```
+
+The history database is a local SQLite file with the same reading/surface pairs
+the lattice boosts. If your `kotoha-cli` build does not ship `import-mozkey` yet,
+nothing is lost: Kotoha learns from every candidate correction you make, so the
+same pairs accumulate as you use it.
+
+## 8. Verify the install
+
+```sh
+# The addon resolves its own dependency through RPATH; no LD_LIBRARY_PATH needed.
+ldd /usr/lib/fcitx5/kotoha.so | grep kotoha
+
+# The engine reports the dictionary it resolved.
+kotoha-cli convert --dict /usr/share/kotoha/mozc.kdict きょう
+
+# Fcitx5 sees the addon after a restart.
+fcitx5 -rd && fcitx5-remote -o
+```
+
+Because the neural stage is asynchronous, a missing or broken model never blocks
+typing: it only means candidate 0 stays the lattice result.
+
+## 9. Privacy and data locations
+
+Kotoha is local-only: no network calls, no telemetry, no cloud model.
+
+- Composition state lives in RAM and dies with the Fcitx5 process.
+- History is a SQLite file at `$XDG_DATA_HOME/kotoha/history.db`
+  (`~/.local/share/kotoha/history.db`), used only for conversion boosts.
+- Password fields, password-manager windows, and credential-looking surrounding
+  text are never inspected, never sent to the model, and never recorded.
+- The clipboard vocabulary is off by default (`enable_clipboard_rag`), RAM-only,
+  and read at most every two seconds through `wl-paste`.
+
+## 10. Troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `[Kotoha: mozc.kdict not found]` in the preedit | no compiled dictionary; see section 5 |
+| `[Kotoha: dictionary failed to load]` | the file exists but is not a valid `.kdict`; recompile it |
+| Kotoha missing from `fcitx5-configtool` | `/usr/lib/fcitx5/kotoha.so` not installed, or Fcitx5 not restarted |
+| No candidate window | only produced in selection mode: press `Space`/`Henkan` after typing |
+| Slow first conversion | the GGUF model is still loading; check the Fcitx5 log with `fcitx5 -rd --verbose` |
+| Model ignored | `enable_neural` is false, `model_path` is not a GGUF file, or the extension does not match `prompt_format` |
+
+Keyboard behaviour while composing: `Space`/`Henkan` convert, `Left`/`Right`
+move between segments, `Shift+Left`/`Shift+Right` resize a segment,
+`Up`/`Down` cycle candidates, `1`-`9` pick a candidate (clicking works too),
+`Muhenkan` toggles hiragana/katakana, `F6`-`F10` set the script, `Escape` returns
+to the preedit and clears it on the second press, and `Enter` commits.
+`Zenkaku_Hankaku` is left to Fcitx5's global trigger binding; while composing it
+is consumed so the composition survives.

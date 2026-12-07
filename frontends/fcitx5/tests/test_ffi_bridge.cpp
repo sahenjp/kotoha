@@ -97,6 +97,47 @@ int main(int argc, char **argv) {
     const std::string committed = commitText(kotoha_session_commit(session));
     ok &= committed == "キョウ" || fail("commit after F7 is not キョウ: " + committed);
 
+    // Async neural split: the fixture engine has no model, so the split must
+    // report that instead of handing a request to a worker.
+    view = viewFrom(kotoha_session_reset(session));
+    view = typeAscii(session, "kyou");
+    ok &= !kotoha_engine_has_neural(engine) || fail("engine reports a model it never loaded");
+    {
+        FfiString request(kotoha_session_prepare_neural(session), &kotoha_string_free);
+        ok &= !request || fail("prepare_neural produced a request without a model");
+    }
+
+    view = viewFrom(kotoha_session_convert_fast(session));
+    ok &= view.mode == "Selecting" || fail("convert_fast did not enter Selecting");
+    ok &= view.displayText == "今日" || fail("convert_fast display is not 今日: " + view.displayText);
+
+    // A stale or unrequested revision is dropped, but a view is still returned.
+    view = viewFrom(kotoha_session_apply_neural(session, 424242, "よみ"));
+    ok &= view.valid || fail("apply_neural returned no view");
+    ok &= view.displayText == "今日" || fail("a stale revision changed the preedit: " + view.displayText);
+
+    // Mozc-style Escape: back to the preedit first, clear only on the second.
+    view = viewFrom(kotoha_session_escape(session));
+    ok &= view.mode == "LiveComposing" || fail("Escape left selection to " + view.mode);
+    ok &= view.displayText == "今日" || fail("Escape dropped the typed text: " + view.displayText);
+    view = viewFrom(kotoha_session_escape(session));
+    ok &= view.mode == "Direct" || fail("the second Escape did not clear the composition");
+    view = viewFrom(kotoha_session_apply_neural(session, 0, ""));
+    ok &= view.valid || fail("apply_neural with an empty surface returned no view");
+
+    {
+        FfiString dict(kotoha_default_dict_path(), &kotoha_string_free);
+        ok &= static_cast<bool>(dict) || fail("kotoha_default_dict_path returned null");
+        if (dict) {
+            const std::string resolved = dict.get();
+            const bool absolute = !resolved.empty() && resolved.front() == '/';
+            const bool named = resolved.size() > 10 &&
+                               resolved.compare(resolved.size() - 10, 10, "mozc.kdict") == 0;
+            ok &= (absolute && named) ||
+                  fail("default dictionary is not an absolute mozc.kdict path: " + resolved);
+        }
+    }
+
     kotoha_session_set_context(session, "test-app", "secret", true);
     view = typeAscii(session, "x");
     ok &= view.passthrough || fail("password field did not request passthrough");

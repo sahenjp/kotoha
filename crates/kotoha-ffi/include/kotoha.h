@@ -41,11 +41,28 @@ typedef struct KotohaSession KotohaSession;
 uint32_t kotoha_abi_version(void);
 
 /*
+ * Resolves the compiled dictionary for the frontends: KOTOHA_DICT_PATH, then
+ * dict_path from $XDG_CONFIG_HOME/kotoha/config.json, then
+ * ~/.local/share/kotoha/mozc.kdict, then /usr/share/kotoha/mozc.kdict.
+ * The returned path may not exist; the caller checks. Release it with
+ * kotoha_string_free().
+ */
+char *kotoha_default_dict_path(void);
+
+/*
  * Opens a compiled .kdict. On failure returns NULL and, when out_err is
  * non-NULL, stores a newly allocated error string in *out_err.
+ *
+ * The optional neural rescorer is configured by
+ * $XDG_CONFIG_HOME/kotoha/config.json and the explicit KOTOHA_* environment
+ * variables (see packaging/INSTALL.md); a missing or unusable model degrades to
+ * pure Rust-Mozc conversion.
  */
 KotohaEngine *kotoha_engine_new(const char *kdict_path, char **out_err);
 void kotoha_engine_free(KotohaEngine *engine);
+
+/* True when a GGUF model is loaded and the async split can be used. */
+bool kotoha_engine_has_neural(const KotohaEngine *engine);
 
 KotohaSession *kotoha_session_new(const KotohaEngine *engine);
 void kotoha_session_free(KotohaSession *session);
@@ -60,12 +77,24 @@ void kotoha_session_set_context(KotohaSession *session,
 char *kotoha_session_key_ascii(KotohaSession *session, uint8_t ch);
 char *kotoha_session_backspace(KotohaSession *session);
 char *kotoha_session_convert(KotohaSession *session);
+/*
+ * Conversion without the blocking neural verifier. Call it from the UI thread,
+ * then kotoha_session_prepare_neural() and hand the request to a worker thread
+ * running kotoha_engine_infer_neural().
+ */
+char *kotoha_session_convert_fast(KotohaSession *session);
 char *kotoha_session_next_candidate(KotohaSession *session);
 char *kotoha_session_prev_candidate(KotohaSession *session);
 char *kotoha_session_select_candidate(KotohaSession *session, size_t index);
 char *kotoha_session_next_segment(KotohaSession *session);
 char *kotoha_session_prev_segment(KotohaSession *session);
 char *kotoha_session_resize_segment(KotohaSession *session, int32_t delta_chars);
+
+/*
+ * Escape: from Selecting returns to the live preedit keeping the typed text,
+ * otherwise clears the composition.
+ */
+char *kotoha_session_escape(KotohaSession *session);
 
 /* script_kind: 0=Hiragana/F6, 1=Katakana/F7, 2=HalfKana/F8,
  * 3=FullAlnum/F9, 4=HalfAlnum/F10. */
@@ -75,6 +104,27 @@ char *kotoha_session_convert_script(KotohaSession *session, uint8_t script_kind)
 char *kotoha_session_commit(KotohaSession *session);
 char *kotoha_session_reset(KotohaSession *session);
 bool kotoha_session_is_composing(const KotohaSession *session);
+
+/*
+ * Async neural split.
+ *
+ * UI thread      : kotoha_session_prepare_neural() -> request JSON
+ *                  {"revision":u64,"reading":"...","context":"...",
+ *                   "app_domain":"...","rag":"..."}
+ * Worker thread  : kotoha_engine_infer_neural() -> {"revision":u64,
+ *                   "surface":"..."} (thread-safe, engine only)
+ * UI thread      : kotoha_session_apply_neural() -> updated SessionView JSON
+ *
+ * prepare marks the revision as pending, so a result that arrives after the
+ * composition moved on is dropped and the unchanged view is returned instead.
+ * prepare returns NULL when there is nothing to verify, and both infer and
+ * apply return NULL only on hard failures.
+ */
+char *kotoha_session_prepare_neural(const KotohaSession *session);
+char *kotoha_engine_infer_neural(const KotohaEngine *engine,
+                                 const char *request_json);
+char *kotoha_session_apply_neural(KotohaSession *session, uint64_t revision,
+                                  const char *surface);
 
 void kotoha_string_free(char *s);
 
