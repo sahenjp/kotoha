@@ -1,0 +1,542 @@
+[
+  {
+    "id": "kh-hom-001",
+    "category": "homophone_context",
+    "context_text": "この一か月は",
+    "history": [],
+    "app_domain": "generic",
+    "input": "ヨクハナスキカイガナカッタ",
+    "expected_output": ["よく話す機会がなかった"]
+  },
+  {
+    "id": "kh-hom-002",
+    "category": "homophone_context",
+    "context_text": "その映画は",
+    "history": [],
+    "app_domain": "generic",
+    "input": "コウギョウテキニダイセイコウシタ",
+    "expected_output": ["興行的に大成功した"]
+  },
+  {
+    "id": "kh-hom-003",
+    "category": "homophone_context",
+    "context_text": "年金や医療の",
+    "history": [],
+    "app_domain": "generic",
+    "input": "シャカイホショウノミライヲカンガエル",
+    "expected_output": ["社会保障の未来を考える"]
+  },
+  {
+    "id": "kh-hom-004",
+    "category": "homophone_context",
+    "context_text": "先方の",
+    "history": [],
+    "app_domain": "generic",
+    "input": "イコウヲカクニンシテカラヘンジスル",
+    "expected_output": ["意向を確認してから返事をする"]
+  },
+  {
+    "id": "kh-hom-005",
+    "category": "homophone_context",
+    "context_text": "この図形は",
+    "history": [],
+    "app_domain": "generic",
+    "input": "タイショウセイガアル",
+    "expected_output": ["対称性がある"]
+  },
+  {
+    "id": "kh-hom-006",
+    "category": "homophone_context",
+    "context_text": "映画の",
+    "history": [],
+    "app_domain": "generic",
+    "input": "セイサクヒガヨソウヨリフクランダ",
+    "expected_output": ["製作費が予想より膨らんだ"]
+  },
+  {
+    "id": "kh-hom-007",
+    "category": "homophone_context",
+    "context_text": "入稿する前に",
+    "history": [],
+    "app_domain": "generic",
+    "input": "コウセイヲモウイチドスル",
+    "expected_output": ["校正をもう一度する"]
+  },
+  {
+    "id": "kh-hom-008",
+    "category": "homophone_context",
+    "context_text": "電力会社は来月から",
+    "history": [],
+    "app_domain": "generic",
+    "input": "リョウキンヲカイテイスル",
+    "expected_output": ["料金を改定する"]
+  },
+  {
+    "id": "kh-hom-009",
+    "category": "homophone_context",
+    "context_text": "この春、大阪支社から本社へ",
+    "history": [],
+    "app_domain": "generic",
+    "input": "イドウニナリマシタ",
+    "expected_output": ["異動になりました"]
+  },
+  {
+    "id": "kh-hom-010",
+    "category": "homophone_context",
+    "context_text": "仕事と",
+    "history": [],
+    "app_domain": "generic",
+    "input": "カテイノリョウリツヲカンガエル",
+    "expected_output": ["家庭の両立を考える"]
+  },
+  {
+    "id": "kh-hom-011",
+    "category": "homophone_context",
+    "context_text": "この水草は",
+    "history": [],
+    "app_domain": "generic",
+    "input": "カンショウヨウトシテヨクウレル",
+    "expected_output": ["観賞用としてよく売れる"]
+  },
+  {
+    "id": "kh-hom-012",
+    "category": "homophone_context",
+    "context_text": "大学教授が研究テーマとして",
+    "history": [],
+    "app_domain": "generic",
+    "input": "ツイキュウシテイル",
+    "expected_output": ["追究している"]
+  },
+  {
+    "id": "kh-hom-013",
+    "category": "homophone_context",
+    "context_text": "混乱した現場を",
+    "history": [],
+    "app_domain": "generic",
+    "input": "シュウシュウシナケレバナラナイ",
+    "expected_output": ["収拾しなければならない"]
+  },
+  {
+    "id": "kh-hom-014",
+    "category": "homophone_context",
+    "context_text": "長い抑圧から",
+    "history": [],
+    "app_domain": "generic",
+    "input": "カイホウサレタ",
+    "expected_output": ["解放された"]
+  },
+  {
+    "id": "kh-hom-015",
+    "category": "homophone_context",
+    "context_text": "台風の接近に備えて",
+    "history": [],
+    "app_domain": "generic",
+    "input": "マンゼンノタイセイヲシク",
+    "expected_output": ["万全の態勢を敷く"]
+  },
+  {
+    "id": "kh-hom-016",
+    "category": "homophone_context",
+    "context_text": "利用者の声をサービスに",
+    "history": [],
+    "app_domain": "generic",
+    "input": "ハンエイサセル",
+    "expected_output": ["反映させる"]
+  },
+  {
+    "id": "kh-hom-017",
+    "category": "homophone_context",
+    "context_text": "乗り越した場合は",
+    "history": [],
+    "app_domain": "generic",
+    "input": "エキデセイサンシテクダサイ",
+    "expected_output": ["駅で精算してください"]
+  },
+  {
+    "id": "kh-hom-018",
+    "category": "homophone_context",
+    "context_text": "最後までやり抜く",
+    "history": [],
+    "app_domain": "generic",
+    "input": "イシガダイジダ",
+    "expected_output": ["意志が大事だ"]
+  },
+  {
+    "id": "kh-hom-019",
+    "category": "homophone_context",
+    "context_text": "新しい評価手法が",
+    "history": [],
+    "app_domain": "generic",
+    "input": "カクリツサレタ",
+    "expected_output": ["確立された"]
+  },
+  {
+    "id": "kh-hom-020",
+    "category": "homophone_context",
+    "context_text": "顧客満足度を",
+    "history": [],
+    "app_domain": "generic",
+    "input": "シヒョウニスエル",
+    "expected_output": ["指標に据える"]
+  },
+  {
+    "id": "kh-code-001",
+    "category": "code_mix",
+    "context_text": "まず作業ブランチで",
+    "history": [],
+    "app_domain": "code",
+    "input": "ギットデコミットシテプッシュスル",
+    "expected_output": ["gitでコミットしてプッシュする"]
+  },
+  {
+    "id": "kh-code-002",
+    "category": "code_mix",
+    "context_text": "コードを書き終えたら",
+    "history": [],
+    "app_domain": "code",
+    "input": "ラストデコンパイルスル",
+    "expected_output": ["Rustでコンパイルする", "rustでコンパイルする"]
+  },
+  {
+    "id": "kh-code-003",
+    "category": "code_mix",
+    "context_text": "サーバーが503を返すので",
+    "history": [],
+    "app_domain": "code",
+    "input": "エーピーアイノレスポンスヲログニダス",
+    "expected_output": ["APIのレスポンスをログに出す", "APIのレスポンスをログにだす"]
+  },
+  {
+    "id": "kh-code-004",
+    "category": "code_mix",
+    "context_text": "開発環境を揃えたいので",
+    "history": [],
+    "app_domain": "code",
+    "input": "ドッカーコンテナヲキドウスル",
+    "expected_output": ["Dockerコンテナを起動する", "dockerコンテナを起動する"]
+  },
+  {
+    "id": "kh-code-005",
+    "category": "code_mix",
+    "context_text": "機械学習の検証には",
+    "history": [],
+    "app_domain": "code",
+    "input": "パイソンノカソウカンキョウヲツカウ",
+    "expected_output": ["Pythonの仮想環境を使う", "pythonの仮想環境を使う"]
+  },
+  {
+    "id": "kh-code-006",
+    "category": "code_mix",
+    "context_text": "変更をレビューしてもらうため",
+    "history": [],
+    "app_domain": "code",
+    "input": "プルリクエストヲサクセイシタ",
+    "expected_output": ["プルリクエストを作成した"]
+  },
+  {
+    "id": "kh-code-007",
+    "category": "code_mix",
+    "context_text": "型エラーが出たので",
+    "history": [],
+    "app_domain": "code",
+    "input": "タイプヒントヲツケテミル",
+    "expected_output": ["型ヒントを付けてみる", "タイプヒントを付けてみる"]
+  },
+  {
+    "id": "kh-code-008",
+    "category": "code_mix",
+    "context_text": "テストが落ちたので",
+    "history": [],
+    "app_domain": "code",
+    "input": "スタックトレースヲヨム",
+    "expected_output": ["スタックトレースを読む"]
+  },
+  {
+    "id": "kh-code-009",
+    "category": "code_mix",
+    "context_text": "原因は依存関係の更新だったので",
+    "history": [],
+    "app_domain": "code",
+    "input": "ローカルデリグレッションテストヲマワス",
+    "expected_output": ["ローカルでリグレッションテストを回す"]
+  },
+  {
+    "id": "kh-code-010",
+    "category": "code_mix",
+    "context_text": "ログが流れすぎるので",
+    "history": [],
+    "app_domain": "code",
+    "input": "デバッグレベルノログヲケス",
+    "expected_output": ["デバッグレベルのログを消す"]
+  },
+  {
+    "id": "kh-code-011",
+    "category": "code_mix",
+    "context_text": "ビルドに時間がかかるため",
+    "history": [],
+    "app_domain": "code",
+    "input": "インクリメンタルビルドヲユウコウニスル",
+    "expected_output": ["インクリメンタルビルドを有効にする"]
+  },
+  {
+    "id": "kh-code-012",
+    "category": "code_mix",
+    "context_text": "本番環境の設定は",
+    "history": [],
+    "app_domain": "code",
+    "input": "カンキョウヘンスウデウワガキスル",
+    "expected_output": ["環境変数で上書きする"]
+  },
+  {
+    "id": "kh-code-013",
+    "category": "code_mix",
+    "context_text": "テーブル定義を変えたので",
+    "history": [],
+    "app_domain": "code",
+    "input": "マイグレーションファイルヲツイカスル",
+    "expected_output": ["マイグレーションファイルを追加する"]
+  },
+  {
+    "id": "kh-code-014",
+    "category": "code_mix",
+    "context_text": "通信量を減らすため",
+    "history": [],
+    "app_domain": "code",
+    "input": "レスポンスヲジップデアクシュクスル",
+    "expected_output": ["レスポンスをgzipで圧縮する", "レスポンスをGZIPで圧縮する"]
+  },
+  {
+    "id": "kh-code-015",
+    "category": "code_mix",
+    "context_text": "マージする前に",
+    "history": [],
+    "app_domain": "code",
+    "input": "シーアイガトオルノヲマツ",
+    "expected_output": ["CIが通るのを待つ", "ciが通るのを待つ"]
+  },
+  {
+    "id": "kh-hist-001",
+    "category": "history_retention",
+    "context_text": "お世話になった",
+    "history": [{ "reading": "カナエ", "surface": "佳苗" }],
+    "app_domain": "generic",
+    "input": "カナエサンニヨロシクオツタエクダサイ",
+    "expected_output": ["佳苗さんによろしくお伝えください"]
+  },
+  {
+    "id": "kh-hist-002",
+    "category": "history_retention",
+    "context_text": "ご担当の",
+    "history": [{ "reading": "アライ", "surface": "荒井" }],
+    "app_domain": "generic",
+    "input": "アライサマニメールシマシタ",
+    "expected_output": ["荒井様にメールしました"]
+  },
+  {
+    "id": "kh-hist-003",
+    "category": "history_retention",
+    "context_text": "年賀状は",
+    "history": [{ "reading": "イチガツツイタチ", "surface": "1月1日" }],
+    "app_domain": "generic",
+    "input": "イチガツツイタチニツクヨウニタノム",
+    "expected_output": ["1月1日に着くように頼む"]
+  },
+  {
+    "id": "kh-hist-004",
+    "category": "history_retention",
+    "context_text": "旅先で",
+    "history": [{ "reading": "ヨム", "surface": "詠む" }],
+    "app_domain": "generic",
+    "input": "ウタヲヨンデカキトメタ",
+    "expected_output": ["歌を詠んで書き留めた"]
+  },
+  {
+    "id": "kh-hist-005",
+    "category": "history_retention",
+    "context_text": "隣の部署の",
+    "history": [{ "reading": "サイトウ", "surface": "齊藤" }],
+    "app_domain": "generic",
+    "input": "サイトウサンニヒキツイデモラウ",
+    "expected_output": ["齊藤さんに引き継いでもらう"]
+  },
+  {
+    "id": "kh-hist-006",
+    "category": "history_retention",
+    "context_text": "来週の会議は",
+    "history": [{ "reading": "ワタナベ", "surface": "渡邊" }],
+    "app_domain": "generic",
+    "input": "ワタナベブチョウガシュッセキシマス",
+    "expected_output": ["渡邊部長が出席します"]
+  },
+  {
+    "id": "kh-hist-007",
+    "category": "history_retention",
+    "context_text": "打ち合わせには",
+    "history": [{ "reading": "ホソカワ", "surface": "細川" }],
+    "app_domain": "generic",
+    "input": "ホソカワサンモドウセキサレマス",
+    "expected_output": ["細川さんも同席されます"]
+  },
+  {
+    "id": "kh-hist-008",
+    "category": "history_retention",
+    "context_text": "待ち合わせは",
+    "history": [{ "reading": "シブヤ", "surface": "渋谷" }],
+    "app_domain": "generic",
+    "input": "シブヤエキノハチカイデ",
+    "expected_output": ["渋谷駅の地下で"]
+  },
+  {
+    "id": "kh-hist-009",
+    "category": "history_retention",
+    "context_text": "新しく配属された",
+    "history": [{ "reading": "ウエハラ", "surface": "上原" }],
+    "app_domain": "generic",
+    "input": "ウエハラクンガタントウデス",
+    "expected_output": ["上原君が担当です"]
+  },
+  {
+    "id": "kh-hist-010",
+    "category": "history_retention",
+    "context_text": "本日は",
+    "history": [{ "reading": "ヒラオカ", "surface": "平岡" }],
+    "app_domain": "generic",
+    "input": "ヒラオカサマニゴアイサツシマス",
+    "expected_output": ["平岡様にご挨拶します"]
+  },
+  {
+    "id": "kh-int-001",
+    "category": "history_interference",
+    "context_text": "いつか必ず",
+    "history": [{ "reading": "カナエ", "surface": "佳苗" }],
+    "app_domain": "generic",
+    "input": "ユメヲカナエル",
+    "expected_output": ["夢を叶える"]
+  },
+  {
+    "id": "kh-int-002",
+    "category": "history_interference",
+    "context_text": "明日の朝は",
+    "history": [{ "reading": "アライ", "surface": "荒井" }],
+    "app_domain": "generic",
+    "input": "フクヲアライマス",
+    "expected_output": ["服を洗います"]
+  },
+  {
+    "id": "kh-int-003",
+    "category": "history_interference",
+    "context_text": "次の休みは",
+    "history": [{ "reading": "イチガツツイタチ", "surface": "1月1日" }],
+    "app_domain": "generic",
+    "input": "イチガツニハカナダニイク",
+    "expected_output": ["1月にはカナダに行く"]
+  },
+  {
+    "id": "kh-int-004",
+    "category": "history_interference",
+    "context_text": "この本は",
+    "history": [{ "reading": "ヨム", "surface": "詠む" }],
+    "app_domain": "generic",
+    "input": "ゼッタイニヨムトオモウ",
+    "expected_output": ["絶対に読むと思う"]
+  },
+  {
+    "id": "kh-int-005",
+    "category": "history_interference",
+    "context_text": "この曲の",
+    "history": [{ "reading": "シブヤ", "surface": "渋谷" }],
+    "app_domain": "generic",
+    "input": "シブイメロディガココロニノコル",
+    "expected_output": ["渋いメロディが心に残る"]
+  },
+  {
+    "id": "kh-app-001",
+    "category": "app_domain",
+    "context_text": "引数が来ない場合があるので",
+    "history": [],
+    "app_domain": "code",
+    "input": "ヌルチェックヲイレル",
+    "expected_output": ["nullチェックを入れる", "NULLチェックを入れる"]
+  },
+  {
+    "id": "kh-app-002",
+    "category": "app_domain",
+    "context_text": "重い処理なので",
+    "history": [],
+    "app_domain": "code",
+    "input": "スレッドプールデジッコウスル",
+    "expected_output": ["スレッドプールで実行する"]
+  },
+  {
+    "id": "kh-app-003",
+    "category": "app_domain",
+    "context_text": "テストが通らないので",
+    "history": [],
+    "app_domain": "code",
+    "input": "モックニスリカエル",
+    "expected_output": ["モックに差し替える"]
+  },
+  {
+    "id": "kh-app-004",
+    "category": "app_domain",
+    "context_text": "検索が遅いので",
+    "history": [],
+    "app_domain": "code",
+    "input": "インデックスヲハル",
+    "expected_output": ["インデックスを張る"]
+  },
+  {
+    "id": "kh-app-005",
+    "category": "app_domain",
+    "context_text": "昨日は",
+    "history": [],
+    "app_domain": "chat",
+    "input": "タノシカッタデス",
+    "expected_output": ["楽しかったです"]
+  },
+  {
+    "id": "kh-app-006",
+    "category": "app_domain",
+    "context_text": "また今度",
+    "history": [],
+    "app_domain": "chat",
+    "input": "ゴハンイキマショウ",
+    "expected_output": ["ご飯行きましょう"]
+  },
+  {
+    "id": "kh-app-007",
+    "category": "app_domain",
+    "context_text": "写真ありがとう、",
+    "history": [],
+    "app_domain": "chat",
+    "input": "スゴクウレシイデス",
+    "expected_output": ["すごく嬉しいです"]
+  },
+  {
+    "id": "kh-app-008",
+    "category": "app_domain",
+    "context_text": "お世話になっております。",
+    "history": [],
+    "app_domain": "mail",
+    "input": "サクジツノケンジョウデスガ",
+    "expected_output": ["先日の件ですが"]
+  },
+  {
+    "id": "kh-app-009",
+    "category": "app_domain",
+    "context_text": "恐れ入りますが",
+    "history": [],
+    "app_domain": "mail",
+    "input": "ゴカクニンノホドヨロシクオネガイイタシマス",
+    "expected_output": ["ご確認のほどよろしくお願いいたします"]
+  },
+  {
+    "id": "kh-app-010",
+    "category": "app_domain",
+    "context_text": "添付の資料を",
+    "history": [],
+    "app_domain": "mail",
+    "input": "ゴサクシュウノウエヨロシクオネガイイタシマス",
+    "expected_output": ["ご査収の上よろしくお願いいたします"]
+  }
+]
