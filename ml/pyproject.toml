@@ -8,6 +8,8 @@ dependencies = [
     "pydantic",
     "rich",
     "numpy",
+    "tokenizers>=0.20",
+    "huggingface-hub>=0.26",
 ]
 
 [dependency-groups]
