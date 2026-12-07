@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -47,8 +48,11 @@ from train.train_kotoha import (
 )
 
 REPO = Path(__file__).resolve().parent.parent
-KOTOHA_CLI = Path("/home/sahen/Projects/IME/target/release/kotoha-cli")
-MOZC_KDICT = Path("/home/sahen/Projects/IME/data/mozc.kdict")
+ROOT = REPO.parent
+# The CLI + dictionary live outside the git tree; point KOTOHA_CLI / KOTOHA_KDICT
+# at an existing build to run the real-conversion smoke test.
+KOTOHA_CLI = Path(os.environ.get("KOTOHA_CLI") or ROOT / "target" / "release" / "kotoha-cli")
+MOZC_KDICT = Path(os.environ.get("KOTOHA_KDICT") or ROOT / "data" / "mozc.kdict")
 
 # A deterministic fake tokenizer: 1 token per character. Good enough to test
 # mask boundaries and budgets without any heavy dependency.

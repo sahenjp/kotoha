@@ -16,7 +16,7 @@ Usage::
 
     python ml/train/harvest_hard_negatives.py --n-rows 30000 \
         --dict data/mozc.kdict \
-        --cli /home/sahen/Projects/IME/target/release/kotoha-cli
+        --cli target/release/kotoha-cli
 """
 
 from __future__ import annotations
@@ -67,9 +67,11 @@ DATASET_REPO = "Miwa-Keita/zenz-v2.5-dataset"
 DATASET_FILES = ("train_wikipedia.jsonl", "train_llm-jp-corpus-v3.jsonl")
 DATASET_URL = "https://huggingface.co/datasets/" + DATASET_REPO + "/resolve/main/"
 
-DEFAULT_KDICT = "/home/sahen/Projects/IME/data/mozc.kdict"
-DEFAULT_CLI = "/home/sahen/Projects/IME/target/release/kotoha-cli"
-DEFAULT_OUT = "/home/sahen/Projects/IME/data/stage3_hard_negatives.jsonl.gz"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+DEFAULT_KDICT = str(REPO_ROOT / "data" / "mozc.kdict")
+DEFAULT_CLI = str(REPO_ROOT / "target" / "release" / "kotoha-cli")
+DEFAULT_OUT = str(REPO_ROOT / "data" / "stage3_hard_negatives.jsonl.gz")
 
 
 # --------------------------------------------------------------------------

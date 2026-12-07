@@ -49,7 +49,10 @@ __all__ = ["BenchModel", "run_speed_shootout", "render_speed_table", "write_repo
 
 LLAMA_BENCH = "/usr/bin/llama-bench"
 
-DEFAULT_CACHE = Path("/home/sahen/Projects/IME/data/models")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MELTYPE_MODELS = Path.home() / ".local" / "share" / "Meltype" / "models"
+
+DEFAULT_CACHE = REPO_ROOT / "data" / "models"
 GGUF_CACHE = DEFAULT_CACHE / "gguf"
 TOKENIZER_CACHE = DEFAULT_CACHE / "tokenizers"
 
@@ -84,7 +87,7 @@ def default_models() -> list[BenchModel]:
         ),
         BenchModel(
             "zenz-v3-medium-ultra-Q8_0",
-            Path("/home/sahen/.local/share/Meltype/models/zenz-v3-medium-ultra-Q8_0.gguf"),
+            MELTYPE_MODELS / "zenz-v3-medium-ultra-Q8_0.gguf",
         ),
         BenchModel(
             "LFM2-350M-Q8_0",

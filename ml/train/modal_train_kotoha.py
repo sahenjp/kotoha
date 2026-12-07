@@ -112,6 +112,9 @@ CORPUS_FILE = "train_llm-jp-corpus-v3.jsonl"
 WIKI_FILE = "train_wikipedia.jsonl"
 HF_RESOLVE_URL = "https://huggingface.co/datasets/{repo}/resolve/main/{file}"
 _HIRA_TO_KATA = {code: code + 0x60 for code in range(0x3041, 0x3097)}
+#: Iteration marks sit outside U+3041..U+3096 but shift the same +0x60 way in
+#: ``kotoha_core::romaji::hira_to_kata`` (ゝ -> ヽ, ゞ -> ヾ).
+_HIRA_TO_KATA |= {ord("ゝ"): ord("ヽ"), ord("ゞ"): ord("ヾ")}
 _KATA_TO_HIRA = {kata: hira for hira, kata in _HIRA_TO_KATA.items()}
 
 #: Chunk size for the ``.remote_gen()`` artifact stream (16 MB, in [8, 16] MB).
@@ -144,8 +147,15 @@ L4_USD_PER_HOUR = 0.80
 
 
 def hira_to_kata(text: str) -> str:
-    """Convert U+3041 through U+3096 to katakana, preserving other characters."""
-    return text.translate(_HIRA_TO_KATA)
+    """Convert hiragana (U+3041..U+3096 plus ゝ/ゞ) to katakana.
+
+    Shift first, then NFC: a combining voiced mark attached to hiragana that has
+    no precomposed form (``わ`` + U+3099) only folds once it sits on katakana
+    (``ワ`` + U+3099 -> ``ヷ``), which is exactly what
+    ``kotoha_core::romaji::hira_to_kata`` does by composing the mark after its
+    shift.
+    """
+    return unicodedata.normalize("NFC", text.translate(_HIRA_TO_KATA))
 
 
 def normalize_text(text: str) -> str:

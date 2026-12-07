@@ -24,9 +24,12 @@ from train import modal_train_kotoha as mt
 from train.dataset_builder import format_kotoha_prompt, parse_kotoha_prompt
 
 REPO = Path(__file__).resolve().parent.parent
-KOTOHA_CLI = Path("/home/sahen/Projects/IME/target/release/kotoha-cli")
-MOZC_KDICT = Path("/home/sahen/Projects/IME/data/mozc.kdict")
-AJIMEE_FALLBACK = Path("/home/sahen/Projects/IME/data/ajimee_bench/evaluation_items.json")
+ROOT = REPO.parent
+# The CLI + dictionary live outside the git tree; point KOTOHA_CLI / KOTOHA_KDICT
+# at an existing build to run the real-conversion smoke test.
+KOTOHA_CLI = Path(os.environ.get("KOTOHA_CLI") or ROOT / "target" / "release" / "kotoha-cli")
+MOZC_KDICT = Path(os.environ.get("KOTOHA_KDICT") or ROOT / "data" / "mozc.kdict")
+AJIMEE_FALLBACK = ROOT / "data" / "ajimee_bench" / "evaluation_items.json"
 HARD_SUITE = REPO / "datasets" / "kotoha_hard.json"
 
 
@@ -36,7 +39,7 @@ def _ajimee_available() -> Path | None:
         return Path(env)
     for candidate in (
         mt.REPO_ROOT / "data" / "ajimee_bench" / "evaluation_items.json",
-        Path("/home/sahen/Projects/IME/data/ajimee_bench/evaluation_items.json"),
+        AJIMEE_FALLBACK,
     ):
         if candidate.is_file():
             return candidate
@@ -254,6 +257,16 @@ class TestKotohaV1Parity:
 
     def test_hira_to_kata(self):
         assert mt.hira_to_kata("ぁゔゖー、ABC123カナ") == "ァヴヶー、ABC123カナ"
+
+    def test_hira_to_kata_iteration_marks(self):
+        # kotoha_core::romaji::hira_to_kata shifts ゝ/ゞ like the 3041..3096 block.
+        assert mt.hira_to_kata("ところゝゝゞ") == "トコロヽヽヾ"
+        assert mt.hira_to_kata("ヽヾ、カナ") == "ヽヾ、カナ"
+
+    def test_hira_to_kata_folds_combining_marks(self):
+        # Rust composes the mark after shifting: か+3099 -> カ+3099 -> ガ.
+        assert mt.hira_to_kata("か\u3099カ\u3099") == "ガガ"
+        assert mt.hira_to_kata("は\u309aハ\u309a") == "パパ"
 
     def test_synthetic_rag_uses_hiragana_keys_and_verbatim_surfaces(self):
         stage2 = mt.build_stage2_synthetic(400, seed=3, banned=frozenset())

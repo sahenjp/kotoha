@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import struct
 import sys
 from dataclasses import dataclass
@@ -56,6 +57,10 @@ __all__ = [
     "run_tokenizer_shootout",
     "render_tokenizer_table",
 ]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MELTYPE_MODELS = Path.home() / ".local" / "share" / "Meltype" / "models"
+DEFAULT_TOKENIZER_CACHE = REPO_ROOT / "data" / "models" / "tokenizers"
 
 
 # --------------------------------------------------------------------------
@@ -257,17 +262,20 @@ def _resolve_data_file(*candidates: Path) -> Path | None:
 
 
 def load_corpora(ajimee_path: Path | None, kotoha_path: Path | None) -> dict[str, Corpus]:
-    repo = Path(__file__).resolve().parent.parent.parent  # ml/shootout -> ml -> repo
+    env_ajimee = os.environ.get("AJIMEE_BENCH_PATH")
     ajimee = ajimee_path or _resolve_data_file(
-        repo / "data/ajimee_bench/evaluation_items.json",
-        Path("/home/sahen/Projects/IME/data/ajimee_bench/evaluation_items.json"),
+        *([Path(env_ajimee).expanduser()] if env_ajimee else []),
+        REPO_ROOT / "data/ajimee_bench/evaluation_items.json",
     )
     kotoha = kotoha_path or _resolve_data_file(
-        repo / "ml/datasets/kotoha_hard.json",
+        REPO_ROOT / "ml/datasets/kotoha_hard.json",
     )
     corpora: dict[str, Corpus] = {}
     if ajimee is None or kotoha is None:
-        raise FileNotFoundError("AJIMEE-Bench evaluation_items.json and kotoha_hard.json are required")
+        raise FileNotFoundError(
+            "AJIMEE-Bench evaluation_items.json and kotoha_hard.json are required; "
+            "pass --ajimee-path or set AJIMEE_BENCH_PATH"
+        )
     ajimee_items = load_ajimee(str(ajimee))
     corpora["ajimee200"] = Corpus(
         "ajimee200",
@@ -346,8 +354,8 @@ def default_gguf_vocab_sources() -> list[tuple[str, Path]]:
     """Local GGUF files whose real vocab sizes back the char tokenizers."""
     return [
         ("zenz-v3.2-small", Path("/usr/lib/mozkey-ibg/models/zenz-v3.2-small-Q5_K_M.gguf")),
-        ("zenz-v3-medium-ultra", Path("/home/sahen/.local/share/Meltype/models/zenz-v3-medium-ultra-Q8_0.gguf")),
-        ("nagamochi-v1-stage1", Path("/home/sahen/Projects/IME/data/models/gguf/nagamochi-v1-stage1-Q5_K_M.gguf")),
+        ("zenz-v3-medium-ultra", MELTYPE_MODELS / "zenz-v3-medium-ultra-Q8_0.gguf"),
+        ("nagamochi-v1-stage1", REPO_ROOT / "data/models/gguf/nagamochi-v1-stage1-Q5_K_M.gguf"),
     ]
 
 
@@ -359,7 +367,7 @@ def run_tokenizer_shootout(
     gguf_vocab_sources: Sequence[tuple[str, Path]] = (),
 ) -> list[dict[str, Any]]:
     """Run the full tokenizer shootout and return per-model metric dicts."""
-    cache_dir = cache_dir or Path("/home/sahen/Projects/IME/data/models/tokenizers")
+    cache_dir = cache_dir or DEFAULT_TOKENIZER_CACHE
     corpora = load_corpora(ajimee_path, kotoha_path)
 
     tokenizers: list[TokenizerLike] = []
@@ -382,7 +390,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(argv)
 
-    default_cache = Path("/home/sahen/Projects/IME/data/models/tokenizers")
+    default_cache = DEFAULT_TOKENIZER_CACHE
     cache_dir = args.cache_dir or default_cache
     gguf_sources = default_gguf_vocab_sources()
     results = run_tokenizer_shootout(
