@@ -1,13 +1,20 @@
+mod hybrid;
+
 use std::error::Error;
 use std::io::{BufRead, BufWriter, Write, stdin, stdout};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use hybrid::{ContextHints, HistoryPair, VerifiedSpan};
 use kotoha_core::{
-    ConvertOptions, HistoryBoosts, Lattice, Lexicon, LiveSession, kata_to_hira, segment_path,
+    ConvertOptions, HistoryBoosts, Lattice, Lexicon, LatticePath, LiveSession, kata_to_hira,
+    segment_path,
 };
 use kotoha_dict::{CompiledDict, compile_mozc_dir};
+use kotoha_neural::{
+    LatticeRescorer, LlamaEngine, LlamaEngineConfig, PromptFormat, SpeculativeConverter,
+};
 use serde::{Deserialize, Serialize};
 
 struct DictLexicon<'a>(&'a CompiledDict);
@@ -58,6 +65,23 @@ struct Cli {
     command: Commands,
 }
 
+/// Conversion stage of the hybrid pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ConvertMode {
+    /// Rust-Mozc lattice only.
+    Lattice,
+    /// Lattice draft, `libllama` speculative verification.
+    Speculative,
+    /// Lattice n-best rescored by `libllama`.
+    Rescore,
+}
+
+impl ConvertMode {
+    fn is_neural(self) -> bool {
+        !matches!(self, Self::Lattice)
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Compile a Mozc OSS dictionary directory into a zero-copy .kdict file.
@@ -86,6 +110,27 @@ enum Commands {
         /// Negative per-entry cost adjustment applied to exact history pairs.
         #[arg(long, default_value_t = -500, allow_negative_numbers = true)]
         history_boost: i32,
+        /// GGUF model for the neural stage; omit for pure Rust-Mozc conversion.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Conversion stage; defaults to `speculative` with `--model`, else `lattice`.
+        #[arg(long, value_enum)]
+        mode: Option<ConvertMode>,
+        /// Layers offloaded to the GPU for the neural stage.
+        #[arg(long, default_value_t = 99, allow_negative_numbers = true)]
+        ngl: i32,
+        /// CPU threads used by the neural stage.
+        #[arg(long, default_value_t = 4)]
+        threads: i32,
+        /// Rounds of speculative verification per conversion.
+        #[arg(long, default_value_t = 4)]
+        max_rounds: usize,
+        /// Lattice candidates rescored by the neural stage in `rescore` mode.
+        #[arg(long, default_value_t = 12)]
+        top_k: usize,
+        /// Fuse the multi-tier context engine (history, interference guard, app domain).
+        #[arg(long)]
+        use_context: bool,
         #[arg(value_name = "READING")]
         reading: Option<String>,
     },
@@ -112,19 +157,11 @@ struct CompileReport {
 struct JsonlRequest {
     input: String,
     #[serde(default)]
-    #[allow(dead_code)]
     context: String,
     #[serde(default)]
     history: Vec<HistoryPair>,
     #[serde(default)]
-    #[allow(dead_code)]
     app_domain: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct HistoryPair {
-    reading: String,
-    surface: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -132,6 +169,243 @@ struct JsonlResponse {
     output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+/// One conversion request: the reading plus everything the context tiers need.
+struct ConversionRequest<'a> {
+    reading: &'a str,
+    context: &'a str,
+    history: &'a [HistoryPair],
+    app_domain: &'a str,
+}
+
+#[derive(Debug, Clone)]
+struct PipelineOptions {
+    mode: ConvertMode,
+    nbest: usize,
+    prefix: Option<String>,
+    use_history: bool,
+    history_boost: i32,
+    use_context: bool,
+    ngl: i32,
+    threads: i32,
+    max_rounds: usize,
+    top_k: usize,
+    model: Option<PathBuf>,
+}
+
+/// The hybrid pipeline: context tiers -> lattice draft -> neural verification.
+struct Pipeline<'a> {
+    lexicon: &'a dyn Lexicon,
+    options: PipelineOptions,
+    engine: Option<LlamaEngine>,
+}
+
+impl<'a> Pipeline<'a> {
+    fn new(lexicon: &'a dyn Lexicon, options: PipelineOptions) -> Result<Self, Box<dyn Error>> {
+        let engine = if options.mode.is_neural() {
+            let model = options
+                .model
+                .clone()
+                .ok_or("--mode speculative/rescore requires --model")?;
+            Some(LlamaEngine::new(LlamaEngineConfig {
+                model_path: model,
+                n_ctx: 2048,
+                n_gpu_layers: options.ngl,
+                n_threads: options.threads,
+                add_special: false,
+                parse_special: true,
+            })?)
+        } else {
+            None
+        };
+        Ok(Self {
+            lexicon,
+            options,
+            engine,
+        })
+    }
+
+    fn mode(&self) -> ConvertMode {
+        self.options.mode
+    }
+
+    fn lexicon(&self) -> &dyn Lexicon {
+        self.lexicon
+    }
+
+    /// Resolves the context tiers, or `None` without `--use-context`.
+    fn hints(&self, request: &ConversionRequest<'_>) -> Result<Option<ContextHints>, Box<dyn Error>> {
+        if !self.options.use_context {
+            return Ok(None);
+        }
+        Ok(Some(ContextHints::resolve(
+            request.reading,
+            request.context,
+            request.app_domain,
+            request.history,
+        )?))
+    }
+
+    /// Merges `--use-history` boosts with the accepted history boosts.
+    fn boosts(
+        &self,
+        request: &ConversionRequest<'_>,
+        hints: Option<&ContextHints>,
+    ) -> Option<HistoryBoosts> {
+        let mut boosts =
+            self.options
+                .use_history
+                .then(|| make_boosts(request.history, self.options.history_boost));
+        if let Some(hints) = hints.filter(|hints| !hints.history_boosts.is_empty()) {
+            boosts
+                .get_or_insert_with(HistoryBoosts::new)
+                .extend(hints.history_boosts.iter().map(|(key, boost)| (key.clone(), *boost)));
+        }
+        boosts
+    }
+
+    /// Lattice paths with the context tiers applied.
+    fn lattice_paths(
+        &self,
+        request: &ConversionRequest<'_>,
+        nbest: usize,
+    ) -> Result<Vec<LatticePath>, Box<dyn Error>> {
+        let hints = self.hints(request)?;
+        let boosts = self.boosts(request, hints.as_ref());
+        let dynamic_entries = hints
+            .as_ref()
+            .map_or_else(Vec::new, |hints| hints.dynamic_entries.clone());
+        let normalized = normalize_reading(request.reading);
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(Lattice::new().convert_nbest(
+            self.lexicon,
+            &normalized,
+            nbest,
+            ConvertOptions {
+                prefix_constraint: self.options.prefix.as_deref(),
+                history_boosts: boosts.as_ref(),
+                dynamic_entries,
+                max_nbest: nbest.max(1),
+                ..ConvertOptions::default()
+            },
+        ))
+    }
+
+    /// Converts one request and returns the single best surface.
+    fn convert(&mut self, request: &ConversionRequest<'_>) -> Result<String, Box<dyn Error>> {
+        let normalized = normalize_reading(request.reading);
+        if normalized.is_empty() {
+            return Ok(String::new());
+        }
+        match self.options.mode {
+            ConvertMode::Lattice => Ok(self
+                .lattice_paths(request, 1)?
+                .first()
+                .map_or_else(String::new, |path| path.surface.clone())),
+            ConvertMode::Speculative => {
+                let hints = self.hints(request)?;
+                self.speculative(&normalized, request.context, hints.as_ref())
+            }
+            ConvertMode::Rescore => {
+                let top_k = self.options.top_k;
+                let lexicon = self.lexicon;
+                let engine = self
+                    .engine
+                    .as_mut()
+                    .ok_or("rescore mode requires --model")?;
+                let result = LatticeRescorer::new(engine, lexicon, PromptFormat::ZenzV3).rescore(
+                    &normalized,
+                    request.context,
+                    top_k,
+                )?;
+                Ok(result
+                    .candidates
+                    .first()
+                    .map_or_else(String::new, |candidate| candidate.surface.clone()))
+            }
+        }
+    }
+
+    /// Speculative verification, splicing the spans history already settled.
+    ///
+    /// A cold context (no accepted history) is one plain speculative pass, so
+    /// items without personal data convert exactly as they do today. When
+    /// history did settle a span, the model renders the segments around it and
+    /// the span surface is taken from history verbatim; segments after a span
+    /// see the text produced so far as their left context.
+    fn speculative(
+        &mut self,
+        reading: &str,
+        context: &str,
+        hints: Option<&ContextHints>,
+    ) -> Result<String, Box<dyn Error>> {
+        let max_rounds = self.options.max_rounds;
+        let lexicon = self.lexicon;
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or("speculative mode requires --model")?;
+        let spans: &[VerifiedSpan] = hints.map_or(&[], |hints| hints.spans.as_slice());
+        if spans.is_empty() {
+            return speculative_surface(engine, lexicon, max_rounds, reading, context);
+        }
+
+        let mut output = String::new();
+        let mut cursor = 0;
+        for span in spans {
+            let segment = &reading[cursor..span.start];
+            if !segment.is_empty() {
+                let left_context = composed_left_context(context, &output);
+                output.push_str(&speculative_surface(
+                    engine,
+                    lexicon,
+                    max_rounds,
+                    segment,
+                    &left_context,
+                )?);
+            }
+            output.push_str(&span.surface);
+            cursor = span.end;
+        }
+        let tail = &reading[cursor..];
+        if !tail.is_empty() {
+            let left_context = composed_left_context(context, &output);
+            output.push_str(&speculative_surface(
+                engine,
+                lexicon,
+                max_rounds,
+                tail,
+                &left_context,
+            )?);
+        }
+        Ok(output)
+    }
+}
+
+/// One speculative round-trip over a reading segment.
+fn speculative_surface(
+    engine: &mut LlamaEngine,
+    lexicon: &dyn Lexicon,
+    max_rounds: usize,
+    reading: &str,
+    context: &str,
+) -> Result<String, Box<dyn Error>> {
+    let conversion = SpeculativeConverter::new(engine, lexicon, PromptFormat::ZenzV3)
+        .with_max_rounds(max_rounds)
+        .convert(reading, context)?;
+    Ok(conversion.surface)
+}
+
+/// Left context for a segment: the caller's text plus what was just produced.
+fn composed_left_context(context: &str, emitted: &str) -> String {
+    if emitted.is_empty() {
+        context.to_owned()
+    } else {
+        format!("{context}{emitted}")
+    }
 }
 
 fn main() {
@@ -156,16 +430,39 @@ fn run() -> Result<(), Box<dyn Error>> {
             prefix,
             use_history,
             history_boost,
+            model,
+            mode,
+            ngl,
+            threads,
+            max_rounds,
+            top_k,
+            use_context,
             reading,
-        } => convert_command(
-            &dict,
-            nbest,
-            jsonl,
-            prefix.as_deref(),
-            use_history,
-            history_boost,
-            reading.as_deref(),
-        ),
+        } => {
+            let mode = mode.unwrap_or(if model.is_some() {
+                ConvertMode::Speculative
+            } else {
+                ConvertMode::Lattice
+            });
+            convert_command(
+                &dict,
+                PipelineOptions {
+                    mode,
+                    nbest,
+                    prefix,
+                    use_history,
+                    history_boost,
+                    use_context,
+                    ngl,
+                    threads,
+                    max_rounds,
+                    top_k,
+                    model,
+                },
+                jsonl,
+                reading.as_deref(),
+            )
+        }
         Commands::Live { dict, romaji } => live_command(&dict, &romaji),
     }
 }
@@ -220,50 +517,32 @@ fn make_boosts(pairs: &[HistoryPair], boost: i32) -> HistoryBoosts {
         .collect()
 }
 
-fn convert_paths(
-    lexicon: &dyn Lexicon,
-    input: &str,
-    nbest: usize,
-    prefix: Option<&str>,
-    history_boosts: Option<&HistoryBoosts>,
-) -> Vec<kotoha_core::LatticePath> {
-    let normalized = normalize_reading(input);
-    Lattice::new().convert_nbest(
-        lexicon,
-        &normalized,
-        nbest,
-        ConvertOptions {
-            prefix_constraint: prefix,
-            history_boosts,
-            max_nbest: nbest.max(1),
-            ..ConvertOptions::default()
-        },
-    )
-}
-
 fn convert_command(
     dict_path: &Path,
-    nbest: usize,
+    options: PipelineOptions,
     jsonl: bool,
-    prefix: Option<&str>,
-    use_history: bool,
-    history_boost: i32,
     reading: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     let dict = CompiledDict::open(dict_path)?;
     let lexicon = DictLexicon(&dict);
+    let nbest = options.nbest;
+    let mut pipeline = Pipeline::new(&lexicon, options)?;
     if jsonl {
-        return convert_jsonl(&lexicon, nbest, prefix, use_history, history_boost);
+        return convert_jsonl(&mut pipeline);
     }
 
     let reading = reading.ok_or("convert requires READING unless --jsonl is used")?;
-    let paths = convert_paths(&lexicon, reading, nbest, prefix, None);
-    if nbest <= 1 {
-        println!("{}", paths.first().map_or("", |path| path.surface.as_str()));
-    } else {
+    let request = ConversionRequest {
+        reading,
+        context: "",
+        history: &[],
+        app_domain: "",
+    };
+    if pipeline.mode() == ConvertMode::Lattice && nbest > 1 {
         let normalized = normalize_reading(reading);
+        let paths = pipeline.lattice_paths(&request, nbest)?;
         for (rank, path) in paths.iter().enumerate() {
-            let segments = segment_path(&lexicon, &normalized, path, &[])
+            let segments = segment_path(pipeline.lexicon(), &normalized, path, &[])
                 .into_iter()
                 .map(|segment| segment.surface)
                 .collect::<Vec<_>>()
@@ -276,17 +555,13 @@ fn convert_command(
                 segments
             );
         }
+        return Ok(());
     }
+    println!("{}", pipeline.convert(&request)?);
     Ok(())
 }
 
-fn convert_jsonl(
-    lexicon: &DictLexicon<'_>,
-    nbest: usize,
-    prefix: Option<&str>,
-    use_history: bool,
-    history_boost: i32,
-) -> Result<(), Box<dyn Error>> {
+fn convert_jsonl(pipeline: &mut Pipeline<'_>) -> Result<(), Box<dyn Error>> {
     let stdin = stdin();
     let stdout = stdout();
     let mut input = stdin.lock();
@@ -303,15 +578,22 @@ fn convert_jsonl(
         }
         let response_text = match serde_json::from_str::<JsonlRequest>(&line) {
             Ok(request) => {
-                let boosts = use_history.then(|| make_boosts(&request.history, history_boost));
-                let paths = convert_paths(lexicon, &request.input, nbest, prefix, boosts.as_ref());
-                let text = paths
-                    .first()
-                    .map_or_else(String::new, |path| path.surface.clone());
-                serde_json::to_string(&JsonlResponse {
-                    output: text,
-                    error: None,
-                })?
+                let conversion = pipeline.convert(&ConversionRequest {
+                    reading: &request.input,
+                    context: &request.context,
+                    history: &request.history,
+                    app_domain: &request.app_domain,
+                });
+                match conversion {
+                    Ok(text) => serde_json::to_string(&JsonlResponse {
+                        output: text,
+                        error: None,
+                    })?,
+                    Err(error) => serde_json::to_string(&JsonlResponse {
+                        output: String::new(),
+                        error: Some(error.to_string()),
+                    })?,
+                }
             }
             Err(error) => serde_json::to_string(&JsonlResponse {
                 output: String::new(),
@@ -373,5 +655,41 @@ mod tests {
             boosts.get(&("きょう".to_owned(), "今日".to_owned())),
             Some(&-500)
         );
+    }
+
+    #[test]
+    fn composed_left_context_appends_emitted_text_only_when_present() {
+        assert_eq!(composed_left_context("お世話になった", ""), "お世話になった");
+        assert_eq!(
+            composed_left_context("お世話になった", "佳苗"),
+            "お世話になった佳苗"
+        );
+        assert_eq!(composed_left_context("", "佳苗"), "佳苗");
+    }
+
+    #[test]
+    fn default_mode_follows_the_model_flag() {
+        let assert_mode = |model: Option<PathBuf>, mode: Option<ConvertMode>, expected| {
+            let resolved = mode.unwrap_or(if model.is_some() {
+                ConvertMode::Speculative
+            } else {
+                ConvertMode::Lattice
+            });
+            assert_eq!(resolved, expected);
+        };
+        assert_mode(None, None, ConvertMode::Lattice);
+        assert_mode(
+            Some(PathBuf::from("model.gguf")),
+            None,
+            ConvertMode::Speculative,
+        );
+        assert_mode(None, Some(ConvertMode::Rescore), ConvertMode::Rescore);
+    }
+
+    #[test]
+    fn only_lattice_mode_skips_the_neural_engine() {
+        assert!(!ConvertMode::Lattice.is_neural());
+        assert!(ConvertMode::Speculative.is_neural());
+        assert!(ConvertMode::Rescore.is_neural());
     }
 }

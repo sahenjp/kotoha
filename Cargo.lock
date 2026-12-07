@@ -241,8 +241,10 @@ name = "kotoha-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "kotoha-context",
  "kotoha-core",
  "kotoha-dict",
+ "kotoha-neural",
  "serde",
  "serde_json",
 ]
