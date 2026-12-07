@@ -86,6 +86,7 @@ impl PromptFormat {
                 "<|im_end|>",
                 "\n",
                 "<app:",
+                "<rag:",
                 "<ctx>",
                 "<in>",
                 "<out>",
@@ -186,6 +187,7 @@ mod tests {
                 "<|im_end|>",
                 "\n",
                 "<app:",
+                "<rag:",
                 "<ctx>",
                 "<in>",
                 "<out>"

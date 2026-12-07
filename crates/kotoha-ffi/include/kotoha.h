@@ -115,12 +115,13 @@ bool kotoha_session_is_composing(const KotohaSession *session);
  *                   "surface":"..."} (thread-safe, engine only)
  * UI thread      : kotoha_session_apply_neural() -> updated SessionView JSON
  *
- * prepare marks the revision as pending, so a result that arrives after the
- * composition moved on is dropped and the unchanged view is returned instead.
- * prepare returns NULL when there is nothing to verify, and both infer and
- * apply return NULL only on hard failures.
+ * The JSON "revision" is a monotonically increasing request ID for the
+ * session. Preparing a newer request or editing the composition invalidates
+ * the previous request. prepare and infer return NULL when they produce no
+ * request or result, respectively. apply returns NULL unless it adopts the
+ * result for the pending request.
  */
-char *kotoha_session_prepare_neural(const KotohaSession *session);
+char *kotoha_session_prepare_neural(KotohaSession *session);
 char *kotoha_engine_infer_neural(const KotohaEngine *engine,
                                  const char *request_json);
 char *kotoha_session_apply_neural(KotohaSession *session, uint64_t revision,
