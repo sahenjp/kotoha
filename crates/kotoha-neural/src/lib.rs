@@ -1,13 +1,12 @@
-pub fn crate_name() -> &'static str {
-    "kotoha-neural"
-}
+pub mod dict;
+mod engine;
+mod ffi;
+pub mod prompt;
+pub mod rescorer;
+pub mod speculative;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crate_name_smoke_test() {
-        assert_eq!(crate_name(), "kotoha-neural");
-    }
-}
+pub use dict::CompiledDictLexicon;
+pub use engine::{LlamaEngine, LlamaEngineConfig, NeuralError, Result, VerifyDraftResult};
+pub use prompt::{PromptFormat, PromptInput, reading_to_katakana};
+pub use rescorer::{LatticeRescorer, RescoreResult, RescoredCandidate};
+pub use speculative::{SpeculativeConversion, SpeculativeConverter};
