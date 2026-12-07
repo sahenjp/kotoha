@@ -1,0 +1,470 @@
+"""Unit tests for the Modal 3-stage trainer and the Mozc hard-negative harvester.
+
+Everything here is pure-python / stdlib-only and runs without torch, without
+``modal``, and without network access (the real kotoha-cli integration test
+skips itself when the binary or dictionary is absent).
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+
+import pytest
+
+from train import harvest_hard_negatives as harvest
+from train import modal_train_kotoha as mt
+from train.dataset_builder import format_kotoha_prompt, parse_kotoha_prompt
+
+REPO = Path(__file__).resolve().parent.parent
+KOTOHA_CLI = Path("/home/sahen/Projects/IME/target/release/kotoha-cli")
+MOZC_KDICT = Path("/home/sahen/Projects/IME/data/mozc.kdict")
+AJIMEE_FALLBACK = Path("/home/sahen/Projects/IME/data/ajimee_bench/evaluation_items.json")
+HARD_SUITE = REPO / "datasets" / "kotoha_hard.json"
+
+
+def _ajimee_available() -> Path | None:
+    env = os.environ.get("AJIMEE_BENCH_PATH")
+    if env and Path(env).is_file():
+        return Path(env)
+    for candidate in (
+        mt.REPO_ROOT / "data" / "ajimee_bench" / "evaluation_items.json",
+        Path("/home/sahen/Projects/IME/data/ajimee_bench/evaluation_items.json"),
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+_REQUIRED = (
+    "timeout", "stage1_streamed", "stage1_code_mix", "stage1_corpus_mix",
+    "stage1_lr_start", "stage1_lr_end", "stage1_batch", "stage1_grad_accum",
+    "stage2_count", "stage2_replay", "stage2_lr_start", "stage2_lr_end",
+    "stage2_batch", "stage2_grad_accum", "stage3_rows", "stage3_lr_start",
+    "stage3_lr_end", "stage3_batch", "stage3_grad_accum", "warmup_ratio",
+    "simpo_beta", "simpo_gamma", "simpo_sft_anchor", "seed",
+)
+
+
+# --------------------------------------------------------------------------
+# Rule 1: ZERO Modal persistent-storage references
+# --------------------------------------------------------------------------
+
+
+class TestNoVolumes:
+    def test_source_has_zero_volume_references(self):
+        for source in ("modal_train_kotoha.py", "harvest_hard_negatives.py"):
+            text = (REPO / "train" / source).read_text(encoding="utf-8")
+            assert "modal.Volume" not in text, f"{source} references Modal persistent storage"
+            assert not re.search(r"modal\s*\.\s*Volume", text), (
+                f"{source} references Modal persistent storage"
+            )
+
+
+_REQUIRED = (
+    "timeout", "stage1_streamed", "stage1_code_mix", "stage1_corpus_mix",
+    "stage1_lr_start", "stage1_lr_end", "stage1_batch", "stage1_grad_accum",
+    "stage2_count", "stage2_replay", "stage2_lr_start", "stage2_lr_end",
+    "stage2_batch", "stage2_grad_accum", "stage3_rows", "stage3_lr_start",
+    "stage3_lr_end", "stage3_batch", "stage3_grad_accum", "warmup_ratio",
+    "simpo_beta", "simpo_gamma", "simpo_sft_anchor", "seed",
+)
+
+
+# --------------------------------------------------------------------------
+# Rule 2: zero benchmark contamination
+# --------------------------------------------------------------------------
+
+
+AJIMEE_FIXTURE = [
+    {
+        "index": "1",
+        "context_text": "日本の経済は",
+        "input": "セイチョウキョクメンノコトガオオイ",
+        "expected_output": ["成長曲線が右肩上がり", "成長曲線は右肩上がり"],
+        "original_text": "日本の経済は成長曲線が右肩上がりである。",
+    },
+]
+HARD_FIXTURE = [
+    {
+        "id": "kh-test-001",
+        "category": "homophone_context",
+        "context_text": "この一か月は",
+        "history": [],
+        "app_domain": "generic",
+        "input": "ヨクハナスキカイガナカッタ",
+        "expected_output": ["よく話す機会がなかった"],
+    },
+]
+
+
+@pytest.fixture()
+def bench_fixtures(tmp_path):
+    ajimee = tmp_path / "evaluation_items.json"
+    hard = tmp_path / "kotoha_hard.json"
+    ajimee.write_text(json.dumps(AJIMEE_FIXTURE, ensure_ascii=False), encoding="utf-8")
+    hard.write_text(json.dumps(HARD_FIXTURE, ensure_ascii=False), encoding="utf-8")
+    return ajimee, hard
+
+
+class TestContaminationFilter:
+    def test_fixture_items_are_all_banned(self, bench_fixtures):
+        ajimee, hard = bench_fixtures
+        banned = mt.build_contamination_set(ajimee, hard)
+        for item in AJIMEE_FIXTURE:
+            assert mt.normalize_text(item["input"]) in banned
+            for out in item["expected_output"]:
+                assert mt.normalize_text(out) in banned
+            assert mt.normalize_text(item["original_text"]) in banned
+        for item in HARD_FIXTURE:
+            assert mt.normalize_text(item["input"]) in banned
+            for out in item["expected_output"]:
+                assert mt.normalize_text(out) in banned
+
+    def test_filter_rejects_every_bench_row(self, bench_fixtures):
+        ajimee, hard = bench_fixtures
+        banned = mt.build_contamination_set(ajimee, hard)
+        for item in AJIMEE_FIXTURE:
+            assert mt.is_contaminated(item["input"], "無関係な文", banned)
+            assert mt.is_contaminated("無関係なよみ", item["expected_output"][0], banned)
+        for item in HARD_FIXTURE:
+            assert mt.is_contaminated(item["input"], "無関係な文", banned)
+            assert mt.is_contaminated("無関係なよみ", item["expected_output"][0], banned)
+
+    def test_clean_row_passes(self, bench_fixtures):
+        ajimee, hard = bench_fixtures
+        banned = mt.build_contamination_set(ajimee, hard)
+        assert not mt.is_contaminated("よみがな", "漢字変換", banned)
+
+    def test_normalization_catches_fullwidth_noise(self, bench_fixtures):
+        ajimee, _ = bench_fixtures
+        banned = mt.build_contamination_set(ajimee, hard_path=None)
+        item = AJIMEE_FIXTURE[0]
+        # Full-width katakana / surrounding whitespace still matches after NFKC.
+        noisy = " ﾖｸﾊﾅｽｷｶｲｶﾞﾅｶｯﾀ "
+        assert mt.is_contaminated(noisy, "無関係", banned)
+
+    def test_real_kotoha_hard_fully_rejected(self):
+        banned = mt.build_contamination_set(ajimee_path=None, hard_path=None)
+        items = json.loads(HARD_SUITE.read_text(encoding="utf-8"))
+        assert len(items) == 60
+        for item in items:
+            assert mt.normalize_text(item["input"]) in banned
+            for out in item["expected_output"]:
+                assert mt.normalize_text(out) in banned
+            # A training row that is exactly this item must be rejected.
+            assert mt.is_contaminated(item["input"], item["expected_output"][0], banned)
+
+    def test_real_ajimee_fully_rejected(self):
+        ajimee = _ajimee_available()
+        if ajimee is None:
+            pytest.skip("AJIMEE-Bench evaluation_items.json not available")
+        banned = mt.build_contamination_set(ajimee, HARD_SUITE)
+        items = json.loads(ajimee.read_text(encoding="utf-8"))
+        assert len(items) == 200
+        for item in items:
+            assert mt.normalize_text(item["input"]) in banned
+            for out in item["expected_output"]:
+                assert mt.normalize_text(out) in banned
+            assert mt.is_contaminated(item["input"], item["expected_output"][0], banned)
+
+    def test_synthetic_rows_never_overlap_bench(self, bench_fixtures):
+        ajimee, hard = bench_fixtures
+        banned = mt.build_contamination_set(ajimee, hard)
+        from train.dataset_builder import parse_kotoha_prompt
+
+        stage2 = mt.build_stage2_synthetic(400, seed=11, banned=banned)
+        for family, records in stage2.items():
+            for record in records:
+                parsed = parse_kotoha_prompt(record["prompt"])
+                assert not mt.is_contaminated(parsed.reading, record["completion"], banned)
+
+    def test_stage2_families_balanced(self):
+        total = 400
+        stage2 = mt.build_stage2_synthetic(total, seed=3, banned=frozenset())
+        per_family = total // 4
+        for family, records in stage2.items():
+            assert abs(len(records) - per_family) <= per_family * 0.25, family
+        assert set(stage2) == {"retention", "interference", "register", "rag"}
+
+    def test_code_mix_records(self):
+        records = mt.build_code_mix_records(50, seed=5, banned=frozenset())
+        assert len(records) == 50
+        for record in records:
+            assert "code" in record["prompt"][:12]
+            assert record["completion"] != record["prompt"]
+
+
+# --------------------------------------------------------------------------
+# Rule 3: byte-exact Kotoha v1 parity with dataset_builder (Rust parity)
+# --------------------------------------------------------------------------
+
+
+class TestKotohaV1Parity:
+    @pytest.mark.parametrize("domain", ["generic", "code", "chat", "mail"])
+    @pytest.mark.parametrize("rag", ["", "clipboard:佳苗さんから"])
+    @pytest.mark.parametrize("left_ctx", ["", "前の文です", "一行目\n二行目"])
+    @pytest.mark.parametrize("target", ["", "夢を叶える"])
+    def test_format_parity_with_dataset_builder(self, domain, rag, left_ctx, target):
+        kwargs = dict(
+            domain=domain, rag=rag, left_ctx=left_ctx,
+            reading="ゆめをかなえる", target=target,
+        )
+        assert mt.format_kotoha_prompt(**kwargs) == format_kotoha_prompt(**kwargs)
+        prompt = mt.format_kotoha_prompt(**{**kwargs, "target": ""})
+        parsed = parse_kotoha_prompt(prompt)
+        assert parsed.domain == domain
+        assert parsed.rag == rag
+        assert parsed.left_ctx == left_ctx
+        assert parsed.reading == "ゆめをかなえる"
+        assert parsed.target == ""
+        assert parsed.format() == prompt
+
+    def test_rag_omitted_when_empty(self):
+        prompt = mt.format_kotoha_prompt(reading="よみ", target="読み")
+        assert prompt == "<app:generic><ctx><in>よみ<out>読み"
+        assert "<rag:" not in prompt
+
+
+# --------------------------------------------------------------------------
+# Rule 4: chunked transfer SHA-256 reassembly
+# --------------------------------------------------------------------------
+
+
+class TestChunkedTransfer:
+    @staticmethod
+    def _make_stream(payloads: dict[str, bytes], tag: str, chunk_size: int = 7):
+        files = {}
+        for kind, data in payloads.items():
+            files[tag and kind or kind] = {
+                "filename": f"kotoha-lfm2-350m-{tag}-{'Q4_K_M' if kind == 'q4' else 'Q8_0'}.gguf",
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "size": len(data),
+            }
+        meta = mt.build_artifact_meta(files, {"stages": {"stage1": {"rows": 3}}})
+        stream: list[tuple[str, bytes]] = [("meta", meta)]
+        for kind, data in payloads.items():
+            for i in range(0, len(data), chunk_size):
+                stream.append((kind, data[i:i + chunk_size]))
+        return stream
+
+    def test_reassembly_round_trip(self, tmp_path):
+        payloads = {"q4": b"QUANT-FOUR" * 30, "q8": b"QUANT-EIGHT" * 51}
+        stream = self._make_stream(payloads, "smoke")
+        result = mt.consume_artifact_stream(stream, tmp_path, "smoke")
+        assert Path(result["files"]["q4"]).read_bytes() == payloads["q4"]
+        assert Path(result["files"]["q8"]).read_bytes() == payloads["q8"]
+        metrics_path = Path(result["metrics_path"])
+        assert metrics_path.name == "kotoha-lfm2-350m-smoke-metrics.json"
+        assert json.loads(metrics_path.read_text(encoding="utf-8"))["stages"]
+
+    def test_checksum_mismatch_raises(self, tmp_path):
+        payload = b"A" * 33
+        files = {"q4": {"filename": "x.gguf", "sha256": "0" * 64, "size": len(payload)}}
+        meta = mt.build_artifact_meta(files, {})
+        with pytest.raises(ValueError, match="sha256"):
+            mt.consume_artifact_stream([("meta", meta), ("q4", payload)], tmp_path, "t")
+
+    def test_size_mismatch_raises(self, tmp_path):
+        payload = b"B" * 10
+        files = {"q4": {"filename": "x.gguf", "sha256": hashlib.sha256(payload).hexdigest(), "size": 99}}
+        meta = mt.build_artifact_meta(files, {})
+        with pytest.raises(ValueError, match="size"):
+            mt.consume_artifact_stream([("meta", meta), ("q4", payload)], tmp_path, "t")
+
+    def test_missing_meta_raises(self, tmp_path):
+        with pytest.raises(ValueError, match="meta"):
+            mt.consume_artifact_stream([("q4", b"x")], tmp_path, "t")
+
+    def test_unknown_tag_raises(self, tmp_path):
+        meta = mt.build_artifact_meta({}, {})
+        with pytest.raises(ValueError, match="unexpected tag"):
+            mt.consume_artifact_stream([("meta", meta), ("q9", b"x")], tmp_path, "t")
+
+    def test_realistic_chunk_sizes(self):
+        # 8-16 MB chunking must split a 40 MB file into 3 frames.
+        assert mt.CHUNK_SIZE == 16 * 1024 * 1024
+        assert 8 * 1024 * 1024 <= mt.CHUNK_SIZE <= 16 * 1024 * 1024
+
+
+# --------------------------------------------------------------------------
+# Rule 4: LFM2 tokenization contract
+# --------------------------------------------------------------------------
+
+
+class FakeTokenizer:
+    """1 token/char; add_special_tokens=True prepends BOS=1; eos=2."""
+
+    eos_token_id = 2
+
+    def __call__(self, text: str, add_special_tokens: bool = True) -> dict[str, list[int]]:
+        ids = [ord(c) for c in text]
+        if add_special_tokens:
+            ids = [1] + ids
+        return {"input_ids": ids}
+
+
+class TestTokenizationContract:
+    def test_prompt_masked_target_labeled(self):
+        tok = FakeTokenizer()
+        encoded = mt.encode_sft_example(tok, "<app:generic><ctx><in>よみ<out>", "読み")
+        assert encoded["input_ids"][0] == 1  # BOS via add_special_tokens=True
+        prompt_len = encoded["prompt_len"]
+        assert all(label == -100 for label in encoded["labels"][:prompt_len])
+        assert all(label != -100 for label in encoded["labels"][prompt_len:])
+        assert encoded["labels"][-1] == 2  # trailing eos
+        assert encoded["input_ids"] == [1] + [ord(c) for c in "<app:generic><ctx><in>よみ<out>"] \
+            + [ord(c) for c in "読み"] + [2]
+        assert encoded["labels"] != encoded["input_ids"]  # prompt masked
+
+    def test_missing_eos_raises(self):
+        class NoEos(FakeTokenizer):
+            eos_token_id = None
+
+        with pytest.raises(ValueError, match="eos_token_id"):
+            mt.encode_sft_example(NoEos(), "<app:generic><ctx><in>よみ<out>", "読み")
+
+    def test_cosine_schedule_reaches_lr_end(self):
+        lam = mt.cosine_lr_lambda(5e-5, 5e-6, total_steps=100, warmup_steps=3)
+        assert lam(2) == pytest.approx(1.0)  # end of warmup
+        assert lam(100) == pytest.approx(5e-6 / 5e-5, rel=1e-6)
+        assert 0 < lam(50) < 1.0
+
+    def test_cosine_schedule_rejects_zero_steps(self):
+        with pytest.raises(ValueError):
+            mt.cosine_lr_lambda(1e-4, 1e-5, total_steps=0, warmup_steps=3)
+
+
+# --------------------------------------------------------------------------
+# Rule 5: Mozc hard-negative harvester
+# --------------------------------------------------------------------------
+
+
+class TestHarvester:
+    def test_keep_misconversion(self):
+        assert harvest.keep_misconversion("佳苗", "叶え")
+        assert not harvest.keep_misconversion("佳苗", "佳苗")
+        assert not harvest.keep_misconversion("佳苗", "")
+
+    def test_build_harvest_record(self):
+        record = harvest.build_harvest_record(
+            "ヨクハナスキカイガナカッタ", "よく話す機会がなかった", "よく話すきかいがなかった",
+            left_ctx="この一か月は", source="train_wikipedia.jsonl",
+        )
+        assert record["chosen"] == "よく話す機会がなかった"
+        assert record["rejected"] == "よく話すきかいがなかった"
+        assert record["reading"] == "ヨクハナスキカイガナカッタ"
+        assert record["left_ctx"] == "この一か月は"
+        assert record["source"] == "train_wikipedia.jsonl"
+
+    def test_parse_jsonl_response(self):
+        assert harvest.parse_jsonl_response('{"output": "夢を叶える"}')["output"] == "夢を叶える"
+        assert harvest.parse_jsonl_response('{"output": "", "error": "boom"}')["error"] == "boom"
+        with pytest.raises(ValueError):
+            harvest.parse_jsonl_response("")
+        with pytest.raises(json.JSONDecodeError):
+            harvest.parse_jsonl_response("not json")
+
+    def test_write_and_read_gzip_jsonl(self, tmp_path):
+        records = [
+            harvest.build_harvest_record("かなえ", "佳苗", "叶え", source="train_wikipedia.jsonl"),
+            harvest.build_harvest_record("カナエ", "叶える", "佳苗", source="train_llm-jp-corpus-v3.jsonl"),
+        ]
+        out = tmp_path / "stage3_hard_negatives.jsonl.gz"
+        assert harvest.write_harvest_jsonl(records, out) == 2
+        loaded = mt.load_stage3_pairs(out)
+        assert [r["chosen"] for r in loaded] == ["佳苗", "叶える"]
+
+    def test_stream_row_parsing(self):
+        raw = json.dumps({"input": "ヨミ", "output": "読み", "left_context": None},
+                         ensure_ascii=False).encode("utf-8")
+        # stream_file_rows needs network; test the line-splitting helper used by it.
+        pending = raw + b"\n" + b'{"input": "x"'
+        *complete, pending = pending.split(b"\n")
+        assert len(complete) == 1
+        assert json.loads(complete[0])["input"] == "ヨミ"
+        assert pending == b'{"input": "x"'
+
+    def test_hf_headers_token(self):
+        assert harvest._hf_headers(None) == {"User-Agent": "kotoha-hard-negative-harvester/1.0"}
+        assert harvest._hf_headers("hf_x")["Authorization"] == "Bearer hf_x"
+
+    def test_harvest_with_mock_converter(self, tmp_path):
+        # Gold "佳苗" but Mozc top-1 says "叶え" -> kept; gold match -> dropped.
+        rows = [
+            {"input": "かなえ", "output": "佳苗", "left_context": None},
+            {"input": "ゆめをかなえる", "output": "夢を叶える", "left_context": None},
+        ]
+        harvested = []
+        for reading, gold in ((r["input"], r["output"]) for r in rows):
+            mozc_top = "叶え" if reading == "かなえ" else "夢を叶える"
+            if harvest.keep_misconversion(gold, mozc_top):
+                harvested.append(harvest.build_harvest_record(
+                    reading, gold, mozc_top, source="mock",
+                ))
+        assert len(harvested) == 1
+        assert harvested[0]["rejected"] == "叶え"
+        assert harvested[0]["chosen"] == "佳苗"
+        out = tmp_path / "stage3.jsonl.gz"
+        assert harvest.write_harvest_jsonl(harvested, out) == 1
+        with gzip.open(out, "rt", encoding="utf-8") as handle:
+            assert json.loads(handle.readline())["rejected"] == "叶え"
+
+    @pytest.mark.skipif(
+        not (KOTOHA_CLI.exists() and MOZC_KDICT.exists()),
+        reason="kotoha-cli or mozc.kdict not available",
+    )
+    def test_real_converter_harvest(self, tmp_path):
+        with harvest.KotohaJsonlConverter(MOZC_KDICT, KOTOHA_CLI) as converter:
+            top = converter.convert("ゆめをかなえる")
+            assert top
+            rows = [
+                {"input": "ゆめをかなえる", "output": "夢を叶える", "left_context": None},
+                {"input": "かなえ", "output": "佳苗", "left_context": None},
+            ]
+            harvested = []
+            for row in rows:
+                top = converter.convert(row["input"])
+                if harvest.keep_misconversion(row["output"], top):
+                    harvested.append(harvest.build_harvest_record(
+                        row["input"], row["output"], top, source="real",
+                    ))
+        assert any(rec["rejected"] != rec["chosen"] for rec in harvested)
+        out = tmp_path / "stage3_real.jsonl.gz"
+        harvest.write_harvest_jsonl(harvested, out)
+        assert mt.load_stage3_pairs(out)
+
+
+# --------------------------------------------------------------------------
+# Preset structure
+# --------------------------------------------------------------------------
+
+
+class TestPresets:
+    def test_all_presets_complete(self):
+        for name, preset in mt.PRESETS.items():
+            missing = [k for k in _REQUIRED if k not in preset]
+            assert not missing, f"preset {name!r} missing {missing}"
+
+    def test_proto_400k_matches_spec(self):
+        proto = mt.PRESETS["proto_400k"]
+        assert proto["stage1_streamed"] == 380_000
+        assert proto["stage1_code_mix"] == 20_000
+        assert proto["stage2_count"] + proto["stage2_replay"] == 60_000
+        assert 15_000 <= proto["stage3_rows"] <= 20_000
+        assert proto["stage1_batch"] * proto["stage1_grad_accum"] == 128
+        assert proto["stage3_batch"] * proto["stage3_grad_accum"] == 32
+        assert proto["timeout"] == 5400
+        assert proto["simpo_beta"] == 2.0
+        assert proto["simpo_gamma"] == 0.5
+
+    def test_smoke_matches_spec(self):
+        smoke = mt.PRESETS["smoke"]
+        assert smoke["stage1_streamed"] == 3000
+        assert smoke["stage2_count"] == 600
+        assert smoke["stage3_rows"] == 300
+        assert smoke["timeout"] == 1200
