@@ -1,0 +1,11 @@
+data/
+target/
+.venv/
+__pycache__/
+*.gguf
+*.bin
+*.kdict
+*.db
+*.sqlite*
+.pytest_cache/
+ml/results/

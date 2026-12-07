@@ -1,0 +1,9 @@
+[package]
+name = "kotoha-core"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+kotoha-dict = { path = "../kotoha-dict" }
+serde.workspace = true
+serde_json.workspace = true

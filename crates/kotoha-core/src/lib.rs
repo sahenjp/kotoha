@@ -1,0 +1,65 @@
+use kotoha_dict::InMemoryDictionary;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversionCandidate {
+    pub reading: String,
+    pub surface: String,
+    pub cost: i16,
+}
+
+pub struct Converter {
+    dictionary: InMemoryDictionary,
+}
+
+impl Converter {
+    pub fn new(dictionary: InMemoryDictionary) -> Self {
+        Self { dictionary }
+    }
+
+    pub fn convert(&self, reading: &str) -> Vec<ConversionCandidate> {
+        let mut candidates: Vec<_> = self
+            .dictionary
+            .lookup(reading)
+            .map(|entry| ConversionCandidate {
+                reading: entry.reading.clone(),
+                surface: entry.surface.clone(),
+                cost: entry.cost,
+            })
+            .collect();
+        candidates.sort_by_key(|candidate| candidate.cost);
+        candidates
+    }
+
+    pub fn convert_json(&self, reading: &str) -> serde_json::Result<String> {
+        serde_json::to_string(&self.convert(reading))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kotoha_dict::DictionaryEntry;
+
+    #[test]
+    fn converts_entries_to_sorted_candidates() {
+        let mut dictionary = InMemoryDictionary::default();
+        dictionary
+            .add_entry(DictionaryEntry::new("きょう", "京", 200))
+            .expect("valid entry");
+        dictionary
+            .add_entry(DictionaryEntry::new("きょう", "今日", 100))
+            .expect("valid entry");
+
+        let converter = Converter::new(dictionary);
+        let candidates = converter.convert("きょう");
+        assert_eq!(candidates[0].surface, "今日");
+        assert_eq!(candidates[1].surface, "京");
+    }
+
+    #[test]
+    fn conversion_can_be_serialized() {
+        let converter = Converter::new(InMemoryDictionary::default());
+        assert_eq!(converter.convert_json("ない").expect("valid json"), "[]");
+    }
+}
