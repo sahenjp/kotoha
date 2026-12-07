@@ -321,14 +321,14 @@ impl LiveSession {
             Vec::new()
         } else {
             Lattice
-                .convert_nbest(lexicon, reading, 1, options)
+                .convert_nbest(lexicon, reading, 1, options.clone())
                 .first()
                 .map(|path| {
                     collect_candidates(
                         lexicon,
                         reading,
                         path,
-                        options,
+                        options.clone(),
                         manual_cuts.unwrap_or(&cuts),
                         manual_cuts.is_none(),
                         |range| self.composition.raw_for(range),

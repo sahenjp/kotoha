@@ -1,6 +1,7 @@
 //! Exact shortest paths over dictionary entries and unknown tokens.
 
 use crate::lexicon::Lexicon;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
@@ -9,7 +10,7 @@ const UNKNOWN_CHAR_COST: i64 = 10_000;
 
 pub type HistoryBoosts = HashMap<(String, String), i32>;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ConvertOptions<'a> {
     /// Accepts surfaces that start with this prefix, including a shorter
     /// surface that is still compatible at the end of the reading.
@@ -18,6 +19,8 @@ pub struct ConvertOptions<'a> {
     pub forced_boundaries: &'a [usize],
     /// Per-entry adjustments to the word cost. Negative values favor an entry.
     pub history_boosts: Option<&'a HistoryBoosts>,
+    /// Runtime entries injected into the lattice without recompiling the dictionary.
+    pub dynamic_entries: Vec<DynamicEntry>,
     pub max_nbest: usize,
 }
 
@@ -27,9 +30,19 @@ impl Default for ConvertOptions<'_> {
             prefix_constraint: None,
             forced_boundaries: &[],
             history_boosts: None,
+            dynamic_entries: Vec::new(),
             max_nbest: usize::MAX,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicEntry {
+    pub reading: String,
+    pub surface: String,
+    pub lid: u16,
+    pub rid: u16,
+    pub cost: i16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,11 +116,11 @@ pub(crate) struct Context {
     pub(crate) right_lid: Option<u16>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Node<'a> {
     start: usize,
     end: usize,
-    surface: &'a str,
+    surface: Cow<'a, str>,
     lid: u16,
     rid: u16,
     word_cost: i64,
@@ -119,7 +132,7 @@ impl Node<'_> {
         Self {
             start: offset,
             end: offset,
-            surface: "",
+            surface: Cow::Borrowed(""),
             lid,
             rid,
             word_cost: 0,
@@ -127,11 +140,11 @@ impl Node<'_> {
         }
     }
 
-    fn to_public(self) -> LatticeNode {
+    fn to_public(&self) -> LatticeNode {
         LatticeNode {
             start: self.start,
             end: self.end,
-            surface: self.surface.to_owned(),
+            surface: self.surface.as_ref().to_owned(),
             lid: self.lid,
             rid: self.rid,
             word_cost: self.word_cost,
@@ -207,7 +220,7 @@ impl<'a> Search<'a> {
                 if let Some(boosts) = options.history_boosts.filter(|boosts| !boosts.is_empty()) {
                     let key = (
                         reading[node.start..node.end].to_owned(),
-                        node.surface.to_owned(),
+                        node.surface.as_ref().to_owned(),
                     );
                     node.word_cost += i64::from(boosts.get(&key).copied().unwrap_or_default());
                 }
@@ -220,7 +233,8 @@ impl<'a> Search<'a> {
                 };
                 for &prev in &ending_at[start] {
                     let before = &search.states[prev];
-                    if let Some(progress) = advance_prefix(prefix, before.prefix_len, node.surface)
+                    if let Some(progress) =
+                        advance_prefix(prefix, before.prefix_len, node.surface.as_ref())
                     {
                         let cost = i64::from(lexicon.connection_cost(before.node.rid, node.lid))
                             + node.word_cost
@@ -232,7 +246,7 @@ impl<'a> Search<'a> {
                                 .entry(progress)
                                 .or_insert(search.states.len())
                         };
-                        search.connect(index, node, progress, Incoming { prev, cost });
+                        search.connect(index, node.clone(), progress, Incoming { prev, cost });
                     }
                 }
                 ending_at[node.end].extend(first..search.states.len());
@@ -243,7 +257,7 @@ impl<'a> Search<'a> {
                     add(Node {
                         start,
                         end: start + len,
-                        surface: entry.surface,
+                        surface: Cow::Borrowed(entry.surface),
                         lid: entry.lid,
                         rid: entry.rid,
                         word_cost: i64::from(entry.cost),
@@ -251,6 +265,23 @@ impl<'a> Search<'a> {
                     });
                 }
             });
+
+            for entry in &options.dynamic_entries {
+                if !entry.reading.is_empty() && reading[start..].starts_with(&entry.reading) {
+                    let end = start + entry.reading.len();
+                    if end <= cut {
+                        add(Node {
+                            start,
+                            end,
+                            surface: Cow::Owned(entry.surface.clone()),
+                            lid: entry.lid,
+                            rid: entry.rid,
+                            word_cost: i64::from(entry.cost),
+                            is_unknown: false,
+                        });
+                    }
+                }
+            }
 
             let char_end = start + ch.len_utf8();
             add(unknown(reading, start, char_end, 1));
@@ -277,7 +308,7 @@ impl<'a> Search<'a> {
                 0
             };
             let cost = i64::from(lexicon.connection_cost(before.node.rid, eos.lid)) + suffix_cost;
-            search.connect(first, eos, prefix.len(), Incoming { prev, cost });
+            search.connect(first, eos.clone(), prefix.len(), Incoming { prev, cost });
         }
         search.eos = (first < search.states.len()).then_some(first);
         search
@@ -376,7 +407,7 @@ impl<'a> Search<'a> {
                 next: Some((current, trace)),
             });
             let mut next_surface = String::with_capacity(state.node.surface.len() + surface.len());
-            next_surface.push_str(state.node.surface);
+            next_surface.push_str(state.node.surface.as_ref());
             next_surface.push_str(&surface);
             for edge in &state.incoming {
                 let rank = suffix_cost + edge.cost + self.states[edge.prev].best_cost;
@@ -412,7 +443,7 @@ fn unknown(reading: &str, start: usize, end: usize, chars: usize) -> Node<'_> {
     Node {
         start,
         end,
-        surface: &reading[start..end],
+        surface: Cow::Borrowed(&reading[start..end]),
         lid: 0,
         rid: 0,
         // Charging per run favors grouping unknown text, while charging per

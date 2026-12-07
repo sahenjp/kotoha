@@ -2,6 +2,133 @@
 
 use std::ops::Range;
 
+const TECH_WORDS: &[&str] = &[
+    "api",
+    "async",
+    "await",
+    "bool",
+    "branch",
+    "build",
+    "bun",
+    "cargo",
+    "class",
+    "cli",
+    "client",
+    "commit",
+    "config",
+    "const",
+    "cpu",
+    "css",
+    "debug",
+    "diff",
+    "docker",
+    "enum",
+    "err",
+    "error",
+    "false",
+    "fcitx",
+    "fixme",
+    "fn",
+    "git",
+    "github",
+    "gpu",
+    "hello",
+    "html",
+    "http",
+    "https",
+    "ime",
+    "impl",
+    "info",
+    "javascript",
+    "json",
+    "kotoha",
+    "let",
+    "linux",
+    "llm",
+    "log",
+    "main",
+    "match",
+    "merge",
+    "mozc",
+    "mut",
+    "none",
+    "npm",
+    "null",
+    "ok",
+    "print",
+    "pub",
+    "pull",
+    "push",
+    "python",
+    "ram",
+    "rebase",
+    "release",
+    "return",
+    "rust",
+    "server",
+    "some",
+    "sql",
+    "ssh",
+    "str",
+    "string",
+    "struct",
+    "test",
+    "todo",
+    "toml",
+    "trait",
+    "true",
+    "type",
+    "typescript",
+    "use",
+    "uv",
+    "vram",
+    "warn",
+    "wayland",
+    "world",
+    "yaml",
+    "zenz",
+    "zenzai",
+];
+
+const JAPANESE_FOLLOWERS: &[&str] = &[
+    "kudasai",
+    "shimashita",
+    "shimasu",
+    "mashita",
+    "deshita",
+    "dekimasu",
+    "shite",
+    "shita",
+    "desu",
+    "masu",
+    "suru",
+    "kara",
+    "made",
+    "node",
+    "nara",
+    "demo",
+    "dake",
+    "hodo",
+    "gurai",
+    "kurai",
+    "de",
+    "wo",
+    "ga",
+    "ni",
+    "ha",
+    "wa",
+    "no",
+    "to",
+    "mo",
+    "ya",
+    "ne",
+    "yo",
+    "zo",
+    "ze",
+    "na",
+    "shi",
+];
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EnglishDetector;
 
@@ -38,49 +165,10 @@ impl EnglishDetector {
             return true;
         }
         let lower = token.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "str"
-                | "git"
-                | "rust"
-                | "http"
-                | "https"
-                | "async"
-                | "await"
-                | "cargo"
-                | "docker"
-                | "sql"
-                | "fn"
-                | "let"
-                | "pub"
-                | "const"
-                | "struct"
-                | "trait"
-                | "impl"
-                | "enum"
-                | "use"
-                | "match"
-                | "return"
-                | "mut"
-                | "type"
-                | "bool"
-                | "false"
-                | "true"
-                | "null"
-                | "json"
-                | "python"
-                | "javascript"
-                | "typescript"
-                | "string"
-                | "hello"
-                | "world"
-                | "test"
-                | "print"
-                | "main"
-                | "class"
-        ) || ["str", "spl", "spr", "scr", "thr", "chr"]
-            .iter()
-            .any(|cluster| lower.starts_with(cluster))
+        TECH_WORDS.contains(&lower.as_str())
+            || ["str", "spl", "spr", "scr", "thr", "chr"]
+                .iter()
+                .any(|cluster| lower.starts_with(cluster))
     }
 
     /// Returns the byte ranges to preserve as ASCII within mixed input.
@@ -95,6 +183,10 @@ impl EnglishDetector {
                 Some(b'(') if address.ends_with(')') => (&address[1..address.len() - 1], 1),
                 _ => (address, 0),
             };
+            if let Some(len) = mixed_address_prefix_len(address) {
+                spans.push(start + leading..start + leading + len);
+                continue;
+            }
             if is_address_or_path(address) {
                 spans.push(start + leading..start + leading + address.len());
                 continue;
@@ -102,9 +194,21 @@ impl EnglishDetector {
             for (offset, word) in chunks(token, |ch| {
                 ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\'')
             }) {
-                if self.is_english(word) {
+                let len = if let Some(len) = mixed_word_prefix_len(word) {
+                    let suffix = &word[len..];
+                    if self.is_english(word) && !starts_complete_japanese_follower(suffix) {
+                        word.len()
+                    } else {
+                        len
+                    }
+                } else if self.is_english(word) {
+                    word.len()
+                } else {
+                    0
+                };
+                if len != 0 {
                     let begin = start + offset;
-                    spans.push(begin..begin + word.len());
+                    spans.push(begin..begin + len);
                 }
             }
         }
@@ -122,6 +226,138 @@ fn chunks(text: &str, accepts: impl Fn(char) -> bool) -> impl Iterator<Item = (u
         cursor = end;
         Some((start, &text[start..end]))
     })
+}
+
+fn mixed_word_prefix_len(word: &str) -> Option<usize> {
+    if word.len() < 2 || !word.is_ascii() {
+        return None;
+    }
+    structured_prefix_len(word).or_else(|| known_prefix_len(word))
+}
+
+fn structured_prefix_len(word: &str) -> Option<usize> {
+    (2..word.len()).rev().find(|&cut| {
+        let (prefix, suffix) = word.split_at(cut);
+        is_structured_prefix(prefix) && starts_japanese_follower(suffix) && is_valid_romaji(suffix)
+    })
+}
+
+fn is_structured_prefix(prefix: &str) -> bool {
+    if prefix.len() < 2 || !prefix.is_ascii() {
+        return false;
+    }
+    let letters = prefix.bytes().filter(u8::is_ascii_alphabetic);
+    if prefix.contains('_') && letters.clone().next().is_some() {
+        return true;
+    }
+    if letters.clone().filter(u8::is_ascii_uppercase).count() >= 2
+        && !letters.clone().any(|byte| byte.is_ascii_lowercase())
+    {
+        return true;
+    }
+    prefix
+        .as_bytes()
+        .windows(2)
+        .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+}
+
+fn known_prefix_len(word: &str) -> Option<usize> {
+    let lower = word.to_ascii_lowercase();
+    TECH_WORDS
+        .iter()
+        .filter_map(|prefix| {
+            let suffix = lower.strip_prefix(prefix)?;
+            (!suffix.is_empty()
+                && starts_japanese_follower(suffix)
+                && is_valid_romaji(suffix)
+                && unambiguous_consonant_boundary(prefix, suffix))
+            .then_some(prefix.len())
+        })
+        .max()
+}
+
+fn starts_japanese_follower(suffix: &str) -> bool {
+    let lower = suffix.to_ascii_lowercase();
+    JAPANESE_FOLLOWERS
+        .iter()
+        .any(|follower| lower.starts_with(follower) || follower.starts_with(&lower))
+}
+
+fn starts_complete_japanese_follower(suffix: &str) -> bool {
+    let lower = suffix.to_ascii_lowercase();
+    JAPANESE_FOLLOWERS
+        .iter()
+        .any(|follower| lower.starts_with(follower))
+}
+
+fn unambiguous_consonant_boundary(prefix: &str, suffix: &str) -> bool {
+    let Some(&last) = prefix.as_bytes().last() else {
+        return false;
+    };
+    let Some(&first) = suffix.as_bytes().first() else {
+        return false;
+    };
+    if matches!(last, b'a' | b'i' | b'u' | b'e' | b'o') {
+        return false;
+    }
+    if matches!(first, b'a' | b'i' | b'u' | b'e' | b'o' | b'y') {
+        return false;
+    }
+    if last == first {
+        return false;
+    }
+    !(last == b't' && suffix.starts_with("ch"))
+}
+
+fn mixed_address_prefix_len(address: &str) -> Option<usize> {
+    (1..address.len()).rev().find(|&cut| {
+        let (prefix, suffix) = address.split_at(cut);
+        is_address_or_path(prefix)
+            && starts_complete_japanese_follower(suffix)
+            && is_valid_romaji(suffix)
+    })
+}
+
+fn is_valid_romaji(text: &str) -> bool {
+    if text.is_empty()
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || byte == b'\'')
+    {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut memo = vec![None; bytes.len() + 1];
+    valid_romaji_from(bytes, 0, &mut memo)
+}
+
+fn valid_romaji_from(bytes: &[u8], offset: usize, memo: &mut [Option<bool>]) -> bool {
+    if offset == bytes.len() {
+        return true;
+    }
+    if let Some(valid) = memo[offset] {
+        return valid;
+    }
+    let tail = &bytes[offset..];
+    let mut valid = (1..=tail.len().min(4)).any(|len| {
+        syllable(&tail[..len]).is_some_and(|kana| !kana.is_empty())
+            && valid_romaji_from(bytes, offset + len, memo)
+    });
+    if !valid && let [b'n', next, ..] = tail {
+        valid = !matches!(next, b'a' | b'i' | b'u' | b'e' | b'o' | b'y')
+            && valid_romaji_from(bytes, offset + 1, memo);
+    }
+    if !valid && let [first, second, ..] = tail {
+        let doubled = first == second
+            && matches!(first, b'b'..=b'd' | b'f'..=b'h' | b'j'..=b'm' | b'p'..=b't' | b'v'..=b'z');
+        valid = (doubled || tail.starts_with(b"tch")) && valid_romaji_from(bytes, offset + 1, memo);
+    }
+    if !valid {
+        valid = tail == b"n" || unfinished(tail);
+    }
+    memo[offset] = Some(valid);
+    valid
 }
 
 fn is_address_or_path(token: &str) -> bool {

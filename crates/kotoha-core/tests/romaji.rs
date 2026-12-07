@@ -180,3 +180,196 @@ fn kana_and_width_transforms_keep_diacritics_and_unmapped_characters() {
     assert_eq!(to_halfwidth(wide), narrow);
     assert_eq!(to_halfwidth("ひらがな漢字ヰ"), "ひらがな漢字ヰ");
 }
+
+#[test]
+fn mixed_detection_splits_safe_tech_prefixes_before_japanese_romaji() {
+    let detector = EnglishDetector;
+    for (input, prefix, reading) in [
+        ("gitdekomittosuru", "git", "gitでこみっとする"),
+        ("rustdekonpairu", "rust", "rustでこんぱいる"),
+        ("dockerdeugokasu", "docker", "dockerでうごかす"),
+        ("fcitxdeugokasu", "fcitx", "fcitxでうごかす"),
+        ("camelCasewo", "camelCase", "camelCaseを"),
+        ("snake_casewo", "snake_case", "snake_caseを"),
+        ("SQLde", "SQL", "SQLで"),
+        (
+            "https://example.comwo",
+            "https://example.com",
+            "https://example.comを",
+        ),
+    ] {
+        assert_eq!(
+            detector
+                .spans(input)
+                .iter()
+                .map(|span| &input[span.clone()])
+                .collect::<Vec<_>>(),
+            [prefix],
+            "{input}"
+        );
+
+        let lexicon = MemoryLexicon::new();
+        let mut live = LiveSession::new();
+        for ch in input.chars() {
+            live.push_ascii(ch, &lexicon);
+        }
+        let view = live.view();
+        assert_eq!(view.reading, reading, "{input}");
+        assert_eq!(view.pending_romaji, "", "{input}");
+        assert_eq!(view.raw_ascii, input, "{input}");
+    }
+}
+
+#[test]
+fn mixed_detection_recognizes_complete_tech_tokens() {
+    let detector = EnglishDetector;
+    for token in [
+        "git",
+        "rust",
+        "cargo",
+        "docker",
+        "http",
+        "https",
+        "api",
+        "sql",
+        "json",
+        "yaml",
+        "toml",
+        "css",
+        "html",
+        "ssh",
+        "npm",
+        "bun",
+        "uv",
+        "cli",
+        "ime",
+        "llm",
+        "gpu",
+        "cpu",
+        "ram",
+        "vram",
+        "async",
+        "await",
+        "const",
+        "struct",
+        "enum",
+        "impl",
+        "trait",
+        "pub",
+        "fn",
+        "let",
+        "mut",
+        "linux",
+        "wayland",
+        "fcitx",
+        "mozc",
+        "zenz",
+        "zenzai",
+        "kotoha",
+        "python",
+        "typescript",
+        "javascript",
+        "github",
+        "commit",
+        "merge",
+        "branch",
+        "push",
+        "pull",
+        "rebase",
+        "diff",
+        "log",
+        "test",
+        "build",
+        "debug",
+        "release",
+        "config",
+        "server",
+        "client",
+        "error",
+        "warn",
+        "info",
+        "true",
+        "false",
+        "null",
+        "none",
+        "some",
+        "ok",
+        "err",
+        "todo",
+        "fixme",
+    ] {
+        assert!(detector.is_english(token), "{token}");
+    }
+}
+
+#[test]
+fn mixed_detection_never_splits_plain_japanese_romaji_words() {
+    let detector = EnglishDetector;
+    for word in [
+        "kyouhaiitenkidesu",
+        "okonomiyaki",
+        "nihongo",
+        "arigatou",
+        "tomodachi",
+        "komittosuru",
+        "fukushi",
+        "kikai",
+        "kanji",
+        "henkan",
+        "soreha",
+        "koreha",
+        "watashi",
+        "anata",
+        "imasu",
+        "desu",
+        "masu",
+        "omoshiroi",
+        "tenki",
+        "sakura",
+        "naruhodo",
+        "konnichiwa",
+        "shinkansen",
+        "tokyoto",
+        "komitto",
+        "gakkou",
+    ] {
+        assert!(detector.spans(word).is_empty(), "{word}");
+    }
+}
+
+#[test]
+fn mixed_detection_keeps_tech_prefix_stable_while_follower_is_incomplete() {
+    let detector = EnglishDetector;
+    for (input, prefix) in [
+        ("gitd", "git"),
+        ("gitde", "git"),
+        ("rustd", "rust"),
+        ("dockerd", "docker"),
+    ] {
+        assert_eq!(
+            detector
+                .spans(input)
+                .iter()
+                .map(|span| &input[span.clone()])
+                .collect::<Vec<_>>(),
+            [prefix],
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn mixed_detection_prefers_complete_structured_identifiers_over_partial_particles() {
+    let detector = EnglishDetector;
+    for word in ["snake_cases", "camelCases", "UPPERCASES"] {
+        assert_eq!(
+            detector
+                .spans(word)
+                .iter()
+                .map(|span| &word[span.clone()])
+                .collect::<Vec<_>>(),
+            [word],
+            "{word}"
+        );
+    }
+}

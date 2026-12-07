@@ -48,7 +48,7 @@ pub fn segment_candidates(
         lexicon,
         reading,
         path,
-        options,
+        options.clone(),
         options.forced_boundaries,
         true,
         raw_for,
@@ -97,7 +97,7 @@ pub(crate) fn collect_candidates(
                         None
                     },
                     forced_boundaries: &inner_cuts,
-                    ..options
+                    ..options.clone()
                 },
                 context,
             );
