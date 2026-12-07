@@ -7,3 +7,5 @@ edition.workspace = true
 kotoha-core = { path = "../kotoha-core" }
 kotoha-dict = { path = "../kotoha-dict" }
 clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

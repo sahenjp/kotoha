@@ -143,6 +143,8 @@ dependencies = [
  "clap",
  "kotoha-core",
  "kotoha-dict",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
