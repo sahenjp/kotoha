@@ -7,6 +7,20 @@
  * All returned char* values are owned by the caller and must be released with
  * kotoha_string_free(). Session JSON views extend kotoha-core's SessionView
  * with passthrough, composing, is_password_field, and candidate_index fields.
+ *
+ * Threading contract
+ * ------------------
+ * KotohaEngine is thread-safe (Send + Sync): one engine may be shared by any
+ * number of threads and sessions, and kotoha_engine_free() must not run while
+ * another thread is inside kotoha_session_new() with the same engine.
+ *
+ * KotohaSession is single-threaded: a session owns mutable composition state
+ * and internally borrows the engine's dictionary and history, so all calls on
+ * the same KotohaSession* must be serialized by the caller. Two threads must
+ * never enter the same session concurrently, and no call may overlap
+ * kotoha_session_free() for that session. Distinct sessions may run on
+ * distinct threads in parallel; they share only the engine's read-only
+ * dictionary and its internal mutex, never mutable composition state.
  */
 
 #define KOTOHA_FFI_ABI_VERSION 1u
