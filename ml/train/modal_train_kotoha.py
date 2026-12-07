@@ -26,6 +26,14 @@ Zero benchmark contamination: every AJIMEE-Bench item and every
 Modal container as a banned-string set; every streamed/synthetic row whose
 input or output overlaps a banned string is dropped before training.
 
+Preset ``proto_300k`` is the budget-safe L4 variant: 240k streamed + 10k
+code-mix rows at ``max_seq_len=192`` with activation checkpointing OFF
+(full-parameter BF16 needs ~6 GiB for ``batch=16``, so the ~35% checkpointing
+slowdown buys nothing), effective batch 64, and soft per-stage time caps
+(27 / 5 / 5 min). A stage that overruns its cap flushes its pending gradients,
+logs once, and returns normally, so Stage 2, Stage 3, the GGUF export and the
+``.remote_gen()`` artifact stream always complete inside a ``$0.69`` credit.
+
 The trainer uses the Kotoha v1 tag layout with katakana input readings and
 hiragana RAG keys. Tokenization follows the LFM2 contract --
 prompt with ``add_special_tokens=True`` (BOS ``<|startoftext|>`` = 1), target
@@ -280,6 +288,44 @@ PRESETS: dict[str, dict[str, Any]] = {
         "simpo_sft_anchor": 0.15,
         "seed": 3407,
     },
+    "proto_300k": {
+        "description": (
+            "~35-40 min / ~$0.48-$0.55 budget-safe prototype tuned from the "
+            "100.7 rows/s L4 smoke benchmark: 240k streamed + 10k code-mix "
+            "stage 1 (effective batch 64, ~3.9k steps), 24k+12k stage 2, 6k "
+            "real Mozc SimPO stage 3; activation checkpointing OFF (22 GiB L4 "
+            "holds batch 16 x 192 tokens in ~6 GiB and runs ~35% faster)"
+        ),
+        "timeout": 2700,
+        "max_seq_len": 192,
+        "use_grad_checkpointing": False,
+        "stage1_streamed": 240_000,
+        "stage1_code_mix": 10_000,
+        "stage1_corpus_mix": 0.75,
+        "stage1_lr_start": 2e-4,
+        "stage1_lr_end": 1e-5,
+        "stage1_batch": 16,
+        "stage1_grad_accum": 4,
+        "stage1_time_cap": 1620,
+        "stage2_count": 24_000,
+        "stage2_replay": 12_000,
+        "stage2_lr_start": 5e-5,
+        "stage2_lr_end": 5e-6,
+        "stage2_batch": 16,
+        "stage2_grad_accum": 4,
+        "stage2_time_cap": 300,
+        "stage3_rows": 6_000,
+        "stage3_lr_start": 1e-5,
+        "stage3_lr_end": 1e-6,
+        "stage3_batch": 8,
+        "stage3_grad_accum": 4,
+        "stage3_time_cap": 300,
+        "warmup_ratio": 0.03,
+        "simpo_beta": 2.0,
+        "simpo_gamma": 0.5,
+        "simpo_sft_anchor": 0.15,
+        "seed": 3407,
+    },
     "proto_400k": {
         "description": (
             "~40-65 min / ~$0.55-$0.95 production prototype: 380k streamed "
@@ -320,6 +366,11 @@ _REQUIRED_PRESET_KEYS = (
     "stage3_lr_end", "stage3_batch", "stage3_grad_accum", "warmup_ratio",
     "simpo_beta", "simpo_gamma", "simpo_sft_anchor", "seed",
 )
+
+# Presets may also carry ``max_seq_len`` and ``use_grad_checkpointing``
+# (VRAM/speed trade-off) plus ``stage{1,2,3}_time_cap``, the soft per-stage
+# wall-clock budget in seconds. A stage that overruns its cap stops cleanly
+# with the weights it has instead of discarding the run.
 
 
 # --------------------------------------------------------------------------
@@ -1018,9 +1069,13 @@ def _log(message: str) -> None:
     print(f"[kotoha-modal] {message}", flush=True)
 
 
-def _ensure_budget(deadline: float, stage: str) -> None:
-    if time.time() > deadline:
-        raise RuntimeError(f"time budget exhausted before {stage}")
+def _soft_deadline_hit(deadline: float) -> bool:
+    """True once a stage has spent its soft wall-clock budget.
+
+    Soft means the stage flushes whatever gradients it accumulated, logs, and
+    returns normally, so later stages and the GGUF export always still run.
+    """
+    return time.time() >= deadline
 
 
 def _balanced_ctx_rows(row_iter: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -1308,11 +1363,14 @@ def _collate_sft(
     }
 
 
-def _prep_model_for_training(model: Any) -> None:
-    """Drop the KV cache and enable activation checkpointing for a tight L4 budget."""
+def _prep_model_for_training(model: Any, *, use_grad_checkpointing: bool = True) -> None:
+    """Drop the KV cache and, when the VRAM budget needs it, checkpoint activations."""
     config = getattr(model, "config", None)
     if config is not None:
         config.use_cache = False
+    if not use_grad_checkpointing:
+        _log("activation checkpointing disabled (L4 VRAM headroom)")
+        return
     enable = getattr(model, "gradient_checkpointing_enable", None)
     if enable is None:
         return
@@ -1339,16 +1397,21 @@ def _train_sft_stage(
     deadline: float,
     torch: Any,
     max_seq_len: int = MAX_SEQ_LEN,
+    use_grad_checkpointing: bool = True,
 ) -> dict[str, Any]:
     """Full-parameter BF16 causal-LM SFT with cosine LR + clipping 1.0.
 
     Micro-batches are length-bucketed and capped at ``max_seq_len`` so padding
     and logits stay small enough for a 22 GB L4 at ``batch_size=16``.
+
+    ``deadline`` is a SOFT stage budget: when it passes, the pending
+    accumulated gradients are flushed, one line is logged, and the stage
+    returns its stats instead of raising, so the run never loses its weights.
     """
     from torch.optim.lr_scheduler import LambdaLR
 
     model.train()
-    _prep_model_for_training(model)
+    _prep_model_for_training(model, use_grad_checkpointing=use_grad_checkpointing)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=lr_start, betas=(0.9, 0.95),
         weight_decay=0.01, fused=True,
@@ -1374,9 +1437,34 @@ def _train_sft_stage(
     started = time.time()
     step = 0
     loss_sum = 0.0
+    step_loss_acc = 0.0
+    step_micro_count = 0
+    micros_run = 0
+    stopped_early = False
     optimizer.zero_grad(set_to_none=True)
+
+    def flush_step() -> None:
+        """Apply the pending gradient window as one optimizer step."""
+        nonlocal step, loss_sum, step_loss_acc, step_micro_count
+        if step_micro_count == 0:
+            return
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad(set_to_none=True)
+        step += 1
+        # Every micro-batch loss is already a 1x per-token mean, so averaging
+        # over the accumulation window yields the true step loss (not N x).
+        loss_sum += step_loss_acc / step_micro_count
+        step_loss_acc = 0.0
+        step_micro_count = 0
+        if step % 20 == 0 or step == total_steps:
+            _log(f"{stage_name}: step {step}/{total_steps} loss={loss_sum / step:.4f}")
+
     for index, micro in enumerate(micro_batches):
-        _ensure_budget(deadline, f"{stage_name} step {step + 1}/{total_steps}")
+        if _soft_deadline_hit(deadline):
+            stopped_early = True
+            break
         examples = [
             encoded
             for encoded in (
@@ -1392,28 +1480,30 @@ def _train_sft_stage(
         ]
         if not examples:
             continue
+        micros_run += 1
         batch = _collate_sft(examples, pad_id, torch, device)
         loss = model(**batch, use_cache=False).loss
         (loss / grad_accum).backward()
-        loss_sum += float(loss.detach())
+        step_loss_acc += float(loss.detach())
+        step_micro_count += 1
         if (index + 1) % grad_accum == 0 or index + 1 == len(micro_batches):
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad(set_to_none=True)
-            step += 1
-            if step % 20 == 0 or step == total_steps:
-                _log(
-                    f"{stage_name}: step {step}/{total_steps} "
-                    f"loss={loss_sum / max(1, step):.4f}"
-                )
+            flush_step()
+    if stopped_early:
+        flush_step()
+        _log(
+            f"{stage_name}: soft deadline reached at step {step}/{total_steps} "
+            "— proceeding cleanly"
+        )
     stats = {
         "rows": len(records),
         "trainable_rows": len(records) - skipped,
         "steps": step,
+        "micro_batches": micros_run,
         "final_loss": loss_sum / max(1, step),
         "seconds": round(time.time() - started, 1),
         "max_seq_len": max_seq_len,
+        "grad_checkpointing": use_grad_checkpointing,
+        "soft_deadline_reached": stopped_early,
     }
     # Release VRAM so stage 1 -> 2 -> 3 never fragments the allocator.
     del optimizer, scheduler
@@ -1459,16 +1549,19 @@ def _train_simpo_stage(
     sft_anchor: float,
     torch: Any,
     max_seq_len: int = MAX_SEQ_LEN,
+    use_grad_checkpointing: bool = True,
 ) -> dict[str, Any]:
     """Length-normalized SimPO + ``sft_anchor * NLL(chosen)`` (all differentiable).
 
     Pairs longer than ``max_seq_len`` are dropped (both sides must fit) and the
     remainder is length-bucketed, so Stage 3 fits well under 8 GB of VRAM.
+    ``deadline`` is a soft stage budget: overrunning it flushes the pending
+    gradients, logs one line, and returns normally.
     """
     import torch.nn.functional as F
 
     model.train()
-    _prep_model_for_training(model)
+    _prep_model_for_training(model, use_grad_checkpointing=use_grad_checkpointing)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=lr_start, betas=(0.9, 0.95),
         weight_decay=0.01, fused=True,
@@ -1492,9 +1585,33 @@ def _train_simpo_stage(
     started = time.time()
     step = 0
     loss_sum = 0.0
+    step_loss_acc = 0.0
+    step_micro_count = 0
+    micros_run = 0
+    stopped_early = False
     optimizer.zero_grad(set_to_none=True)
+
+    def flush_step() -> None:
+        """Apply the pending gradient window as one optimizer step."""
+        nonlocal step, loss_sum, step_loss_acc, step_micro_count
+        if step_micro_count == 0:
+            return
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad(set_to_none=True)
+        step += 1
+        # Mean over the accumulation window keeps the logged loss 1x.
+        loss_sum += step_loss_acc / step_micro_count
+        step_loss_acc = 0.0
+        step_micro_count = 0
+        if step % 20 == 0 or step == total_steps:
+            _log(f"stage3: step {step}/{total_steps} loss={loss_sum / step:.4f}")
+
     for index, micro in enumerate(micro_batches):
-        _ensure_budget(deadline, f"stage3 step {step + 1}/{total_steps}")
+        if _soft_deadline_hit(deadline):
+            stopped_early = True
+            break
         pairs = [
             (chosen, rejected)
             for chosen, rejected in (
@@ -1514,6 +1631,7 @@ def _train_simpo_stage(
         ]
         if not pairs:
             continue
+        micros_run += 1
         chosen_lp = _mean_completion_logprobs(
             model, [chosen for chosen, _ in pairs], pad_id, torch, device,
         )
@@ -1523,25 +1641,29 @@ def _train_simpo_stage(
         simpo = -F.logsigmoid(beta * (chosen_lp - rejected_lp) - gamma)
         loss = (simpo - sft_anchor * chosen_lp).sum()
         (loss / grad_accum).backward()
-        loss_sum += float(loss.detach())
+        step_loss_acc += float(loss.detach())
+        step_micro_count += 1
         if (index + 1) % grad_accum == 0 or index + 1 == len(micro_batches):
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad(set_to_none=True)
-            step += 1
-            if step % 20 == 0 or step == total_steps:
-                _log(f"stage3: step {step}/{total_steps} loss={loss_sum / max(1, step):.4f}")
+            flush_step()
+    if stopped_early:
+        flush_step()
+        _log(
+            f"stage3: soft deadline reached at step {step}/{total_steps} "
+            "— proceeding cleanly"
+        )
     stats = {
         "rows": len(records),
         "trainable_rows": len(records) - skipped,
         "steps": step,
+        "micro_batches": micros_run,
         "final_loss": loss_sum / max(1, step),
         "seconds": round(time.time() - started, 1),
         "beta": beta,
         "gamma": gamma,
         "sft_anchor": sft_anchor,
         "max_seq_len": max_seq_len,
+        "grad_checkpointing": use_grad_checkpointing,
+        "soft_deadline_reached": stopped_early,
     }
     del optimizer, scheduler
     torch.cuda.empty_cache()
@@ -1568,7 +1690,13 @@ def _export_gguf(model_dir: Path, workdir: Path) -> dict[str, Path]:
 
 
 def _run_gguf_sanity(gguf_path: Path) -> list[dict[str, str]]:
-    """Run 5 Japanese sanity prompts through llama-completion (or llama-cli)."""
+    """Run 5 Japanese sanity prompts through llama-completion (or llama-cli).
+
+    ``-no-cnv`` keeps llama.cpp in RAW completion mode so the ``KotohaV1``
+    prompt string is fed verbatim; without it ``llama-completion`` wraps the
+    prompt in the model's chat template and never sees our tags. ``--temp 0``
+    makes the 24-token continuations greedy and therefore reproducible.
+    """
     binary = None
     for name in ("llama-completion", "llama-cli"):
         candidate = Path(LLAMA_CPP_BIN) / name
@@ -1581,7 +1709,8 @@ def _run_gguf_sanity(gguf_path: Path) -> list[dict[str, str]]:
     for prompt in SANITY_PROMPTS:
         try:
             proc = subprocess.run(
-                [str(binary), "-m", str(gguf_path), "-p", prompt, "-n", "24"],
+                [str(binary), "-m", str(gguf_path), "-no-cnv", "-p", prompt,
+                 "-n", "24", "--temp", "0"],
                 capture_output=True, text=True, timeout=180,
             )
             results.append({
@@ -1619,6 +1748,24 @@ def _train_and_export_impl(
     torch.manual_seed(seed)
     deadline = time.time() + float(budget_seconds) * 0.97
     started = time.time()
+    max_seq_len = int(preset.get("max_seq_len", MAX_SEQ_LEN))
+    use_grad_checkpointing = bool(preset.get("use_grad_checkpointing", True))
+    if max_seq_len != MAX_SEQ_LEN or not use_grad_checkpointing:
+        _log(
+            f"l4 tuning: max_seq_len={max_seq_len} "
+            f"grad_checkpointing={'on' if use_grad_checkpointing else 'off'}"
+        )
+
+    def stage_deadline(stage: str) -> float:
+        """Soft per-stage wall-clock budget, always inside the hard cap.
+
+        Stages stop gracefully at this point, so Stage 2, Stage 3 and the GGUF
+        export still run even when an earlier stage ate the whole budget.
+        """
+        cap = preset.get(f"{stage}_time_cap")
+        if cap is None:
+            return deadline
+        return min(deadline, time.time() + float(cap))
 
     _log(f"loading {BASE_MODEL} (transformers {transformers.__version__})")
     tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL)
@@ -1631,7 +1778,6 @@ def _train_and_export_impl(
     model_dir.mkdir(parents=True, exist_ok=True)
     stage_metrics: dict[str, Any] = {}
 
-    _ensure_budget(deadline, "stage 1")
     stage1, stage1_info = _collect_stage1_records(preset, banned, seed)
     stage_metrics["stage1"] = stage1_info["metrics"]
     _log(f"stage 1 corpus ready: {len(stage1)} records")
@@ -1640,11 +1786,12 @@ def _train_and_export_impl(
         stage_name="stage1",
         lr_start=preset["stage1_lr_start"], lr_end=preset["stage1_lr_end"],
         batch_size=preset["stage1_batch"], grad_accum=preset["stage1_grad_accum"],
-        warmup_ratio=preset["warmup_ratio"], deadline=deadline, torch=torch,
+        warmup_ratio=preset["warmup_ratio"], deadline=stage_deadline("stage1"),
+        torch=torch, max_seq_len=max_seq_len,
+        use_grad_checkpointing=use_grad_checkpointing,
     )
     del stage1
 
-    _ensure_budget(deadline, "stage 2")
     stage2, stage2_info = _collect_stage2_records(
         preset, banned, seed, stage1_info["replay_reservoir"],
     )
@@ -1655,11 +1802,12 @@ def _train_and_export_impl(
         stage_name="stage2",
         lr_start=preset["stage2_lr_start"], lr_end=preset["stage2_lr_end"],
         batch_size=preset["stage2_batch"], grad_accum=preset["stage2_grad_accum"],
-        warmup_ratio=preset["warmup_ratio"], deadline=deadline, torch=torch,
+        warmup_ratio=preset["warmup_ratio"], deadline=stage_deadline("stage2"),
+        torch=torch, max_seq_len=max_seq_len,
+        use_grad_checkpointing=use_grad_checkpointing,
     )
     del stage2
 
-    _ensure_budget(deadline, "stage 3")
     stage3 = build_stage3_records(
         stage3_pairs, banned, limit=int(preset["stage3_rows"]),
     )
@@ -1670,13 +1818,16 @@ def _train_and_export_impl(
             model, tokenizer, stage3,
             lr_start=preset["stage3_lr_start"], lr_end=preset["stage3_lr_end"],
             batch_size=preset["stage3_batch"], grad_accum=preset["stage3_grad_accum"],
-            warmup_ratio=preset["warmup_ratio"], deadline=deadline, torch=torch,
+            warmup_ratio=preset["warmup_ratio"], deadline=stage_deadline("stage3"),
             beta=preset["simpo_beta"], gamma=preset["simpo_gamma"],
-            sft_anchor=preset["simpo_sft_anchor"],
+            sft_anchor=preset["simpo_sft_anchor"], torch=torch,
+            max_seq_len=max_seq_len,
+            use_grad_checkpointing=use_grad_checkpointing,
         )
     del stage3
 
-    _ensure_budget(deadline, "GGUF export")
+    if _soft_deadline_hit(deadline):
+        _log("hard budget nearly spent — exporting GGUF with the weights we have")
     model.save_pretrained(model_dir)
     tokenizer.save_pretrained(model_dir)
     quants = _export_gguf(model_dir, workdir)
@@ -1754,19 +1905,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         "tag": tag,
         "out_dir": args.out_dir,
         "base_model": BASE_MODEL,
-        "max_seq_len": MAX_SEQ_LEN,
+        "max_seq_len": preset.get("max_seq_len", MAX_SEQ_LEN),
         "length_bucket_size": LENGTH_BUCKET_SIZE,
         "timeout": preset["timeout"],
+        "grad_checkpointing": preset.get("use_grad_checkpointing", True),
         "stage1": {
             "streamed": preset["stage1_streamed"],
             "code_mix": preset["stage1_code_mix"],
             "lr": f"{preset['stage1_lr_start']:g} -> {preset['stage1_lr_end']:g}",
             "effective_batch": preset["stage1_batch"] * preset["stage1_grad_accum"],
+            "soft_time_cap_s": preset.get("stage1_time_cap"),
         },
         "stage2": {
             "synthetic": preset["stage2_count"],
             "replay": preset["stage2_replay"],
             "lr": f"{preset['stage2_lr_start']:g} -> {preset['stage2_lr_end']:g}",
+            "soft_time_cap_s": preset.get("stage2_time_cap"),
         },
         "stage3": {
             "rows_cap": preset["stage3_rows"],
@@ -1774,9 +1928,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "lr": f"{preset['stage3_lr_start']:g} -> {preset['stage3_lr_end']:g}",
             "simpo": f"beta={preset['simpo_beta']} gamma={preset['simpo_gamma']} "
                      f"anchor={preset['simpo_sft_anchor']}",
+            "soft_time_cap_s": preset.get("stage3_time_cap"),
         },
         "banned_benchmark_strings": len(banned),
-        "estimated_cost_usd": {"smoke": 0.04, "proto_400k": 0.95}.get(args.preset),
+        "estimated_cost_usd": {
+            "smoke": 0.04, "proto_300k": 0.55, "proto_400k": 0.95,
+        }.get(args.preset),
     }
     print(json.dumps(plan, ensure_ascii=False, indent=2))
     if args.dry_run:

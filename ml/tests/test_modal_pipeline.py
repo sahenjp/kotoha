@@ -624,7 +624,9 @@ def test_simpo_batches_match_per_sequence_loss():
         beta=beta, gamma=gamma, sft_anchor=anchor, torch=torch,
     )
     assert stats["steps"] == 1
-    assert stats["final_loss"] == pytest.approx(expected_loss.item(), rel=1e-6)
+    # One optimizer step spans every micro-batch, and the logged loss is the
+    # MEAN per-micro-batch loss (1x), never the grad_accum-inflated sum.
+    assert stats["final_loss"] == pytest.approx(expected_loss.item() / 2, rel=1e-6)
     # Length-bucketed order: pairs are grouped by length and the batch order is
     # shuffled, so compare the multiset of padded masks rather than positions.
     assert sorted(len(batch) for batch in model.masks) == [1, 1, 2, 2]
@@ -758,6 +760,164 @@ def test_sft_stage_caps_seq_len_and_disables_kv_cache():
     assert stats["steps"] == 1
 
 
+def _toy_sft_records() -> list[dict[str, str]]:
+    """8 SFT rows -> 4 micro-batches at batch_size=2 (one grad_accum=4 step)."""
+    return [{"prompt": f"<app:generic><ctx><in>ヨミ{index}<out>", "completion": "読み"}
+            for index in range(8)]
+
+
+def test_sft_stage_logs_true_1x_loss():
+    """The logged loss must be the per-micro-batch mean, not grad_accum times it."""
+    torch = pytest.importorskip("torch")
+    constant = 2.0
+
+    class ConstantLossLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.zeros(1))
+            self.forwards = 0
+
+        def forward(self, *, input_ids, attention_mask, labels, use_cache):
+            assert use_cache is False
+            self.forwards += 1
+            return SimpleNamespace(loss=constant + self.scale.sum() * 0.0)
+
+    model = ConstantLossLM()
+    stats = mt._train_sft_stage(
+        model, FakeTokenizer(), _toy_sft_records(), stage_name="stage1",
+        lr_start=1e-3, lr_end=1e-4, batch_size=2, grad_accum=4,
+        warmup_ratio=0.03, deadline=time.time() + 60, torch=torch,
+    )
+    assert model.forwards == 4
+    assert stats["micro_batches"] == 4
+    assert stats["steps"] == 1
+    # 4 micro-batches of 2.0 average to 2.0; the old bug logged 8.0 here.
+    assert stats["final_loss"] == pytest.approx(constant, rel=1e-6)
+    assert stats["soft_deadline_reached"] is False
+
+
+def test_stage_soft_deadline_flushes_pending_gradients_and_returns(monkeypatch):
+    """Overrunning the soft cap flushes the partial window instead of raising."""
+    torch = pytest.importorskip("torch")
+
+    class GradLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.ones(1))
+            self.config = SimpleNamespace(use_cache=True)
+            self.forwards = 0
+
+        def forward(self, *, input_ids, attention_mask, labels, use_cache):
+            assert use_cache is False
+            self.forwards += 1
+            return SimpleNamespace(loss=self.scale.sum())
+
+    class Clock:
+        """Monotonic fake clock: 1001, 1002, 1003 ... on each read."""
+
+        def __init__(self):
+            self.now = 1000.0
+
+        def time(self) -> float:
+            self.now += 1.0
+            return self.now
+
+    model = GradLM()
+    monkeypatch.setattr(mt, "time", Clock())
+    stats = mt._train_sft_stage(
+        model, FakeTokenizer(), _toy_sft_records(), stage_name="stage1",
+        lr_start=1e-2, lr_end=1e-3, batch_size=2, grad_accum=4,
+        warmup_ratio=0.03, deadline=1002.5, torch=torch,
+    )
+    # Two clock reads: stage start (1001) and the first micro-batch (1002) pass,
+    # the second micro-batch (1003) exceeds 1002.5 and stops the stage cleanly.
+    assert model.forwards == 1
+    assert stats["micro_batches"] == 1
+    assert stats["soft_deadline_reached"] is True
+    assert stats["steps"] == 1  # the 1-of-4 partial window was flushed, not dropped
+    assert model.scale.item() != pytest.approx(1.0)  # optimizer really stepped
+    assert stats["final_loss"] > 0.0
+
+
+def test_stage_soft_deadline_already_past_returns_with_zero_steps():
+    torch = pytest.importorskip("torch")
+
+    class ConstantLossLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, **kwargs):  # pragma: no cover - must never run
+            raise AssertionError("no micro-batch may run past the soft deadline")
+
+    stats = mt._train_sft_stage(
+        ConstantLossLM(), FakeTokenizer(), _toy_sft_records(), stage_name="stage2",
+        lr_start=1e-3, lr_end=1e-4, batch_size=2, grad_accum=4,
+        warmup_ratio=0.03, deadline=time.time() - 1.0, torch=torch,
+    )
+    assert stats["steps"] == 0
+    assert stats["micro_batches"] == 0
+    assert stats["soft_deadline_reached"] is True
+    assert stats["final_loss"] == 0.0
+
+
+def test_grad_checkpointing_can_be_disabled_for_vram_headroom():
+    torch = pytest.importorskip("torch")
+
+    class ConstantLossLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(use_cache=True)
+            self.checkpointing: dict | None = None
+
+        def gradient_checkpointing_enable(self, **kwargs):
+            self.checkpointing = kwargs
+
+        def forward(self, *, input_ids, attention_mask, labels, use_cache):
+            return SimpleNamespace(loss=0.5 + self.scale.sum() * 0.0)
+
+    model = ConstantLossLM()
+    stats = mt._train_sft_stage(
+        model, FakeTokenizer(), _toy_sft_records()[:2], stage_name="stage1",
+        lr_start=1e-3, lr_end=1e-4, batch_size=2, grad_accum=1,
+        warmup_ratio=0.03, deadline=time.time() + 60, torch=torch,
+        max_seq_len=192, use_grad_checkpointing=False,
+    )
+    assert model.checkpointing is None  # never enabled: L4 has the VRAM headroom
+    assert stats["grad_checkpointing"] is False
+    assert stats["max_seq_len"] == 192
+    assert model.config.use_cache is False  # KV cache still dropped
+
+
+def test_gguf_sanity_runs_raw_completion_mode(monkeypatch, tmp_path):
+    """``-no-cnv --temp 0`` keeps the KotohaV1 prompt out of the chat template."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    binary = bin_dir / "llama-completion"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        assert kwargs["capture_output"] is True
+        assert kwargs["timeout"] == 180
+        return SimpleNamespace(stdout=" 夢を叶える", stderr="", returncode=0)
+
+    monkeypatch.setattr(mt, "LLAMA_CPP_BIN", str(bin_dir))
+    monkeypatch.setattr(mt.subprocess, "run", fake_run)
+    results = mt._run_gguf_sanity(tmp_path / "kotoha-q8.gguf")
+
+    assert len(calls) == len(mt.SANITY_PROMPTS) == len(results)
+    for argv, prompt in zip(calls, mt.SANITY_PROMPTS):
+        assert argv[0] == str(binary)
+        assert "-no-cnv" in argv
+        assert argv[argv.index("--temp") + 1] == "0"
+        assert argv[argv.index("-n") + 1] == "24"
+        assert argv[argv.index("-p") + 1] == prompt
+    assert results[0] == {"prompt": mt.SANITY_PROMPTS[0], "output": "夢を叶える", "error": ""}
+
+
 # --------------------------------------------------------------------------
 # Rule 5: Mozc hard-negative harvester
 # --------------------------------------------------------------------------
@@ -881,6 +1041,45 @@ class TestPresets:
         assert proto["simpo_beta"] == 2.0
         assert proto["simpo_gamma"] == 0.5
 
+    def test_proto_300k_matches_spec(self):
+        """Budget-safe L4 preset tuned from the 100.7 rows/s smoke benchmark."""
+        proto = mt.PRESETS["proto_300k"]
+        assert proto["timeout"] == 2700
+        assert proto["max_seq_len"] == 192
+        assert proto["use_grad_checkpointing"] is False
+        # Stage 1: ~3,900 optimizer steps at effective batch 64.
+        assert proto["stage1_streamed"] == 240_000
+        assert proto["stage1_code_mix"] == 10_000
+        assert proto["stage1_corpus_mix"] == 0.75
+        assert proto["stage1_batch"] == 16
+        assert proto["stage1_grad_accum"] == 4
+        assert proto["stage1_batch"] * proto["stage1_grad_accum"] == 64
+        assert proto["stage1_lr_start"] == pytest.approx(2e-4)
+        assert proto["stage1_lr_end"] == pytest.approx(1e-5)
+        assert proto["stage1_time_cap"] == 1620
+        # Stage 2: 6,000 rows per family + 12,000 stage 1 replay.
+        assert proto["stage2_count"] == 24_000
+        assert proto["stage2_replay"] == 12_000
+        assert proto["stage2_batch"] * proto["stage2_grad_accum"] == 64
+        assert proto["stage2_lr_start"] == pytest.approx(5e-5)
+        assert proto["stage2_lr_end"] == pytest.approx(5e-6)
+        assert proto["stage2_time_cap"] == 300
+        # Stage 3: SimPO at effective batch 32.
+        assert proto["stage3_rows"] == 6_000
+        assert proto["stage3_batch"] * proto["stage3_grad_accum"] == 32
+        assert proto["stage3_lr_start"] == pytest.approx(1e-5)
+        assert proto["stage3_lr_end"] == pytest.approx(1e-6)
+        assert proto["stage3_time_cap"] == 300
+        assert proto["simpo_beta"] == 2.0
+        assert proto["simpo_gamma"] == 0.5
+        assert proto["simpo_sft_anchor"] == 0.15
+        # Soft caps + model load + GGUF export must stay inside the L4 credit.
+        soft_total = sum(proto[f"stage{n}_time_cap"] for n in (1, 2, 3))
+        assert soft_total == 2220
+        assert soft_total < proto["timeout"]
+        budget_usd = proto["timeout"] / 3600.0 * mt.L4_USD_PER_HOUR
+        assert budget_usd < 0.69
+
     def test_smoke_matches_spec(self):
         smoke = mt.PRESETS["smoke"]
         assert smoke["stage1_streamed"] == 3000
@@ -889,8 +1088,14 @@ class TestPresets:
         assert smoke["timeout"] == 1200
 
     def test_micro_batches_keep_effective_batch_sizes(self):
-        """L4-safe micro-batches, unchanged effective batches (128 / 128 / 32)."""
+        """L4-safe micro-batches for the full-budget presets (128 / 128 / 32).
+
+        ``proto_300k`` deliberately differs (16x4 = 64) so 240k rows still fit
+        in the ~35 minute L4 window; it is asserted in ``test_proto_300k_matches_spec``.
+        """
         for name, preset in mt.PRESETS.items():
+            if name == "proto_300k":
+                continue
             assert preset["stage1_batch"] == 16, name
             assert preset["stage1_grad_accum"] == 8, name
             assert preset["stage2_batch"] == 16, name
