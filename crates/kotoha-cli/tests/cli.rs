@@ -186,3 +186,158 @@ fn live_prints_each_keystroke_and_final_conversion() {
     );
     fs::remove_dir_all(root).expect("cleanup");
 }
+
+fn write_context_mozc(dir: &Path) {
+    fs::write(
+        dir.join("id.def"),
+        "0 BOS/EOS,*,*,*,*,*,*\n1 名詞,一般,*,*,*,*,*\n",
+    )
+    .expect("write id.def");
+    fs::write(dir.join("connection_single_column.txt"), "2\n0\n0\n0\n0\n").expect("write matrix");
+    fs::write(dir.join("boundary.def"), "").expect("write boundary");
+    fs::write(dir.join("segmenter.def"), "").expect("write segmenter");
+    fs::write(
+        dir.join("dictionary00.txt"),
+        concat!(
+            // A competing homophone: only history can pull `かなえ` to `佳苗`.
+            "かなえ\t1\t1\t3000\t香苗\n",
+            "さん\t1\t1\t100\tさん\n",
+            "に\t1\t1\t100\tに\n",
+            "で\t1\t1\t100\tで\n",
+            "を\t1\t1\t100\tを\n",
+            "よろしく\t1\t1\t100\tよろしく\n",
+            "おつたえ\t1\t1\t300\tお伝え\n",
+            "ください\t1\t1\t100\tください\n",
+            "ゆめ\t1\t1\t100\t夢\n",
+            "かなえる\t1\t1\t300\t叶える\n",
+        ),
+    )
+    .expect("write dictionary");
+}
+
+fn compile_context_fixture() -> (PathBuf, PathBuf) {
+    let root = test_dir("context-fixture");
+    let mozc = root.join("mozc");
+    fs::create_dir_all(&mozc).expect("create mozc dir");
+    write_context_mozc(&mozc);
+    let kdict = root.join("context.kdict");
+    let output = Command::new(binary())
+        .args([
+            "compile",
+            "--mozc-dir",
+            mozc.to_str().expect("utf8 path"),
+            "--out",
+            kdict.to_str().expect("utf8 path"),
+        ])
+        .output()
+        .expect("run compile");
+    assert!(
+        output.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (root, kdict)
+}
+
+fn run_jsonl(kdict: &Path, extra: &[&str], requests: &str) -> Vec<serde_json::Value> {
+    let mut child = Command::new(binary())
+        .args([
+            "convert",
+            "--jsonl",
+            "--dict",
+            kdict.to_str().expect("utf8 path"),
+        ])
+        .args(extra)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn convert");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(requests.as_bytes())
+        .expect("write requests");
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("wait convert");
+    assert!(
+        output.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice::<serde_json::Value>(line).expect("json response"))
+        .collect()
+}
+
+#[test]
+fn convert_use_context_retains_remembered_history_over_the_dictionary() {
+    let (root, kdict) = compile_context_fixture();
+    let requests = concat!(
+        "{\"input\":\"カナエサンニヨロシクオツタエクダサイ\",",
+        "\"context\":\"お世話になった\",",
+        "\"history\":[{\"reading\":\"カナエ\",\"surface\":\"佳苗\"}],",
+        "\"app_domain\":\"generic\"}\n"
+    );
+
+    let cold = run_jsonl(&kdict, &[], requests);
+    assert_eq!(cold[0]["output"], "香苗さんによろしくお伝えください");
+
+    let warm = run_jsonl(&kdict, &["--use-context"], requests);
+    assert_eq!(warm[0]["output"], "佳苗さんによろしくお伝えください");
+    assert!(warm[0].get("error").is_none(), "{:?}", warm[0]);
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn convert_use_context_never_applies_a_suppressed_history_match() {
+    let (root, kdict) = compile_context_fixture();
+    let requests = concat!(
+        "{\"input\":\"ユメヲカナエル\",",
+        "\"context\":\"いつか必ず\",",
+        "\"history\":[{\"reading\":\"カナエ\",\"surface\":\"佳苗\"}],",
+        "\"app_domain\":\"generic\"}\n"
+    );
+    let warm = run_jsonl(&kdict, &["--use-context"], requests);
+    assert_eq!(warm[0]["output"], "夢を叶える");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn convert_use_context_applies_domain_entries_only_inside_the_domain() {
+    let (root, kdict) = compile_context_fixture();
+    let requests = concat!(
+        "{\"input\":\"ギットデ\",\"context\":\"\",\"app_domain\":\"code\"}\n",
+        "{\"input\":\"ギットデ\",\"context\":\"\",\"app_domain\":\"generic\"}\n"
+    );
+    let warm = run_jsonl(&kdict, &["--use-context"], requests);
+    assert_eq!(warm[0]["output"], "Gitで");
+    assert_eq!(warm[1]["output"], "ぎっとで");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn convert_rejects_neural_modes_without_a_model() {
+    let (root, kdict) = compile_context_fixture();
+    let output = Command::new(binary())
+        .args([
+            "convert",
+            "--jsonl",
+            "--dict",
+            kdict.to_str().expect("utf8 path"),
+            "--mode",
+            "speculative",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run convert");
+    assert!(!output.status.success(), "expected a startup failure");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--model"), "stderr: {stderr}");
+    fs::remove_dir_all(root).expect("cleanup");
+}

@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 kotoha-core = { path = "../kotoha-core" }
 kotoha-dict = { path = "../kotoha-dict" }
+kotoha-context = { path = "../kotoha-context" }
+kotoha-neural = { path = "../kotoha-neural" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
