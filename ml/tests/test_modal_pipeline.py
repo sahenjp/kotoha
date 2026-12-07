@@ -317,6 +317,111 @@ def test_stage1_streams_both_raw_jsonl_files(monkeypatch):
 
 
 # --------------------------------------------------------------------------
+# Rule 4a: resilient HF CDN streaming (transient 5xx retry + Range resume)
+# --------------------------------------------------------------------------
+
+
+def _jsonl_bytes(count: int) -> bytes:
+    rows = [
+        {"input": f"よみ{index}", "output": f"読み{index}", "left_context": None}
+        for index in range(count)
+    ]
+    return ("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n").encode()
+
+
+class _DroppedBody:
+    """Byte stream that dies mid-transfer like a dropped CDN connection."""
+
+    def __init__(self, chunks: list[bytes]):
+        self._chunks = chunks
+
+    def __iter__(self):
+        yield from self._chunks
+        raise httpx.ReadError("connection reset by peer")
+
+
+def test_iter_hf_stream_rows_retries_502_and_resumes_with_range(monkeypatch):
+    raw = _jsonl_bytes(4)
+    cut = raw.index(b"\n") + 5  # mid-line, mid-codepoint: must stitch back together
+    ranges: list[str | None] = []
+
+    def respond(request):
+        ranges.append(request.headers.get("range"))
+        attempt = len(ranges)
+        if attempt == 1:
+            return httpx.Response(502, text="bad gateway")
+        if attempt == 2:
+            return httpx.Response(200, content=_DroppedBody([raw[:cut]]))
+        return httpx.Response(206, content=raw[cut:])
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(httpx, "stream", client.stream)
+        rows = list(mt._iter_hf_stream_rows(mt.WIKI_FILE, retry_delays=(0.0, 0.0, 0.0)))
+
+    assert [row["input"] for row in rows] == ["よみ0", "よみ1", "よみ2", "よみ3"]
+    assert ranges == [None, None, f"bytes={cut}-"]
+
+
+def test_iter_hf_stream_rows_skips_prefix_when_server_ignores_range(monkeypatch):
+    raw = _jsonl_bytes(3)
+    cut = raw.index(b"\n") + 7
+    ranges: list[str | None] = []
+
+    def respond(request):
+        ranges.append(request.headers.get("range"))
+        if len(ranges) == 1:
+            return httpx.Response(200, content=_DroppedBody([raw[:cut]]))
+        return httpx.Response(200, content=raw)  # range ignored, full body again
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(httpx, "stream", client.stream)
+        rows = list(mt._iter_hf_stream_rows(mt.WIKI_FILE, retry_delays=(0.0, 0.0)))
+
+    assert [row["input"] for row in rows] == ["よみ0", "よみ1", "よみ2"]
+    assert ranges == [None, f"bytes={cut}-"]
+
+
+def test_iter_hf_stream_rows_raises_after_retries_are_exhausted(monkeypatch):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(503, text="service unavailable")
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(httpx, "stream", client.stream)
+        with pytest.raises(httpx.HTTPStatusError):
+            list(mt._iter_hf_stream_rows(mt.WIKI_FILE, retry_delays=(0.0, 0.0)))
+
+    assert len(requests) == 3
+
+
+def test_stage1_tops_up_wiki_failure_from_corpus(monkeypatch):
+    corpus = _jsonl_bytes(4)
+    requested: list[str] = []
+
+    def respond(request):
+        url = str(request.url)
+        requested.append(url)
+        if mt.WIKI_FILE in url:
+            return httpx.Response(503, text="service unavailable")
+        return httpx.Response(200, content=corpus)
+
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    preset = dict(
+        mt.PRESETS["smoke"], stage1_streamed=4, stage1_corpus_mix=0.5, stage1_code_mix=0,
+    )
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(httpx, "stream", client.stream)
+        records, info = mt._collect_stage1_records(preset, frozenset(), seed=5)
+
+    assert info["metrics"]["streamed"] == 4
+    assert info["metrics"]["wiki_fallback_rows"] == 2
+    assert sum(mt.WIKI_FILE in url for url in requested) == 1 + len(mt._HF_RETRY_DELAYS)
+    assert records
+
+
+# --------------------------------------------------------------------------
 # Rule 4: chunked transfer SHA-256 reassembly
 # --------------------------------------------------------------------------
 
@@ -387,27 +492,34 @@ class TestChunkedTransfer:
         events = []
 
         @contextmanager
+        def enable_output():
+            events.append("output")
+            yield
+
+        @contextmanager
         def run():
             events.append("started")
             yield
             events.append("stopped")
 
         def remote_gen(preset, banned, pairs, tag, *, budget_seconds):
-            assert events == ["started"]
+            assert events == ["output", "started"]
             assert preset == tag == "smoke"
             assert banned and len(pairs) == 1
             assert budget_seconds == mt.PRESETS["smoke"]["timeout"]
             events.append("streamed")
             yield from self._make_stream({"q4": b"Q4", "q8": b"Q8"}, tag)
 
-        monkeypatch.setattr(mt, "modal", object())
+        monkeypatch.setattr(
+            mt, "modal", SimpleNamespace(enable_output=enable_output),
+        )
         monkeypatch.setattr(mt, "_app", SimpleNamespace(run=run), raising=False)
         monkeypatch.setattr(mt, "train_and_export", SimpleNamespace(remote_gen=remote_gen), raising=False)
         assert mt.main([
             "--preset", "smoke", "--hard-negatives", str(negatives), "--out-dir", str(tmp_path),
             "--ajimee-path", str(ajimee), "--hard-path", str(hard),
         ]) == 0
-        assert events == ["started", "streamed", "stopped"]
+        assert events == ["output", "started", "streamed", "stopped"]
         assert (tmp_path / "kotoha-lfm2-350m-smoke-Q8_0.gguf").read_bytes() == b"Q8"
 
 

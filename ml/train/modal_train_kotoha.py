@@ -908,18 +908,94 @@ def _balanced_ctx_rows(row_iter: Iterable[dict[str, Any]]) -> Iterator[dict[str,
     yield from no_ctx
 
 
-def _iter_hf_stream_rows(file_name: str) -> Iterator[dict[str, Any]]:
-    """Stream the raw JSONL without inferring a shared schema across rows."""
+#: Backoff before each stream retry (1 initial attempt + one per delay).
+_HF_RETRY_DELAYS: tuple[float, ...] = (2.0, 4.0, 8.0, 12.0, 20.0, 30.0)
+#: Transient CDN statuses worth a retry (rate limit + upstream gateway faults).
+_HF_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def _hf_transient_error(exc: BaseException) -> bool:
+    """True when a streamed HF read failure is transient and retryable."""
+    import httpx
+
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in _HF_RETRY_STATUSES
+    return isinstance(exc, (httpx.TransportError, httpx.TimeoutException))
+
+
+def _hf_stream_line(line: bytes) -> dict[str, Any] | None:
+    """Decode one JSONL line, or None for a blank line / non-object row."""
+    stripped = line.strip()
+    if not stripped:
+        return None
+    row = json.loads(stripped)
+    return row if isinstance(row, dict) else None
+
+
+def _iter_hf_stream_rows(
+    file_name: str,
+    *,
+    retry_delays: Sequence[float] = _HF_RETRY_DELAYS,
+) -> Iterator[dict[str, Any]]:
+    """Stream the raw JSONL without inferring a shared schema across rows.
+
+    Transient HF CDN faults (429/5xx, transport errors, timeouts, dropped
+    connections) are retried with exponential backoff. The byte offset of the
+    last consumed chunk is remembered so the retry sends ``Range: bytes=N-``
+    and resumes the shard instead of restarting it; a server that ignores the
+    range (200 instead of 206) has the consumed prefix skipped explicitly, so
+    a partial line split across a disconnect is stitched back together.
+    """
     import httpx
 
     url = HF_RESOLVE_URL.format(repo=DATASET_REPO, file=file_name)
-    with httpx.stream("GET", url, follow_redirects=True, timeout=60.0) as response:
-        response.raise_for_status()
-        for line in response.iter_lines():
-            if line.strip():
-                row = json.loads(line)
-                if isinstance(row, dict):
+    bytes_read = 0
+    pending = bytearray()
+    attempt = 0
+    while True:
+        # ``identity`` keeps consumed-byte offsets equal to server offsets,
+        # which is what makes the ``Range`` resume below exact.
+        headers = {"Accept-Encoding": "identity"}
+        if bytes_read:
+            headers["Range"] = f"bytes={bytes_read}-"
+        try:
+            with httpx.stream(
+                "GET", url, headers=headers, follow_redirects=True, timeout=60.0,
+            ) as response:
+                response.raise_for_status()
+                # 206 continues at our offset; 200 restarts, so skip the prefix.
+                skip = bytes_read if bytes_read and response.status_code != 206 else 0
+                for chunk in response.iter_bytes():
+                    if skip:
+                        if len(chunk) <= skip:
+                            skip -= len(chunk)
+                            continue
+                        chunk = chunk[skip:]
+                        skip = 0
+                    bytes_read += len(chunk)
+                    pending.extend(chunk)
+                    while (newline := pending.find(b"\n")) >= 0:
+                        row = _hf_stream_line(bytes(pending[:newline]))
+                        del pending[: newline + 1]
+                        if row is not None:
+                            yield row
+            if pending:  # final line without a trailing newline
+                row = _hf_stream_line(bytes(pending))
+                pending.clear()
+                if row is not None:
                     yield row
+            return
+        except Exception as exc:  # noqa: BLE001 - classified just below
+            if attempt >= len(retry_delays) or not _hf_transient_error(exc):
+                raise
+            delay = retry_delays[attempt]
+            attempt += 1
+            _log(
+                f"hf stream {file_name}: attempt {attempt} failed after "
+                f"{bytes_read} bytes ({type(exc).__name__}: {exc}), "
+                f"retrying in {delay:g}s"
+            )
+            time.sleep(delay)
 
 
 def _row_to_sft_record(
@@ -969,33 +1045,65 @@ def _collect_stage1_records(
     seen = 0
     contaminated = 0
     unusable = 0
+    fallback_rows = 0
+
+    def _harvest(file_name: str, quota: int) -> tuple[int, Exception | None]:
+        """Take up to ``quota`` usable rows, returning the count and any fault."""
+        nonlocal seen, contaminated, unusable
+        got = 0
+        error: Exception | None = None
+        try:
+            for row in _balanced_ctx_rows(_iter_hf_stream_rows(file_name)):
+                record = _row_to_sft_record(row, banned)
+                if record is None:
+                    if is_contaminated(
+                        str(row.get("input") or ""), str(row.get("output") or ""), banned,
+                    ):
+                        contaminated += 1
+                    else:
+                        unusable += 1
+                    continue
+                records.append(record)
+                got += 1
+                # Reservoir sampling for the Stage 2 replay slice.
+                seen += 1
+                if len(reservoir) < preset["stage2_replay"]:
+                    reservoir.append(record)
+                else:
+                    j = random.Random(seed + seen).randrange(seen)
+                    if j < len(reservoir):
+                        reservoir[j] = record
+                if got >= quota:
+                    break
+        except Exception as exc:  # noqa: BLE001 - CDN fault, caller decides
+            error = exc
+        _log(f"stage 1 stream {file_name}: {got} rows")
+        return got, error
+
     for file_name, quota in quotas:
         if quota <= 0:
             continue
-        got = 0
-        for row in _balanced_ctx_rows(_iter_hf_stream_rows(file_name)):
-            record = _row_to_sft_record(row, banned)
-            if record is None:
-                if is_contaminated(
-                    str(row.get("input") or ""), str(row.get("output") or ""), banned,
-                ):
-                    contaminated += 1
-                else:
-                    unusable += 1
-                continue
-            records.append(record)
-            got += 1
-            # Reservoir sampling for the Stage 2 replay slice.
-            seen += 1
-            if len(reservoir) < preset["stage2_replay"]:
-                reservoir.append(record)
-            else:
-                j = random.Random(seed + seen).randrange(seen)
-                if j < len(reservoir):
-                    reservoir[j] = record
-            if got >= quota:
-                break
-        _log(f"stage 1 stream {file_name}: {got} rows")
+        got, error = _harvest(file_name, quota)
+        if error is None:
+            continue
+        if file_name != WIKI_FILE:
+            raise error
+        # A transient HF CDN outage on the wiki shard must never abort training:
+        # top the missing rows up from the corpus shard instead of failing.
+        deficit = quota - got
+        _log(
+            f"stage 1 warning: {file_name} unavailable after retries "
+            f"({type(error).__name__}: {error}); topping up {deficit} rows "
+            f"from {CORPUS_FILE}"
+        )
+        if deficit > 0:
+            top_up, top_up_error = _harvest(CORPUS_FILE, deficit)
+            fallback_rows += top_up
+            if top_up_error is not None:
+                _log(
+                    f"stage 1 warning: {CORPUS_FILE} top-up stopped early "
+                    f"({type(top_up_error).__name__}: {top_up_error})"
+                )
     code_mix = build_code_mix_records(
         int(preset["stage1_code_mix"]), seed, banned,
     )
@@ -1006,6 +1114,7 @@ def _collect_stage1_records(
         "code_mix": len(code_mix),
         "contaminated_skipped": contaminated,
         "unusable_skipped": unusable,
+        "wiki_fallback_rows": fallback_rows,
     }
     return records, {"metrics": metrics, "replay_reservoir": reservoir}
 
@@ -1469,7 +1578,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    with _app.run():
+    with modal.enable_output(), _app.run():
         chunks = train_and_export.remote_gen(
             args.preset, list(banned), stage3_pairs, tag,
             budget_seconds=int(preset["timeout"]),
