@@ -1,0 +1,963 @@
+//! Personal history and correction memory backed by SQLite.
+//!
+//! The store answers one question: "given the reading the user is typing right
+//! now and the text around it, which remembered surfaces deserve a boost?"
+//!
+//! Two properties matter more than recall:
+//!
+//! 1. **Corrections win.** A surface the user explicitly corrected is stored
+//!    with a higher weight, a higher score and a cheaper dynamic entry.
+//! 2. **No interference.** A remembered proper noun must never hijack a verb
+//!    stem. `カナエ -> 佳苗` fires for `かなえさんにれんらく` but must stay out
+//!    of `ゆめをかなえる`; `アライ -> 荒井` fires for `あらいさん` but not for
+//!    `ふくをあらい`. [`classify_match`] implements that judgement and
+//!    [`HistoryDb::query_for_reading`] applies it per occurrence.
+
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use kotoha_core::{DynamicEntry, HistoryBoosts, kata_to_hira};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{AppDomain, ContextError};
+
+/// Separator used when persisting context tokens in one column.
+const TOKEN_SEPARATOR: &str = "\u{1f}";
+/// Number of trailing context tokens kept for affinity scoring.
+const MAX_CONTEXT_TOKENS: usize = 8;
+/// Affinity needed to override the interference guard.
+const RESCUE_AFFINITY: i32 = 2;
+/// Default number of hints surfaced to the converter.
+const DEFAULT_MATCH_LIMIT: usize = 8;
+
+const PRAGMAS: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+";
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS history_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reading_hira TEXT NOT NULL,
+    surface TEXT NOT NULL,
+    app_domain TEXT NOT NULL,
+    context_key TEXT NOT NULL DEFAULT '',
+    commit_count INTEGER NOT NULL DEFAULT 1,
+    correction_count INTEGER NOT NULL DEFAULT 0,
+    priority_weight INTEGER NOT NULL DEFAULT 1,
+    first_seen_epoch INTEGER NOT NULL,
+    last_seen_epoch INTEGER NOT NULL,
+    UNIQUE (reading_hira, surface, app_domain)
+);
+CREATE INDEX IF NOT EXISTS idx_history_reading ON history_entries (reading_hira);
+CREATE INDEX IF NOT EXISTS idx_history_weight
+    ON history_entries (priority_weight DESC, commit_count DESC);
+CREATE TABLE IF NOT EXISTS correction_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reading_hira TEXT NOT NULL,
+    surface TEXT NOT NULL,
+    app_domain TEXT NOT NULL,
+    context_key TEXT NOT NULL DEFAULT '',
+    created_epoch INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_correction_reading ON correction_events (reading_hira);
+";
+
+const UPSERT_ENTRY: &str = "
+INSERT INTO history_entries (
+    reading_hira, surface, app_domain, context_key,
+    commit_count, correction_count, priority_weight,
+    first_seen_epoch, last_seen_epoch
+) VALUES (?1, ?2, ?3, ?4, 1, ?5, 1 + 2 * ?5, ?6, ?6)
+ON CONFLICT (reading_hira, surface, app_domain) DO UPDATE SET
+    commit_count = history_entries.commit_count + 1,
+    correction_count = history_entries.correction_count + excluded.correction_count,
+    priority_weight = 1 + 2 * (
+        history_entries.correction_count + excluded.correction_count
+    ),
+    context_key = CASE
+        WHEN excluded.context_key <> '' THEN excluded.context_key
+        ELSE history_entries.context_key
+    END,
+    last_seen_epoch = excluded.last_seen_epoch
+";
+
+const INSERT_CORRECTION_EVENT: &str = "
+INSERT INTO correction_events (
+    reading_hira, surface, app_domain, context_key, created_epoch
+) VALUES (?1, ?2, ?3, ?4, ?5)
+";
+
+const SELECT_CANDIDATES: &str = "
+SELECT reading_hira, surface, app_domain, context_key,
+       commit_count, correction_count, priority_weight
+FROM history_entries
+WHERE instr(?1, reading_hira) > 0
+ORDER BY priority_weight DESC, correction_count DESC, commit_count DESC, last_seen_epoch DESC
+LIMIT ?2
+";
+
+/// A single RAG hint handed to the neural/context layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RagHint {
+    /// Normalized hiragana reading that matched.
+    pub reading: String,
+    /// Remembered surface.
+    pub surface: String,
+    /// Relative confidence: corrections, repetition, domain and context lift it.
+    pub score: i32,
+    /// Source tier; always `"history"` for entries produced by this module.
+    pub source: String,
+}
+
+/// How a stored reading was found inside the reading currently being typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MatchKind {
+    /// The whole reading equals the stored reading.
+    Exact,
+    /// Followed by an honorific such as `さん`, so it is a name.
+    NominalSuffix,
+    /// Followed by a particle, punctuation, ASCII or kanji: a clean word edge.
+    ParticleBoundary,
+    /// Followed by a verb ending (`る`, `ます`, ...): a verb stem, not a name.
+    InflectionStem,
+    /// Preceded by a case particle and nothing follows: likely a verb stem.
+    AfterParticleStem,
+    /// Buried inside a longer kana run on both sides.
+    EmbeddedStem,
+    /// The guard fired but remembered context supports the surface.
+    ContextRescue,
+}
+
+impl MatchKind {
+    /// Whether this judgement allows the surface into the lattice.
+    pub fn is_accepted(self) -> bool {
+        matches!(
+            self,
+            Self::Exact | Self::NominalSuffix | Self::ParticleBoundary | Self::ContextRescue
+        )
+    }
+}
+
+/// One accepted (or rescued) history hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryMatch {
+    /// Normalized hiragana reading.
+    pub reading: String,
+    /// Remembered surface.
+    pub surface: String,
+    /// Confidence score; higher wins.
+    pub score: i32,
+    /// Judgement that accepted the hit.
+    pub kind: MatchKind,
+    /// Number of shared context tokens with the current left context.
+    pub affinity: i32,
+}
+
+/// Everything the converter needs from one lookup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryQueryResult {
+    /// Runtime lattice entries; negative cost shortcuts the dictionary.
+    pub dynamic_entries: Vec<DynamicEntry>,
+    /// Per `(reading, surface)` word cost adjustments.
+    pub history_boosts: HistoryBoosts,
+    /// Compact hints for the neural layer.
+    pub rag_hints: Vec<RagHint>,
+    /// Accepted hits in descending score order.
+    pub matches: Vec<HistoryMatch>,
+    /// Number of candidates rejected by the interference guard.
+    pub suppressed: usize,
+}
+
+/// SQLite-backed personal history.
+pub struct HistoryDb {
+    conn: Connection,
+}
+
+/// One row of `history_entries` as read back for scoring.
+struct Candidate {
+    reading: String,
+    surface: String,
+    domain: AppDomain,
+    context_key: String,
+    commit_count: i64,
+    correction_count: i64,
+    priority_weight: i64,
+}
+
+impl HistoryDb {
+    /// Opens (or creates) the history database at `path` in WAL mode.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ContextError> {
+        let conn = Connection::open(path.as_ref())?;
+        Self::initialize(conn, true)
+    }
+
+    /// In-memory database used by tests and ephemeral sessions.
+    pub fn open_in_memory() -> Result<Self, ContextError> {
+        let conn = Connection::open_in_memory()?;
+        Self::initialize(conn, false)
+    }
+
+    fn initialize(conn: Connection, wal: bool) -> Result<Self, ContextError> {
+        conn.busy_timeout(Duration::from_millis(500))?;
+        if wal {
+            conn.execute_batch(PRAGMAS)?;
+        }
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    /// Records a committed conversion.
+    ///
+    /// `left_context` is the text that preceded the commit; only its content
+    /// tokens are retained for affinity scoring. Corrections raise the stored
+    /// priority so the next lookup prefers the corrected surface.
+    pub fn record_commit(
+        &mut self,
+        reading: &str,
+        surface: &str,
+        app_domain: AppDomain,
+        left_context: &str,
+        was_corrected: bool,
+    ) -> Result<(), ContextError> {
+        let reading_hira = normalize_reading(reading);
+        let surface = surface.trim();
+        if reading_hira.is_empty() || surface.is_empty() {
+            return Ok(());
+        }
+        let context_key = context_tokens(left_context).join(TOKEN_SEPARATOR);
+        let correction = i64::from(was_corrected);
+        let now = epoch_seconds();
+        self.conn.execute(
+            UPSERT_ENTRY,
+            params![
+                reading_hira,
+                surface,
+                app_domain.as_tag(),
+                context_key,
+                correction,
+                now
+            ],
+        )?;
+        if was_corrected {
+            self.conn.execute(
+                INSERT_CORRECTION_EVENT,
+                params![
+                    normalize_reading(reading),
+                    surface,
+                    app_domain.as_tag(),
+                    context_key,
+                    now
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Looks up remembered surfaces for the reading being typed.
+    ///
+    /// A stored reading matches when it occurs as a substring, so
+    /// `カナエ -> 佳苗` fires inside `かなえさんにれんらく` and
+    /// `イチガツツイタチ -> 1月1日` fires inside `いちがつついたちに`.
+    /// Every occurrence is checked by [`classify_match`]; a hit only survives
+    /// when the surrounding kana make it a word rather than a verb stem.
+    pub fn query_for_reading(
+        &self,
+        reading_hira: &str,
+        left_context: &str,
+        app_domain: AppDomain,
+        limit: usize,
+    ) -> Result<HistoryQueryResult, ContextError> {
+        let target = normalize_reading(reading_hira);
+        let tokens = context_tokens(left_context);
+        let mut result = HistoryQueryResult::default();
+        let limit = if limit == 0 {
+            DEFAULT_MATCH_LIMIT
+        } else {
+            limit
+        };
+        if target.is_empty() {
+            return Ok(result);
+        }
+
+        let candidates = self.candidates(&target, limit)?;
+        let mut accepted: Vec<HistoryMatch> = Vec::new();
+        for candidate in candidates {
+            if candidate.reading.is_empty() {
+                continue;
+            }
+            let affinity = affinity_score(&candidate.context_key, &tokens);
+            // A clean occurrence always beats a rescued one, wherever it sits.
+            let mut accepted_kind = None;
+            let mut saw_guard = false;
+            for (start, _) in target.match_indices(candidate.reading.as_str()) {
+                let kind = classify_match(&target, start, start + candidate.reading.len());
+                if kind.is_accepted() {
+                    accepted_kind = Some(kind);
+                    break;
+                }
+                saw_guard = true;
+            }
+            let verdict = accepted_kind.or_else(|| {
+                rescues(affinity, candidate.correction_count).then_some(MatchKind::ContextRescue)
+            });
+            let Some(kind) = verdict else {
+                if saw_guard {
+                    result.suppressed += 1;
+                }
+                continue;
+            };
+            accepted.push(HistoryMatch {
+                score: score_match(&candidate, app_domain, affinity),
+                reading: candidate.reading,
+                surface: candidate.surface,
+                kind,
+                affinity,
+            });
+        }
+
+        // The same surface can be stored once per domain; keep the best score.
+        let mut deduped: Vec<HistoryMatch> = Vec::new();
+        for hit in accepted {
+            match deduped
+                .iter_mut()
+                .find(|other| other.surface == hit.surface)
+            {
+                Some(existing) if hit.score > existing.score => *existing = hit,
+                Some(_) => {}
+                None => deduped.push(hit),
+            }
+        }
+        deduped.sort_by(|left, right| {
+            right
+                .score
+                .cmp(&left.score)
+                .then_with(|| left.surface.cmp(&right.surface))
+        });
+        deduped.truncate(limit);
+
+        for hit in deduped {
+            result.dynamic_entries.push(DynamicEntry {
+                reading: hit.reading.clone(),
+                surface: hit.surface.clone(),
+                lid: 0,
+                rid: 0,
+                cost: dynamic_cost(hit.score),
+            });
+            result
+                .history_boosts
+                .insert((hit.reading.clone(), hit.surface.clone()), boost(hit.score));
+            result.rag_hints.push(RagHint {
+                reading: hit.reading.clone(),
+                surface: hit.surface.clone(),
+                score: hit.score,
+                source: "history".to_owned(),
+            });
+            result.matches.push(hit);
+        }
+        Ok(result)
+    }
+
+    fn candidates(&self, target: &str, limit: usize) -> Result<Vec<Candidate>, ContextError> {
+        let fetch = i64::try_from(limit.saturating_mul(8).max(64)).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(SELECT_CANDIDATES)?;
+        let rows = stmt.query_map(params![target, fetch], |row| {
+            let domain: String = row.get(2)?;
+            Ok(Candidate {
+                reading: row.get(0)?,
+                surface: row.get(1)?,
+                domain: AppDomain::from_tag(&domain),
+                context_key: row.get(3)?,
+                commit_count: row.get(4)?,
+                correction_count: row.get(5)?,
+                priority_weight: row.get(6)?,
+            })
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        Ok(candidates)
+    }
+
+    /// Number of stored `(reading, surface, domain)` rows.
+    pub fn entry_count(&self) -> Result<i64, ContextError> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM history_entries", [], |row| row.get(0))?)
+    }
+
+    /// Number of corrections recorded for a pair, summed over domains.
+    pub fn correction_count(&self, reading: &str, surface: &str) -> Result<i64, ContextError> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(correction_count), 0) FROM history_entries
+             WHERE reading_hira = ?1 AND surface = ?2",
+            params![normalize_reading(reading), surface.trim()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Number of raw correction events for a pair.
+    pub fn correction_events(&self, reading: &str, surface: &str) -> Result<i64, ContextError> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM correction_events
+             WHERE reading_hira = ?1 AND surface = ?2",
+            params![normalize_reading(reading), surface.trim()],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+fn rescues(affinity: i32, correction_count: i64) -> bool {
+    affinity >= RESCUE_AFFINITY || (affinity >= 1 && correction_count > 0)
+}
+
+fn score_match(candidate: &Candidate, app_domain: AppDomain, affinity: i32) -> i32 {
+    let commits = i32::try_from(candidate.commit_count.min(64)).unwrap_or(64);
+    let corrections = i32::try_from(candidate.correction_count.min(32)).unwrap_or(32);
+    let priority = i32::try_from(candidate.priority_weight.min(128)).unwrap_or(128);
+    let mut score = 4 * commits + 12 * corrections + priority;
+    if candidate.domain == app_domain {
+        score += 8;
+    }
+    if candidate.domain == AppDomain::General {
+        score += 1;
+    }
+    score + 3 * affinity.min(10)
+}
+
+/// Strong negative cost so a remembered OOV surface beats the unknown token.
+fn dynamic_cost(score: i32) -> i16 {
+    let magnitude = 9_000 + 220 * score.clamp(0, 60);
+    -i16::try_from(magnitude.min(28_000)).unwrap_or(i16::MAX)
+}
+
+/// Word-cost adjustment for a dictionary entry that already exists.
+fn boost(score: i32) -> i32 {
+    -(300 * score.clamp(1, 40))
+}
+
+fn epoch_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
+}
+
+/// `カナエ` and `かなえ` must resolve to the same history key.
+pub fn normalize_reading(reading: &str) -> String {
+    kata_to_hira(reading.trim())
+}
+
+fn is_hiragana(ch: char) -> bool {
+    matches!(ch, '\u{3041}'..='\u{309f}')
+}
+
+fn is_katakana(ch: char) -> bool {
+    matches!(ch, '\u{30a1}'..='\u{30ff}' | '\u{ff66}'..='\u{ff9f}')
+}
+
+fn is_kanji(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+    )
+}
+
+/// Particles that break a kana run: the left word ends before them.
+const PARTICLES: &[char] = &['は', 'が', 'を', 'に', 'で', 'と', 'も', 'の', 'へ', 'や'];
+
+/// Case particles that make a following kana token look like a verb stem.
+const CASE_PARTICLES: &[char] = &['を', 'が', 'は', 'に', 'で', 'へ', 'と', 'も'];
+
+fn is_particle(ch: char) -> bool {
+    PARTICLES.contains(&ch)
+}
+
+fn is_glue(ch: char) -> bool {
+    (is_hiragana(ch) || is_katakana(ch)) && !is_particle(ch)
+}
+
+fn trailing_glue_len(prefix: &str) -> usize {
+    prefix.chars().rev().take_while(|&ch| is_glue(ch)).count()
+}
+
+fn leading_glue_len(tail: &str) -> usize {
+    tail.chars().take_while(|&ch| is_glue(ch)).count()
+}
+
+const NOMINAL_SUFFIXES: &[&str] = &["さん", "さま", "ちゃん", "くん", "氏", "様", "殿", "君"];
+
+/// Verb endings that turn a kana stem into a verb.
+const INFLECTION_SUFFIXES: &[&str] = &[
+    "ませんでした",
+    "ましょう",
+    "ません",
+    "ました",
+    "ます",
+    "ながら",
+    "なかった",
+    "なくて",
+    "ない",
+    "られる",
+    "れる",
+    "させる",
+    "せる",
+    "そう",
+    "たい",
+    "たく",
+    "たかった",
+    "ています",
+    "ている",
+    "って",
+    "て",
+    "で",
+    "た",
+    "る",
+    "う",
+    "よう",
+    "ろ",
+    "ずに",
+    "ず",
+    "けれ",
+    "れば",
+    "り",
+    "んだ",
+    "んです",
+];
+
+fn starts_with_any(tail: &str, candidates: &[&str]) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| tail.starts_with(candidate))
+}
+
+/// Decides whether a stored reading that occurs at `start..end` of `target` is
+/// a standalone word or an artifact of a longer inflected verb.
+///
+/// The rules, in order:
+///
+/// 1. The stored reading covers the whole target -> `Exact`.
+/// 2. An honorific follows (`かなえさん`) -> `NominalSuffix`.
+/// 3. A verb ending follows (`かなえる`, `あらいます`) -> `InflectionStem`.
+/// 4. Kana glue on both sides (`～かなえ～`) -> `EmbeddedStem`.
+/// 5. A case particle precedes and no kana follows (`ふくをあらい`) ->
+///    `AfterParticleStem`.
+/// 6. Otherwise the edge is a particle, punctuation, ASCII or kanji ->
+///    `ParticleBoundary`.
+pub fn classify_match(target: &str, start: usize, end: usize) -> MatchKind {
+    if start > end || end > target.len() {
+        return MatchKind::EmbeddedStem;
+    }
+    if !target.is_char_boundary(start) || !target.is_char_boundary(end) {
+        return MatchKind::EmbeddedStem;
+    }
+    let matched = &target[start..end];
+    if matched.is_empty() {
+        return MatchKind::EmbeddedStem;
+    }
+    if target.trim() == matched {
+        return MatchKind::Exact;
+    }
+    let head = target[..start].chars().next_back();
+    let tail = &target[end..];
+    let before_glue = trailing_glue_len(&target[..start]);
+    let after_glue = leading_glue_len(tail);
+
+    if starts_with_any(tail, NOMINAL_SUFFIXES) {
+        return MatchKind::NominalSuffix;
+    }
+    if starts_with_any(tail, INFLECTION_SUFFIXES) {
+        return MatchKind::InflectionStem;
+    }
+    if before_glue > 0 && after_glue > 0 {
+        return MatchKind::EmbeddedStem;
+    }
+    if after_glue == 0
+        && let Some(ch) = head
+        && CASE_PARTICLES.contains(&ch)
+    {
+        return MatchKind::AfterParticleStem;
+    }
+    MatchKind::ParticleBoundary
+}
+
+const STOPWORDS: &[&str] = &[
+    "です",
+    "ます",
+    "ました",
+    "ません",
+    "から",
+    "まで",
+    "こと",
+    "ので",
+    "して",
+    "してる",
+    "という",
+    "ください",
+    "それ",
+    "これ",
+    "あれ",
+    "さん",
+    "さま",
+    "ちゃん",
+    "くん",
+    "たち",
+];
+
+fn is_content_char(ch: char) -> bool {
+    is_kanji(ch)
+        || is_katakana(ch)
+        || ch.is_ascii_alphanumeric()
+        || (is_hiragana(ch) && !is_particle(ch))
+}
+
+/// Extracts at most [`MAX_CONTEXT_TOKENS`] content tokens from surrounding text.
+///
+/// Particles separate tokens, so `ゆめをかなえる` yields `ゆめ` and `かなえる`
+/// rather than one blob, and single-character particles never become tokens.
+pub fn context_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut run = String::new();
+    for ch in text.chars() {
+        if is_content_char(ch) {
+            run.push(ch);
+        } else {
+            flush_token(&mut run, &mut tokens);
+        }
+    }
+    flush_token(&mut run, &mut tokens);
+    let len = tokens.len();
+    if len > MAX_CONTEXT_TOKENS {
+        tokens.split_off(len - MAX_CONTEXT_TOKENS)
+    } else {
+        tokens
+    }
+}
+
+/// Honorifics carry no vocabulary of their own, so `かなえさん` keys as `かなえ`.
+fn strip_honorific(token: &str) -> &str {
+    for suffix in NOMINAL_SUFFIXES {
+        if let Some(stem) = token.strip_suffix(suffix)
+            && stem.chars().count() >= 2
+        {
+            return stem;
+        }
+    }
+    token
+}
+
+fn flush_token(run: &mut String, out: &mut Vec<String>) {
+    if run.is_empty() {
+        return;
+    }
+    let raw = std::mem::take(run);
+    let token = strip_honorific(&raw);
+    if token.chars().count() < 2 {
+        return;
+    }
+    if STOPWORDS.contains(&token) {
+        return;
+    }
+    out.push(token.to_owned());
+}
+
+fn affinity_score(context_key: &str, tokens: &[String]) -> i32 {
+    if context_key.is_empty() || tokens.is_empty() {
+        return 0;
+    }
+    context_key
+        .split(TOKEN_SEPARATOR)
+        .filter(|stored| !stored.is_empty())
+        .filter(|stored| tokens.iter().any(|token| token == stored))
+        .count()
+        .try_into()
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(label: &str) -> std::path::PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!(
+            "kotoha-context-{label}-{}-{unique}.sqlite",
+            std::process::id()
+        ))
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    fn db_with_name() -> HistoryDb {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit("カナエ", "佳苗", AppDomain::Chat, "", true)
+            .expect("record");
+        db
+    }
+
+    #[test]
+    fn normalization_accepts_katakana_and_hiragana() {
+        assert_eq!(normalize_reading("カナエ"), "かなえ");
+        assert_eq!(normalize_reading(" かなえ "), "かなえ");
+        assert_eq!(normalize_reading("イチガツツイタチ"), "いちがつついたち");
+    }
+
+    #[test]
+    fn exact_and_inflected_name_trigger() {
+        let db = db_with_name();
+        let hit = db
+            .query_for_reading("かなえさんにれんらく", "", AppDomain::Chat, 4)
+            .expect("query");
+        assert_eq!(hit.dynamic_entries.len(), 1);
+        assert_eq!(hit.dynamic_entries[0].surface, "佳苗");
+        assert_eq!(hit.dynamic_entries[0].reading, "かなえ");
+        assert!(hit.dynamic_entries[0].cost < 0);
+        assert_eq!(hit.matches[0].kind, MatchKind::NominalSuffix);
+        assert_eq!(hit.rag_hints[0].source, "history");
+        assert!(
+            hit.history_boosts
+                .contains_key(&("かなえ".to_owned(), "佳苗".to_owned()))
+        );
+    }
+
+    #[test]
+    fn whole_reading_match_is_exact() {
+        let db = db_with_name();
+        let hit = db
+            .query_for_reading("カナエ", "", AppDomain::Chat, 4)
+            .expect("query");
+        assert_eq!(hit.matches[0].kind, MatchKind::Exact);
+    }
+
+    #[test]
+    fn verb_stem_never_triggers_proper_noun() {
+        let db = db_with_name();
+        for reading in ["ゆめをかなえる", "ゆめをかなえました", "ゆめをかなえ"]
+        {
+            let hit = db
+                .query_for_reading(reading, "", AppDomain::Chat, 4)
+                .expect("query");
+            assert!(
+                hit.dynamic_entries.is_empty(),
+                "{reading} must not inject 佳苗"
+            );
+            assert!(hit.rag_hints.is_empty(), "{reading} leaked a hint");
+            assert!(hit.history_boosts.is_empty(), "{reading} leaked a boost");
+            assert_eq!(hit.suppressed, 1, "{reading} should be suppressed");
+        }
+    }
+
+    #[test]
+    fn surname_never_triggers_inside_verb() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit("アライ", "荒井", AppDomain::Chat, "", false)
+            .expect("record");
+        for reading in ["ふくをあらい", "ふくをあらいます", "ふくをあらいました"]
+        {
+            let hit = db
+                .query_for_reading(reading, "", AppDomain::Chat, 4)
+                .expect("query");
+            assert!(
+                hit.dynamic_entries.is_empty(),
+                "{reading} must not inject 荒井"
+            );
+        }
+        let accepted = db
+            .query_for_reading("あらいさん", "", AppDomain::Chat, 4)
+            .expect("query");
+        assert_eq!(accepted.dynamic_entries[0].surface, "荒井");
+    }
+
+    #[test]
+    fn date_reading_matches_inside_longer_input() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit("イチガツツイタチ", "1月1日", AppDomain::General, "", true)
+            .expect("record");
+        for reading in [
+            "いちがつついたち",
+            "いちがつついたちに",
+            "いちがつついたちの",
+        ] {
+            let hit = db
+                .query_for_reading(reading, "", AppDomain::General, 4)
+                .expect("query");
+            assert_eq!(
+                hit.dynamic_entries[0].surface, "1月1日",
+                "{reading} should surface the date"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_kana_run_is_suppressed() {
+        let db = db_with_name();
+        let hit = db
+            .query_for_reading("ああかなえいい", "", AppDomain::Chat, 4)
+            .expect("query");
+        assert!(hit.dynamic_entries.is_empty());
+        assert_eq!(hit.suppressed, 1);
+    }
+
+    #[test]
+    fn context_affinity_rescues_a_guarded_match() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        // Learned name usage in a chat about the person `かなえ`.
+        db.record_commit(
+            "かなえ",
+            "佳苗",
+            AppDomain::Chat,
+            "れんらくをしたかなえ",
+            true,
+        )
+        .expect("record");
+        let rescued = db
+            .query_for_reading("かなえをゆめ", "れんらく", AppDomain::Chat, 4)
+            .expect("query");
+        // `かを` follows, which is a particle edge, so this is accepted anyway;
+        // the affinity path is exercised by the guarded forms below.
+        assert!(!rescued.dynamic_entries.is_empty());
+
+        let guard_hit = db
+            .query_for_reading("ゆめをかなえ", "れんらく", AppDomain::Chat, 4)
+            .expect("query");
+        assert_eq!(guard_hit.matches[0].kind, MatchKind::ContextRescue);
+        assert!(guard_hit.matches[0].affinity >= 1);
+
+        let plain = db
+            .query_for_reading("ゆめをかなえ", "ちがうはなし", AppDomain::Chat, 4)
+            .expect("query");
+        assert!(plain.dynamic_entries.is_empty());
+    }
+
+    #[test]
+    fn correction_priority_outranks_plain_commits() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit("カナエ", "加苗", AppDomain::Chat, "", false)
+            .expect("record");
+        db.record_commit("カナエ", "佳苗", AppDomain::Chat, "", true)
+            .expect("record");
+        let hit = db
+            .query_for_reading("かなえさん", "", AppDomain::Chat, 4)
+            .expect("query");
+        assert_eq!(hit.matches[0].surface, "佳苗");
+        assert!(hit.matches[0].score > hit.matches[1].score);
+        assert_eq!(db.correction_count("カナエ", "佳苗").expect("count"), 1);
+        assert_eq!(db.correction_events("カナエ", "佳苗").expect("events"), 1);
+        assert_eq!(db.correction_count("カナエ", "加苗").expect("count"), 0);
+    }
+
+    #[test]
+    fn repeated_commits_raise_the_score() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit("かなえ", "佳苗", AppDomain::Chat, "", false)
+            .expect("record");
+        let once = db
+            .query_for_reading("かなえ", "", AppDomain::Chat, 1)
+            .expect("query");
+        db.record_commit("かなえ", "佳苗", AppDomain::Chat, "", false)
+            .expect("record");
+        let twice = db
+            .query_for_reading("かなえ", "", AppDomain::Chat, 1)
+            .expect("query");
+        assert!(twice.matches[0].score > once.matches[0].score);
+        assert_eq!(db.entry_count().expect("count"), 1);
+    }
+
+    #[test]
+    fn domain_match_adds_weight() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit("きゃつ", "チャット", AppDomain::Chat, "", false)
+            .expect("record");
+        let chat = db
+            .query_for_reading("きゃつを", "", AppDomain::Chat, 1)
+            .expect("query");
+        let code = db
+            .query_for_reading("きゃつを", "", AppDomain::Code, 1)
+            .expect("query");
+        assert!(chat.matches[0].score > code.matches[0].score);
+    }
+
+    #[test]
+    fn persistence_roundtrip_on_disk() {
+        let path = temp_path("persist");
+        cleanup(&path);
+        {
+            let mut db = HistoryDb::open(&path).expect("open");
+            db.record_commit("カナエ", "佳苗", AppDomain::Chat, "れんらく", true)
+                .expect("record");
+            assert_eq!(db.entry_count().expect("count"), 1);
+        }
+        {
+            let db = HistoryDb::open(&path).expect("reopen");
+            let hit = db
+                .query_for_reading("かなえさんにれんらく", "れんらく", AppDomain::Chat, 4)
+                .expect("query");
+            assert_eq!(hit.dynamic_entries[0].surface, "佳苗");
+            assert_eq!(db.correction_count("カナエ", "佳苗").expect("count"), 1);
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn empty_inputs_are_ignored() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit("", "佳苗", AppDomain::Chat, "", false)
+            .expect("record");
+        db.record_commit("かなえ", "   ", AppDomain::Chat, "", false)
+            .expect("record");
+        assert_eq!(db.entry_count().expect("count"), 0);
+        assert!(
+            db.query_for_reading("", "", AppDomain::Chat, 4)
+                .expect("query")
+                .dynamic_entries
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn context_tokens_skip_particles_and_stopwords() {
+        assert_eq!(context_tokens("ゆめをかなえる"), vec!["ゆめ", "かなえる"]);
+        assert_eq!(
+            context_tokens("れんらくはかなえさんに"),
+            vec!["れんらく", "かなえ"]
+        );
+        assert_eq!(context_tokens(""), Vec::<String>::new());
+        assert_eq!(context_tokens("これです"), Vec::<String>::new());
+        assert_eq!(context_tokens("RustのDocker"), vec!["Rust", "Docker"]);
+    }
+
+    #[test]
+    fn match_classification_matrix() {
+        let cases = [
+            ("かなえ", 0, 9, MatchKind::Exact),
+            ("かなえさんに", 0, 9, MatchKind::NominalSuffix),
+            ("ゆめをかなえる", 9, 18, MatchKind::InflectionStem),
+            ("ふくをあらい", 9, 18, MatchKind::AfterParticleStem),
+            ("ああかなえいい", 6, 15, MatchKind::EmbeddedStem),
+            ("いちがつついたちに", 0, 24, MatchKind::ParticleBoundary),
+        ];
+        for (target, start, end, expected) in cases {
+            assert_eq!(classify_match(target, start, end), expected, "{target}");
+        }
+    }
+
+    #[test]
+    fn dynamic_cost_and_boost_stay_negative() {
+        assert!(dynamic_cost(0) < 0);
+        assert!(dynamic_cost(60) < 0);
+        assert!(dynamic_cost(i32::MAX) < 0);
+        for score in [0, 1, 10, 60, 1_000] {
+            assert!(boost(score) < 0, "score {score}");
+        }
+    }
+}
