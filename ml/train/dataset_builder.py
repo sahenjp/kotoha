@@ -43,6 +43,7 @@ __all__ = [
     "parse_kotoha_prompt",
     "validate_prompt_budget",
     "trim_left_ctx",
+    "enforce_stage3_budget",
     "build_stage1_record",
     "CODE_MIX_INJECTIONS",
     "build_stage1_code_mix_records",
@@ -183,6 +184,55 @@ def validate_prompt_budget(
 ) -> bool:
     """Check that a formatted prompt fits within ``budget_tokens``."""
     return token_len(prompt) <= budget_tokens
+
+
+def enforce_stage3_budget(
+    prompt: str,
+    *,
+    budget_tokens: int,
+    token_len: Callable[[str], int] = _default_token_len,
+) -> str:
+    """Trim ``left_ctx`` / ``rag`` from the LEFT until the prompt fits.
+
+    Stage 3 records carry non-empty targets after ``<out>``, so the same
+    budget discipline as Stage 1/2 applies: context is trimmed first, then
+    the RAG hint, and ``ValueError`` is raised if the prompt still does not
+    fit the budget.
+    """
+    parsed = parse_kotoha_prompt(prompt)
+    overhead = token_len(
+        f"<app:{parsed.domain}>{'<rag:' + parsed.rag + '>' if parsed.rag else ''}"
+        f"<ctx>{PROMPT_IN_TAG}{parsed.reading}{PROMPT_OUT_TAG}"
+    )
+    ctx = trim_left_ctx(
+        parsed.left_ctx, budget_tokens=budget_tokens,
+        prompt_overhead_tokens=overhead, token_len=token_len,
+    )
+    trimmed = format_kotoha_prompt(
+        domain=parsed.domain, rag=parsed.rag, left_ctx=ctx, reading=parsed.reading,
+    )
+    if validate_prompt_budget(trimmed, budget_tokens=budget_tokens, token_len=token_len):
+        return trimmed
+    # Context alone could not fit; trim the RAG hint from the left too. The
+    # overhead must include the ``<rag:...>`` wrapper itself, not just the rag
+    # payload, otherwise even an empty hint could not fit the budget.
+    rag_overhead = token_len(
+        f"<app:{parsed.domain}><rag:><ctx>{ctx}"
+        f"{PROMPT_IN_TAG}{parsed.reading}{PROMPT_OUT_TAG}"
+    )
+    rag = trim_left_ctx(
+        parsed.rag, budget_tokens=budget_tokens,
+        prompt_overhead_tokens=rag_overhead, token_len=token_len,
+    )
+    trimmed = format_kotoha_prompt(
+        domain=parsed.domain, rag=rag, left_ctx=ctx, reading=parsed.reading,
+    )
+    if not validate_prompt_budget(trimmed, budget_tokens=budget_tokens, token_len=token_len):
+        raise ValueError(
+            f"stage 3 prompt for reading {parsed.reading!r} exceeds token budget "
+            f"{budget_tokens} even after trimming context/rag"
+        )
+    return trimmed
 
 
 # --------------------------------------------------------------------------
@@ -447,18 +497,29 @@ def kotoha_cli_converter(
     dictionary = str(dict_path)
 
     def convert(reading: str, nbest: int) -> list[str]:
+        if nbest < 1:
+            raise ValueError(f"nbest must be >= 1, got {nbest}")
         proc = subprocess.run(
             [cli, "convert", "--dict", dictionary, "--nbest", str(nbest), reading],
             capture_output=True, text=True, timeout=timeout_seconds,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"kotoha-cli failed for {reading!r}: {proc.stderr.strip()}")
+        # ``--nbest 1`` prints the bare top conversion with no rank columns;
+        # ``--nbest K`` (K > 1) prints ranked tab-separated lines
+        # (``rank\ttext\tcost=...\tsegments=...``). Parse both.
         candidates: list[str] = []
+        ranked = False
         for line in proc.stdout.splitlines():
+            if not line.strip():
+                continue
             cols = line.split("\t")
             if len(cols) >= 2 and cols[0].isdigit():
+                ranked = True
                 candidates.append(cols[1])
-        return candidates
+            elif not ranked:
+                candidates.append(line.strip())
+        return list(dict.fromkeys(candidates))[:nbest]
 
     return convert
 
@@ -487,13 +548,11 @@ def harvest_mozc_hard_negatives(
         rejected = next((c for c in candidates if c != gold), None)
         if rejected is None:
             continue
-        trimmed_ctx = trim_left_ctx(
-            left_ctx, budget_tokens=budget_tokens,
-            prompt_overhead_tokens=token_len(f"<app:{domain}>{'<rag:' + rag + '>' if rag else ''}<ctx><in>{reading}<out>"),
-            token_len=token_len,
-        )
-        prompt = format_kotoha_prompt(
-            domain=domain, rag=rag, left_ctx=trimmed_ctx, reading=reading,
+        prompt = enforce_stage3_budget(
+            format_kotoha_prompt(
+                domain=domain, rag=rag, left_ctx=left_ctx, reading=reading,
+            ),
+            budget_tokens=budget_tokens, token_len=token_len,
         )
         harvested.append({
             "stage": 3,
