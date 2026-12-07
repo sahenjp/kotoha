@@ -309,6 +309,18 @@ pub(crate) fn validate_header(bytes: &[u8]) -> Result<Header, DictError> {
         cursor = end;
     }
 
+    let surfaces_offset =
+        usize::try_from(header.surfaces_offset).map_err(|_| DictError::InvalidFormatArithmetic)?;
+    let surfaces_len =
+        usize::try_from(header.surfaces_len).map_err(|_| DictError::InvalidFormatArithmetic)?;
+    let surfaces = slice_at(bytes, surfaces_offset, surfaces_len)
+        .ok_or(DictError::SectionOutOfBounds("surfaces"))?;
+    if std::str::from_utf8(surfaces).is_err() {
+        return Err(DictError::InvalidData(
+            "surfaces section is not valid UTF-8".to_string(),
+        ));
+    }
+
     Ok(header)
 }
 
