@@ -26,9 +26,8 @@ Zero benchmark contamination: every AJIMEE-Bench item and every
 Modal container as a banned-string set; every streamed/synthetic row whose
 input or output overlaps a banned string is dropped before training.
 
-Byte-exact Kotoha v1 parity with the Rust side: the prompt renderer below is
-kept identical to ``dataset_builder.format_kotoha_prompt`` (verified by unit
-tests over a field matrix), and tokenization follows the LFM2 contract --
+The trainer uses the Kotoha v1 tag layout with katakana input readings and
+hiragana RAG keys. Tokenization follows the LFM2 contract --
 prompt with ``add_special_tokens=True`` (BOS ``<|startoftext|>`` = 1), target
 with ``add_special_tokens=False`` + one ``tokenizer.eos_token_id``
 (``<|end_of_text|>`` = 2), prompt positions masked with ``-100`` in labels.
@@ -75,6 +74,7 @@ __all__ = [
     "BASE_MODEL",
     "PRESETS",
     "CHUNK_SIZE",
+    "hira_to_kata",
     "normalize_text",
     "resolve_ajimee_path",
     "build_contamination_set",
@@ -98,6 +98,8 @@ DATASET_REPO = "Miwa-Keita/zenz-v2.5-dataset"
 CORPUS_FILE = "train_llm-jp-corpus-v3.jsonl"
 WIKI_FILE = "train_wikipedia.jsonl"
 HF_RESOLVE_URL = "https://huggingface.co/datasets/{repo}/resolve/main/{file}"
+_HIRA_TO_KATA = {code: code + 0x60 for code in range(0x3041, 0x3097)}
+_KATA_TO_HIRA = {kata: hira for hira, kata in _HIRA_TO_KATA.items()}
 
 #: Chunk size for the ``.remote_gen()`` artifact stream (16 MB, in [8, 16] MB).
 CHUNK_SIZE = 16 * 1024 * 1024
@@ -117,6 +119,11 @@ L4_USD_PER_HOUR = 0.80
 # --------------------------------------------------------------------------
 # Zero benchmark contamination
 # --------------------------------------------------------------------------
+
+
+def hira_to_kata(text: str) -> str:
+    """Convert U+3041 through U+3096 to katakana, preserving other characters."""
+    return text.translate(_HIRA_TO_KATA)
 
 
 def normalize_text(text: str) -> str:
@@ -210,8 +217,14 @@ def build_contamination_set(
 
 def is_contaminated(input_text: str, output_text: str, banned: frozenset[str]) -> bool:
     """True when the row's input OR output exactly overlaps a benchmark item."""
-    if input_text and normalize_text(input_text) in banned:
-        return True
+    if input_text:
+        reading = normalize_text(input_text)
+        if (
+            reading in banned
+            or hira_to_kata(reading) in banned
+            or reading.translate(_KATA_TO_HIRA) in banned
+        ):
+            return True
     if output_text and normalize_text(output_text) in banned:
         return True
     return False
@@ -299,10 +312,10 @@ _REQUIRED_PRESET_KEYS = (
 # Synthetic data generators (pure, seed-deterministic, contamination-filtered)
 # --------------------------------------------------------------------------
 
-#: (katakana reading, kanji spelling) name pairs for retention / interference.
+#: (reading, kanji spelling) name pairs for retention.
 NAME_POOL: list[tuple[str, str]] = [
     ("かなえ", "佳苗"), ("わたなべ", "渡邊"), ("あらい", "荒井"),
-    ("きこう", "気孔"), ("ひろし", "寛"), ("さとみ", "里美"),
+    ("きくち", "菊池"), ("ひろし", "寛"), ("さとみ", "里美"),
     ("たけし", "武"), ("ゆみ", "弓美"), ("かおる", "薫"),
     ("まこと", "誠"), ("はるき", "晴樹"), ("あきら", "明"),
     ("よしこ", "佳子"), ("せいじ", "誠二"), ("みほ", "美穂"),
@@ -312,7 +325,7 @@ NAME_POOL: list[tuple[str, str]] = [
 #: (reading suffix, target suffix) follow-up frames around a corrected name.
 RETENTION_FRAMES: list[tuple[str, str]] = [
     ("さんにれんらくする", "さんに連絡する"),
-    ("さんにはいしゃつをたのむ", "さんに配車を頼む"),
+    ("さんにはいしゃをたのむ", "さんに配車を頼む"),
     ("さまへおれいもうしあげます", "様へお礼申し上げます"),
     ("にけんしゅうのあんないをだす", "に研修の案内を出す"),
     ("とのかいぎをとりまとめる", "との会議を取りまとめる"),
@@ -346,10 +359,10 @@ INTERFERENCE_POOL: list[tuple[str, str, list[tuple[str, str]]]] = [
         ("ほんをよんで", "本を読んで"),
     ]),
     ("セイサン", "精算", [
-        ("しょくじをせいさんする", "生産する"),
+        ("ぶひんをせいさんする", "部品を生産する"),
     ]),
     ("カンリ", "管理", [
-        ("けがのかんり", "怪我の完了"),
+        ("けいやくのかんりょう", "契約の完了"),
     ]),
 ]
 
@@ -361,67 +374,86 @@ REGISTER_POOL: dict[str, list[tuple[str, str]]] = {
         ("でばっぐろぐをはる", "デバッグログをはる"),
         ("かんきょうへんすうをよみこむ", "環境変数を読み込む"),
         ("てすとがしっぱいした", "テストが失敗した"),
-        ("りりーすぶんきをきる", "リリースブランチを切る"),
-        ("まーじかいじょうする", "マージを解消する"),
-        ("びるどがつうった", "ビルドが通った"),
+        ("りりーすぶらんちをきる", "リリースブランチを切る"),
+        ("まーじをかいしょうする", "マージを解消する"),
+        ("びるどがとおった", "ビルドが通った"),
     ],
     "chat": [
         ("あとでれんらくするね", "あとで連絡するね"),
         ("それでいーじゃん", "それでいいじゃん"),
         ("ありがとー！たすかった", "ありがとう！助かった"),
-        ("ごめん、まちがえてけした", "ごめん、間違えて送った"),
+        ("ごめん、まちがえておくった", "ごめん、間違えて送った"),
         ("それなー、わかる", "それなー、分かる"),
     ],
     "mail": [
         ("いつもおせわになっております", "いつもお世話になっております"),
-        ("ごふくとういたします", "ご返答いたします"),
+        ("ごへんとういたします", "ご返答いたします"),
         ("よろしくおねがいいたします", "よろしくお願いいたします"),
         ("なお、けんめいはへんこうしました", "なお、件名は変更しました"),
-        ("まてがいございましたらおしらせください", "また機会がございましたらお知らせください"),
+        ("まちがいがございましたらおしらせください", "間違いがございましたらお知らせください"),
     ],
 }
 
-#: Clipboard <rag:...> proper-noun injection: (rag text, reading, target).
-RAG_PROPER_NOUN_POOL: list[tuple[str, str, str]] = [
-    ("clipboard:株式会社ネクストビットと契約した", "ネクストビットにさんしょうする", "ネクストビットに参照する"),
-    ("clipboard:アビームコンサルティングとの打ち合わせ", "アビームにれんらくした", "アビームに連絡した"),
-    ("clipboard:リベロ総研の調査報告", "リベロそうけんにきいた", "リベロ総研に聞いた"),
-    ("clipboard:プレイドのKARTEを導入", "プレイドのカルテをみた", "プレイドのKARTEを見た"),
-    ("clipboard:さくらインターネットのデータセンター", "さくらのたてものをけんしゅつ", "さくらの建物を検出"),
-    ("clipboard:ユーザベースのSPEEDAを使う", "スピーダでちょうさした", "SPEEDAで調査した"),
+#: Clipboard entities: (RAG reading, RAG surface, prompt reading, target).
+RAG_PROPER_NOUN_POOL: list[tuple[str, str, str, str]] = [
+    ("ネクストビット", "ネクストビット", "ネクストビットをさんしょうする", "ネクストビットを参照する"),
+    ("アビーム", "アビーム", "アビームにれんらくした", "アビームに連絡した"),
+    ("リベロソウケン", "リベロ総研", "リベロそうけんにきいた", "リベロ総研に聞いた"),
+    ("カルテ", "KARTE", "プレイドのカルテをみた", "プレイドのKARTEを見た"),
+    (
+        "サクラインターネット", "さくらインターネット",
+        "さくらインターネットのたてものをかくにんした", "さくらインターネットの建物を確認した",
+    ),
+    ("スピーダ", "SPEEDA", "スピーダでちょうさした", "SPEEDAで調査した"),
 ]
 
 #: Mixed EN/JP loanwords: (katakana, ASCII spelling).
 CODE_MIX_LOANWORDS: list[tuple[str, str]] = [
     ("ギット", "git"), ("パイソン", "Python"), ("ラスト", "Rust"),
-    ("ゴーラン", "Go"), ("タイプスクリプト", "TypeScript"),
+    ("ゴー", "Go"), ("タイプスクリプト", "TypeScript"),
     ("ジャバスクリプト", "JavaScript"), ("ドッカー", "Docker"),
-    ("クーベルネティス", "Kubernetes"), ("ジラ", "Jira"),
+    ("クーベルネテス", "Kubernetes"), ("ジラ", "Jira"),
     ("スラック", "Slack"), ("キューブ", "Qube"), ("ポストグレス", "PostgreSQL"),
     ("レディス", "Redis"), ("グラファナ", "Grafana"), ("テラフォーム", "Terraform"),
-    ("アンシブル", "Ansible"), ("ビューティーフル", "BeautifulSoup"),
-    ("パンダス", "pandas"), ("ナンピイ", "NumPy"), ("ピトーチ", "PyTorch"),
+    ("アンシブル", "Ansible"), ("ビューティフルスープ", "BeautifulSoup"),
+    ("パンダス", "pandas"), ("ナンパイ", "NumPy"), ("パイトーチ", "PyTorch"),
     ("トランスフォーマーズ", "Transformers"), ("ギットハブ", "GitHub"),
-    ("ギットラボ", "GitLab"), ("サークルシー", "CircleCI"),
+    ("ギットラボ", "GitLab"), ("サークルシーアイ", "CircleCI"),
 ]
 
-#: Frames around the loanword slot: (before, after) shared by reading/target.
-CODE_MIX_FRAMES: list[tuple[str, str]] = [
-    ("", "でコミットする"), ("", "でビルドする"), ("", "でデプロイする"),
-    ("", "のバージョンをあげる"), ("", "のドキュメントを読む"),
-    ("", "をアップグレードする"), ("", "でスクリプトを書く"),
-    ("", "の設定をかえる"), ("", "のインストール"), ("", "に移行する"),
-    ("この", "の実装を見直す"), ("この", "でテストを書く"),
-    ("次の", "のタスクを追加"), ("週末に", "を触る"),
-    ("社内の", "環境を整える"), ("夜中に", "のジョブが落ちた"),
-    ("", "のアラートが鳴った"), ("", "でベンチマークをとる"),
-    ("", "のパフォーマンス計測"), ("朝会で", "の話をした"),
+#: Reading and target templates sharing the loanword slot.
+CODE_MIX_TEMPLATES: list[tuple[str, str]] = [
+    ("{}でコミットする", "{}でコミットする"),
+    ("{}でビルドする", "{}でビルドする"),
+    ("{}でデプロイする", "{}でデプロイする"),
+    ("{}のバージョンをあげる", "{}のバージョンをあげる"),
+    ("{}のドキュメントをよむ", "{}のドキュメントを読む"),
+    ("{}をアップグレードする", "{}をアップグレードする"),
+    ("{}でスクリプトをかく", "{}でスクリプトを書く"),
+    ("{}のせっていをかえる", "{}の設定をかえる"),
+    ("{}のインストール", "{}のインストール"),
+    ("{}にいこうする", "{}に移行する"),
+    ("この{}のじっそうをみなおす", "この{}の実装を見直す"),
+    ("この{}でテストをかく", "この{}でテストを書く"),
+    ("つぎの{}のタスクをついか", "次の{}のタスクを追加"),
+    ("しゅうまつに{}をさわる", "週末に{}を触る"),
+    ("しゃないの{}かんきょうをととのえる", "社内の{}環境を整える"),
+    ("よなかに{}のジョブがおちた", "夜中に{}のジョブが落ちた"),
+    ("{}のアラートがなった", "{}のアラートが鳴った"),
+    ("{}でベンチマークをとる", "{}でベンチマークをとる"),
+    ("{}のパフォーマンスけいそく", "{}のパフォーマンス計測"),
+    ("あさかいで{}のはなしをした", "朝会で{}の話をした"),
 ]
 
 
 def _check_no_overlap(reading: str, target: str, banned: frozenset[str]) -> bool:
     """Drop the record when it overlaps any benchmark item."""
     return not is_contaminated(reading, target, banned)
+
+
+def _format_rag_entry(reading: str, surface: str) -> str:
+    """Render a CLI history hint using a hiragana reading key."""
+    return f"{reading.strip().translate(_KATA_TO_HIRA)}={surface}"
 
 
 #: Short developer-context lines prepended as left context for variety.
@@ -443,11 +475,10 @@ def build_code_mix_records(
 ) -> list[dict[str, Any]]:
     """Synthetic mixed EN/JP developer/code-mix pairs (``<app:code>``).
 
-    Combines :data:`CODE_MIX_LOANWORDS` with :data:`CODE_MIX_FRAMES` and a
-    left-context pool deterministically: the katakana loanword in the reading
-    is rendered as its ASCII spelling in the target, everything else is
-    byte-identical. Unique combinations are exhausted first; beyond that the
-    combination space cycles with fresh left contexts.
+    Combines :data:`CODE_MIX_LOANWORDS` with :data:`CODE_MIX_TEMPLATES` and a
+    left-context pool deterministically. The reading uses kana and the target
+    uses the loanword's ASCII spelling and Japanese orthography. Unique
+    combinations are sampled first, followed by repeats if needed.
     """
     rng = random.Random(seed)
     records: list[dict[str, Any]] = []
@@ -459,10 +490,10 @@ def build_code_mix_records(
     while len(records) < total and attempts < max_attempts:
         attempts += 1
         kata, ascii_word = rng.choice(CODE_MIX_LOANWORDS)
-        before, after = rng.choice(CODE_MIX_FRAMES)
+        reading_template, target_template = rng.choice(CODE_MIX_TEMPLATES)
         ctx = rng.choice(CODE_MIX_CTX_POOL)
-        reading = f"{before}{kata}{after}"
-        target = f"{before}{ascii_word}{after}"
+        reading = hira_to_kata(reading_template.format(kata))
+        target = target_template.format(ascii_word)
         key = (reading, target, ctx)
         # Exhaust unique combinations first; beyond that, cycling is fine.
         if key in seen and attempts < max_attempts // 2:
@@ -537,7 +568,7 @@ def build_stage2_synthetic(
             if _check_no_overlap(reading, target, banned):
                 prompt = format_kotoha_prompt(
                     domain=rng.choice(("chat", "mail", "generic")),
-                    rag="", left_ctx=ctx, reading=reading,
+                    left_ctx=ctx, reading=hira_to_kata(reading),
                 )
                 records.append({
                     "stage": 2, "prompt": prompt, "completion": target,
@@ -551,12 +582,12 @@ def build_stage2_synthetic(
             name_kata, name_kanji, forms = entry
             reading, target = rng.choice(forms)
             use_rag = rng.random() < 0.5
-            rag = f"clipboard:{name_kanji}さんからの伝言" if use_rag else ""
+            rag = _format_rag_entry(name_kata, name_kanji) if use_rag else ""
             if _check_no_overlap(reading, target, banned):
                 prompt = format_kotoha_prompt(
                     domain="generic", rag=rag,
                     left_ctx=name_kanji if rng.random() < 0.7 else "",
-                    reading=reading,
+                    reading=hira_to_kata(reading),
                 )
                 emit(family, [{
                     "stage": 2, "prompt": prompt, "completion": target,
@@ -573,7 +604,7 @@ def build_stage2_synthetic(
                     prev_r, prev_t = rng.choice(REGISTER_POOL[domain])
                     ctx = prev_t
                 prompt = format_kotoha_prompt(
-                    domain=domain, rag="", left_ctx=ctx, reading=reading,
+                    domain=domain, left_ctx=ctx, reading=hira_to_kata(reading),
                 )
                 emit(family, [{
                     "stage": 2, "prompt": prompt, "completion": target,
@@ -582,11 +613,12 @@ def build_stage2_synthetic(
         # -- clipboard rag proper-noun injection.
         family = "rag"
         if len(out[family]) < quotas[family]:
-            rag, reading, target = rng.choice(RAG_PROPER_NOUN_POOL)
+            rag_reading, rag_surface, reading, target = rng.choice(RAG_PROPER_NOUN_POOL)
             if _check_no_overlap(reading, target, banned):
                 prompt = format_kotoha_prompt(
                     domain=rng.choice(("chat", "code", "mail")),
-                    rag=rag, left_ctx="", reading=reading,
+                    rag=_format_rag_entry(rag_reading, rag_surface),
+                    reading=hira_to_kata(reading),
                 )
                 emit(family, [{
                     "stage": 2, "prompt": prompt, "completion": target,
@@ -629,6 +661,7 @@ def build_stage3_records(
             continue
         if not _check_no_overlap(reading, rejected, banned):
             continue
+        reading = hira_to_kata(reading)
         domain = str(pair.get("domain") or "generic")
         left_ctx = trim_left_ctx_chars(
             str(pair.get("left_ctx") or ""),
@@ -798,15 +831,16 @@ if modal is not None:  # pragma: no cover - requires modal
         .apt_install("git", "cmake", "ninja-build", "build-essential", "curl")
         .pip_install(
             "torch>=2.5", "transformers>=4.55", "accelerate", "datasets",
-            "huggingface-hub", "sentencepiece", "protobuf", "gguf",
+            "huggingface-hub", "sentencepiece", "protobuf", "gguf", "httpx", "numpy",
         )
         .run_commands(
             f"git clone --depth 1 {LLAMA_CPP_GIT} {LLAMA_CPP_DIR}",
             "cmake -S /opt/llama.cpp -B /opt/llama.cpp/build "
-            "-DGGML_CUDA=OFF -DCMAKE_BUILD_TYPE=Release -G Ninja",
+            "-DGGML_CUDA=OFF -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release -G Ninja",
             'cmake --build /opt/llama.cpp/build --target llama-quantize '
             'llama-completion -j"$(nproc)"',
         )
+        .add_local_python_source(format_kotoha_prompt.__module__)
     )
     _app = modal.App("kotoha-lfm2-trainer", image=_image)
 
@@ -830,11 +864,14 @@ if modal is not None:  # pragma: no cover - requires modal
 # --------------------------------------------------------------------------
 
 SANITY_PROMPTS: list[str] = [
-    "<app:generic><ctx><in>ゆめをかなえる<out>",
-    "<app:chat><ctx>佳苗<in>かなえさんにれんらくする<out>",
-    "<app:generic><rag:clipboard:佳苗さんからの伝言><ctx><in>ゆめをかなえる<out>",
-    "<app:code><ctx><in>ギットでコミットする<out>",
-    "<app:mail><ctx><in>よろしくおねがいします<out>",
+    format_kotoha_prompt(domain=domain, rag=rag, left_ctx=ctx, reading=hira_to_kata(reading))
+    for domain, rag, ctx, reading in (
+        ("generic", "", "", "ゆめをかなえる"),
+        ("chat", "", "佳苗", "かなえさんにれんらくする"),
+        ("generic", _format_rag_entry("カナエ", "佳苗"), "", "ゆめをかなえる"),
+        ("code", "", "", "ギットでコミットする"),
+        ("mail", "", "", "よろしくおねがいします"),
+    )
 ]
 
 
@@ -853,7 +890,7 @@ def _balanced_ctx_rows(row_iter: Iterable[dict[str, Any]]) -> Iterator[dict[str,
     no_ctx: deque[dict[str, Any]] = deque()
     turn = 0
     for row in row_iter:
-        if (row.get("left_context") or "").strip():
+        if str(row.get("left_context") or "").strip():
             with_ctx.append(row)
         else:
             no_ctx.append(row)
@@ -872,12 +909,17 @@ def _balanced_ctx_rows(row_iter: Iterable[dict[str, Any]]) -> Iterator[dict[str,
 
 
 def _iter_hf_stream_rows(file_name: str) -> Iterator[dict[str, Any]]:
-    """Stream one zenz-v2.5-dataset split without downloading it fully."""
-    from datasets import load_dataset
+    """Stream the raw JSONL without inferring a shared schema across rows."""
+    import httpx
 
     url = HF_RESOLVE_URL.format(repo=DATASET_REPO, file=file_name)
-    ds = load_dataset("json", data_files=url, streaming=True, split="train")
-    yield from ds
+    with httpx.stream("GET", url, follow_redirects=True, timeout=60.0) as response:
+        response.raise_for_status()
+        for line in response.iter_lines():
+            if line.strip():
+                row = json.loads(line)
+                if isinstance(row, dict):
+                    yield row
 
 
 def _row_to_sft_record(
@@ -895,6 +937,7 @@ def _row_to_sft_record(
         return None
     if is_contaminated(reading, target, banned):
         return None
+    reading = hira_to_kata(reading)
     overhead = len(f"<app:generic><ctx><in>{reading}<out>")
     left_ctx = trim_left_ctx_chars(
         left_ctx, budget_tokens=budget_tokens, overhead_tokens=overhead,
@@ -999,6 +1042,7 @@ def _collate_sft(
     examples: list[dict[str, list[int]]],
     pad_id: int,
     torch: Any,
+    device: Any,
 ) -> dict[str, Any]:
     max_len = max(len(ex["input_ids"]) for ex in examples)
     input_ids = torch.full((len(examples), max_len), pad_id, dtype=torch.long)
@@ -1009,7 +1053,11 @@ def _collate_sft(
         input_ids[i, :length] = torch.tensor(example["input_ids"], dtype=torch.long)
         labels[i, :length] = torch.tensor(example["labels"], dtype=torch.long)
         attention[i, :length] = 1
-    return {"input_ids": input_ids, "labels": labels, "attention_mask": attention}
+    return {
+        "input_ids": input_ids.to(device),
+        "labels": labels.to(device),
+        "attention_mask": attention.to(device),
+    }
 
 
 def _train_sft_stage(
@@ -1048,6 +1096,7 @@ def _train_sft_stage(
     pad_id = tokenizer.pad_token_id
     if pad_id is None:
         pad_id = tokenizer.eos_token_id
+    device = next(model.parameters()).device
     started = time.time()
     step = 0
     loss_sum = 0.0
@@ -1058,8 +1107,8 @@ def _train_sft_stage(
             encode_sft_example(tokenizer, records[j]["prompt"], records[j]["completion"])
             for j in micro
         ]
-        batch = _collate_sft(examples, pad_id, torch)
-        loss = model(**batch).loss
+        batch = _collate_sft(examples, pad_id, torch, device)
+        loss = model(**batch, use_cache=False).loss
         (loss / grad_accum).backward()
         loss_sum += float(loss.detach())
         if (index + 1) % grad_accum == 0 or index + 1 == len(micro_batches):
@@ -1081,26 +1130,26 @@ def _train_sft_stage(
     }
 
 
-def _completion_seq_logprob(
+def _mean_completion_logprobs(
     model: Any,
-    tokenizer: Any,
-    prompt: str,
-    completion: str,
+    examples: list[dict[str, list[int]]],
+    pad_id: int,
     torch: Any,
-) -> tuple[Any, int]:
-    """Differentiable summed log-prob of ``completion`` after ``prompt``."""
+    device: Any,
+) -> Any:
+    """One length-normalized log-probability per completion, including EOS."""
     import torch.nn.functional as F
 
-    prompt_ids = list(tokenizer(prompt, add_special_tokens=True)["input_ids"])
-    completion_ids = list(tokenizer(completion, add_special_tokens=False)["input_ids"])
-    completion_ids = completion_ids + [int(tokenizer.eos_token_id)]
-    ids = torch.tensor([prompt_ids + completion_ids], device="cuda")
-    logits = model(input_ids=ids).logits[0]
-    log_probs = F.log_softmax(logits[:-1].float(), dim=-1)
-    first = len(prompt_ids) - 1
-    picked = log_probs[first: first + len(completion_ids)]
-    targets = ids[0, len(prompt_ids): len(prompt_ids) + len(completion_ids)]
-    return picked.gather(-1, targets.unsqueeze(-1)).squeeze(-1).sum(), len(completion_ids)
+    batch = _collate_sft(examples, pad_id, torch, device)
+    labels = batch.pop("labels")[:, 1:]
+    logits = model(**batch, use_cache=False).logits[:, :-1]
+    completion_mask = labels != -100
+    # Select completion positions before expanding the vocabulary logits to FP32.
+    token_losses = F.cross_entropy(
+        logits[completion_mask].float(), labels[completion_mask], reduction="none",
+    )
+    losses = token_losses.new_zeros(labels.shape).masked_scatter(completion_mask, token_losses)
+    return -losses.sum(dim=1) / completion_mask.sum(dim=1)
 
 
 def _train_simpo_stage(
@@ -1137,29 +1186,30 @@ def _train_simpo_stage(
     scheduler = LambdaLR(
         optimizer, cosine_lr_lambda(lr_start, lr_end, total_steps, warmup_steps),
     )
+    pad_id = tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = tokenizer.eos_token_id
+    device = next(model.parameters()).device
     started = time.time()
     step = 0
     loss_sum = 0.0
     optimizer.zero_grad(set_to_none=True)
     for index, micro in enumerate(micro_batches):
         _ensure_budget(deadline, f"stage3 step {step + 1}/{total_steps}")
-        loss = None
-        for record in micro:
-            chosen_lp, chosen_len = _completion_seq_logprob(
-                model, tokenizer, record["prompt"], record["chosen"], torch,
-            )
-            rejected_lp, rejected_len = _completion_seq_logprob(
-                model, tokenizer, record["prompt"], record["rejected"], torch,
-            )
-            chosen_score = beta * chosen_lp / chosen_len
-            rejected_score = beta * rejected_lp / rejected_len
-            simpo = -F.logsigmoid(chosen_score - rejected_score - gamma)
-            nll_chosen = -(chosen_lp / chosen_len)
-            pair_loss = simpo + sft_anchor * nll_chosen
-            loss = pair_loss if loss is None else loss + pair_loss
-        loss = loss / grad_accum
-        loss.backward()
-        loss_sum += float(loss.detach()) * grad_accum
+        chosen_examples = [
+            encode_sft_example(tokenizer, record["prompt"], record["chosen"])
+            for record in micro
+        ]
+        rejected_examples = [
+            encode_sft_example(tokenizer, record["prompt"], record["rejected"])
+            for record in micro
+        ]
+        chosen_lp = _mean_completion_logprobs(model, chosen_examples, pad_id, torch, device)
+        rejected_lp = _mean_completion_logprobs(model, rejected_examples, pad_id, torch, device)
+        simpo = -F.logsigmoid(beta * (chosen_lp - rejected_lp) - gamma)
+        loss = (simpo - sft_anchor * chosen_lp).sum()
+        (loss / grad_accum).backward()
+        loss_sum += float(loss.detach())
         if (index + 1) % grad_accum == 0 or index + 1 == len(micro_batches):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -1419,11 +1469,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    chunks = train_and_export.remote_gen(
-        args.preset, list(banned), stage3_pairs, tag,
-        budget_seconds=int(preset["timeout"]),
-    )
-    result = consume_artifact_stream(chunks, args.out_dir, tag)
+    with _app.run():
+        chunks = train_and_export.remote_gen(
+            args.preset, list(banned), stage3_pairs, tag,
+            budget_seconds=int(preset["timeout"]),
+        )
+        result = consume_artifact_stream(chunks, args.out_dir, tag)
     print(json.dumps({
         "written": result["files"],
         "metrics": result["metrics_path"],

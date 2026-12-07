@@ -1,8 +1,7 @@
 """Unit tests for the Modal 3-stage trainer and the Mozc hard-negative harvester.
 
-Everything here is pure-python / stdlib-only and runs without torch, without
-``modal``, and without network access (the real kotoha-cli integration test
-skips itself when the binary or dictionary is absent).
+The suite runs offline without Modal. The SimPO numerical test requires
+PyTorch and the converter integration test requires kotoha-cli and a dictionary.
 """
 
 from __future__ import annotations
@@ -12,8 +11,12 @@ import hashlib
 import json
 import os
 import re
+import time
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from train import harvest_hard_negatives as harvest
@@ -148,6 +151,10 @@ class TestContaminationFilter:
         noisy = " ﾖｸﾊﾅｽｷｶｲｶﾞﾅｶｯﾀ "
         assert mt.is_contaminated(noisy, "無関係", banned)
 
+    @pytest.mark.parametrize("banned_reading, reading", [("ヨミ", "よみ"), ("よみ", "ヨミ")])
+    def test_filter_matches_kana_scripts(self, banned_reading, reading):
+        assert mt.is_contaminated(reading, "無関係", frozenset({banned_reading}))
+
     def test_real_kotoha_hard_fully_rejected(self):
         banned = mt.build_contamination_set(ajimee_path=None, hard_path=None)
         items = json.loads(HARD_SUITE.read_text(encoding="utf-8"))
@@ -181,6 +188,7 @@ class TestContaminationFilter:
         for family, records in stage2.items():
             for record in records:
                 parsed = parse_kotoha_prompt(record["prompt"])
+                assert re.fullmatch(r"[\u30a0-\u30ff、！]+", parsed.reading)
                 assert not mt.is_contaminated(parsed.reading, record["completion"], banned)
 
     def test_stage2_families_balanced(self):
@@ -191,28 +199,43 @@ class TestContaminationFilter:
             assert abs(len(records) - per_family) <= per_family * 0.25, family
         assert set(stage2) == {"retention", "interference", "register", "rag"}
 
+    def test_stage2_corrected_reading_target_pairs(self):
+        stage2 = mt.build_stage2_synthetic(400, seed=3, banned=frozenset())
+        for family, reading, target in (
+            ("retention", "サンニハイシャヲタノム", "さんに配車を頼む"),
+            ("interference", "ブヒンヲセイサンスル", "部品を生産する"),
+            ("interference", "ケイヤクノカンリョウ", "契約の完了"),
+        ):
+            assert any(
+                record["completion"].endswith(target)
+                and parse_kotoha_prompt(record["prompt"]).reading.endswith(reading)
+                for record in stage2[family]
+            )
+
     def test_code_mix_records(self):
         records = mt.build_code_mix_records(50, seed=5, banned=frozenset())
         assert len(records) == 50
         for record in records:
-            assert "code" in record["prompt"][:12]
-            assert record["completion"] != record["prompt"]
+            prompt = parse_kotoha_prompt(record["prompt"])
+            assert prompt.domain == "code"
+            assert re.fullmatch(r"[\u30a0-\u30ff]+", prompt.reading)
+            assert re.search(r"[A-Za-z]", record["completion"])
 
 
 # --------------------------------------------------------------------------
-# Rule 3: byte-exact Kotoha v1 parity with dataset_builder (Rust parity)
+# Rule 3: Kotoha v1 prompt layout and trainer reading conventions
 # --------------------------------------------------------------------------
 
 
 class TestKotohaV1Parity:
     @pytest.mark.parametrize("domain", ["generic", "code", "chat", "mail"])
-    @pytest.mark.parametrize("rag", ["", "clipboard:佳苗さんから"])
+    @pytest.mark.parametrize("rag", ["", "なかの=中野; かなえ=佳苗"])
     @pytest.mark.parametrize("left_ctx", ["", "前の文です", "一行目\n二行目"])
     @pytest.mark.parametrize("target", ["", "夢を叶える"])
     def test_format_parity_with_dataset_builder(self, domain, rag, left_ctx, target):
         kwargs = dict(
             domain=domain, rag=rag, left_ctx=left_ctx,
-            reading="ゆめをかなえる", target=target,
+            reading="ユメヲカナエル", target=target,
         )
         assert mt.format_kotoha_prompt(**kwargs) == format_kotoha_prompt(**kwargs)
         prompt = mt.format_kotoha_prompt(**{**kwargs, "target": ""})
@@ -220,14 +243,77 @@ class TestKotohaV1Parity:
         assert parsed.domain == domain
         assert parsed.rag == rag
         assert parsed.left_ctx == left_ctx
-        assert parsed.reading == "ゆめをかなえる"
+        assert parsed.reading == "ユメヲカナエル"
         assert parsed.target == ""
         assert parsed.format() == prompt
 
     def test_rag_omitted_when_empty(self):
-        prompt = mt.format_kotoha_prompt(reading="よみ", target="読み")
-        assert prompt == "<app:generic><ctx><in>よみ<out>読み"
+        prompt = mt.format_kotoha_prompt(reading="ヨミ", target="読み")
+        assert prompt == "<app:generic><ctx><in>ヨミ<out>読み"
         assert "<rag:" not in prompt
+
+    def test_hira_to_kata(self):
+        assert mt.hira_to_kata("ぁゔゖー、ABC123カナ") == "ァヴヶー、ABC123カナ"
+
+    def test_synthetic_rag_uses_hiragana_keys_and_verbatim_surfaces(self):
+        stage2 = mt.build_stage2_synthetic(400, seed=3, banned=frozenset())
+        for family in ("interference", "rag"):
+            prompts = [parse_kotoha_prompt(record["prompt"]) for record in stage2[family]]
+            rag_entries = [prompt.rag for prompt in prompts if prompt.rag]
+            assert rag_entries
+            for entry in rag_entries:
+                key, surface = entry.split("=", 1)
+                assert re.fullmatch(r"[ぁ-ゖー]+", key)
+                assert surface
+            if family == "rag":
+                assert "かるて=KARTE" in rag_entries
+
+    def test_stage3_normalizes_harvested_readings(self):
+        pairs = [
+            {"reading": reading, "chosen": "Gitで作業", "rejected": "ギットで作業",
+             "left_ctx": "次はこのブランチで", "domain": "code"}
+            for reading in ["ぎっとでさぎょう", "ギットデサギョウ"]
+        ]
+        records = mt.build_stage3_records(pairs, frozenset())
+        assert len(records) == 2
+        for record in records:
+            assert record["reading"] == "ギットデサギョウ"
+            assert record["prompt"] == "<app:code><ctx>次はこのブランチで<in>ギットデサギョウ<out>"
+
+    def test_sanity_prompts_use_katakana_and_cli_rag_format(self):
+        prompts = [parse_kotoha_prompt(prompt) for prompt in mt.SANITY_PROMPTS]
+        assert all(re.fullmatch(r"[\u30a0-\u30ff]+", prompt.reading) for prompt in prompts)
+        assert [prompt.rag for prompt in prompts if prompt.rag] == ["かなえ=佳苗"]
+
+
+def test_stage1_streams_both_raw_jsonl_files(monkeypatch):
+    requested = []
+    rows = [
+        {"input": "よみ", "output": "読み", "left_context": None},
+        {"input": "ヨム", "output": "読む", "left_context": "図書館で"},
+    ]
+    payload = "\n" + "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+
+    def respond(request):
+        if request.url.host == "huggingface.co":
+            requested.append(str(request.url))
+            return httpx.Response(302, headers={"Location": "https://dataset.example/raw"})
+        return httpx.Response(200, text=payload)
+
+    preset = dict(mt.PRESETS["smoke"], stage1_streamed=4, stage1_corpus_mix=0.5)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(httpx, "stream", client.stream)
+        records, info = mt._collect_stage1_records(preset, frozenset(), seed=5)
+
+    assert requested == [
+        mt.HF_RESOLVE_URL.format(repo=mt.DATASET_REPO, file=name)
+        for name in (mt.CORPUS_FILE, mt.WIKI_FILE)
+    ]
+    assert [record["prompt"] for record in records] == [
+        "<app:generic><ctx><in>ヨミ<out>",
+        "<app:generic><ctx>図書館で<in>ヨム<out>",
+    ] * 2
+    assert info["metrics"]["streamed"] == 4
 
 
 # --------------------------------------------------------------------------
@@ -290,6 +376,40 @@ class TestChunkedTransfer:
         assert mt.CHUNK_SIZE == 16 * 1024 * 1024
         assert 8 * 1024 * 1024 <= mt.CHUNK_SIZE <= 16 * 1024 * 1024
 
+    def test_main_consumes_remote_generator_inside_app_run(
+        self, monkeypatch, tmp_path, bench_fixtures,
+    ):
+        ajimee, hard = bench_fixtures
+        negatives = tmp_path / "negatives.jsonl"
+        negatives.write_text(
+            '{"reading":"かなえ","chosen":"佳苗","rejected":"叶え"}\n', encoding="utf-8",
+        )
+        events = []
+
+        @contextmanager
+        def run():
+            events.append("started")
+            yield
+            events.append("stopped")
+
+        def remote_gen(preset, banned, pairs, tag, *, budget_seconds):
+            assert events == ["started"]
+            assert preset == tag == "smoke"
+            assert banned and len(pairs) == 1
+            assert budget_seconds == mt.PRESETS["smoke"]["timeout"]
+            events.append("streamed")
+            yield from self._make_stream({"q4": b"Q4", "q8": b"Q8"}, tag)
+
+        monkeypatch.setattr(mt, "modal", object())
+        monkeypatch.setattr(mt, "_app", SimpleNamespace(run=run), raising=False)
+        monkeypatch.setattr(mt, "train_and_export", SimpleNamespace(remote_gen=remote_gen), raising=False)
+        assert mt.main([
+            "--preset", "smoke", "--hard-negatives", str(negatives), "--out-dir", str(tmp_path),
+            "--ajimee-path", str(ajimee), "--hard-path", str(hard),
+        ]) == 0
+        assert events == ["started", "streamed", "stopped"]
+        assert (tmp_path / "kotoha-lfm2-350m-smoke-Q8_0.gguf").read_bytes() == b"Q8"
+
 
 # --------------------------------------------------------------------------
 # Rule 4: LFM2 tokenization contract
@@ -300,6 +420,7 @@ class FakeTokenizer:
     """1 token/char; add_special_tokens=True prepends BOS=1; eos=2."""
 
     eos_token_id = 2
+    pad_token_id = None
 
     def __call__(self, text: str, add_special_tokens: bool = True) -> dict[str, list[int]]:
         ids = [ord(c) for c in text]
@@ -337,6 +458,65 @@ class TestTokenizationContract:
     def test_cosine_schedule_rejects_zero_steps(self):
         with pytest.raises(ValueError):
             mt.cosine_lr_lambda(1e-4, 1e-5, total_steps=0, warmup_steps=3)
+
+
+def test_simpo_batches_match_per_sequence_loss():
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(3)
+
+    class TinyCausalLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(128, 4)
+            self.head = torch.nn.Linear(4, 128)
+            self.masks = []
+
+        def forward(self, *, input_ids, attention_mask, use_cache):
+            assert use_cache is False
+            self.masks.append(attention_mask.tolist())
+            hidden = self.embed(input_ids) * attention_mask.unsqueeze(-1)
+            return SimpleNamespace(logits=self.head(hidden.cumsum(dim=1)))
+
+    model = TinyCausalLM()
+    tokenizer = FakeTokenizer()
+    records = [
+        {"prompt": "ab", "chosen": "x", "rejected": "xx"},
+        {"prompt": "a", "chosen": "yyy", "rejected": "y"},
+        {"prompt": "abc", "chosen": "z", "rejected": "zzz"},
+    ]
+
+    def sequential_mean(prompt, completion):
+        prompt_ids = tokenizer(prompt)["input_ids"]
+        completion_ids = tokenizer(completion, add_special_tokens=False)["input_ids"] + [2]
+        ids = torch.tensor([prompt_ids + completion_ids])
+        logits = model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False).logits
+        token_logprobs = logits[0, len(prompt_ids) - 1:-1].log_softmax(dim=-1)
+        return token_logprobs.gather(1, torch.tensor(completion_ids).unsqueeze(1)).mean()
+
+    beta, gamma, anchor = 2.0, 0.5, 0.15
+    with torch.no_grad():
+        expected_loss = sum(
+            -torch.nn.functional.logsigmoid(beta * chosen - beta * rejected - gamma)
+            - anchor * chosen
+            for chosen, rejected in (
+                (sequential_mean(row["prompt"], row["chosen"]),
+                 sequential_mean(row["prompt"], row["rejected"]))
+                for row in records
+            )
+        )
+    model.masks.clear()
+    old_weights = model.head.weight.detach().clone()
+    stats = mt._train_simpo_stage(
+        model, tokenizer, records, lr_start=1e-3, lr_end=1e-4,
+        batch_size=2, grad_accum=2, warmup_ratio=0.03, deadline=time.time() + 60,
+        beta=beta, gamma=gamma, sft_anchor=anchor, torch=torch,
+    )
+    assert stats["steps"] == 1
+    assert stats["final_loss"] == pytest.approx(expected_loss.item(), rel=1e-6)
+    assert [len(batch) for batch in model.masks] == [2, 2, 1, 1]
+    assert model.masks[0] == [[1, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 1]]
+    assert model.masks[1] == [[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]]
+    assert not torch.equal(model.head.weight, old_weights)
 
 
 # --------------------------------------------------------------------------
