@@ -2,6 +2,7 @@ use crate::DictError;
 
 #[derive(Debug, Clone)]
 pub(crate) enum PosPattern {
+    RequireFieldBoundary(Box<PosPattern>),
     Seq(Vec<PosPattern>),
     Alt(Vec<PosPattern>),
     Literal(char),
@@ -22,7 +23,11 @@ impl PosPattern {
                 "unmatched ')' in POS pattern {pattern:?}"
             )));
         }
-        Ok(parsed)
+        if pattern == "*" || pattern.ends_with(',') {
+            Ok(parsed)
+        } else {
+            Ok(PosPattern::RequireFieldBoundary(Box::new(parsed)))
+        }
     }
 
     pub(crate) fn matches(&self, feature: &str) -> bool {
@@ -32,6 +37,11 @@ impl PosPattern {
 
     fn endpoints(&self, chars: &[char], pos: usize) -> Vec<usize> {
         match self {
+            Self::RequireFieldBoundary(pattern) => pattern
+                .endpoints(chars, pos)
+                .into_iter()
+                .filter(|end| *end == chars.len() || chars[*end] == ',')
+                .collect(),
             Self::Seq(items) => {
                 let mut positions = vec![pos];
                 for item in items {
@@ -166,7 +176,18 @@ mod tests {
             "助詞,格助詞,引用,*,*,*,と"
         ));
         assert!(is_match("(形容詞,自立|連体詞),", "連体詞,*,*,*,*,*,*"));
-        assert!(is_match("名詞,接尾", "名詞,接尾可能,人名,*,*,*,*"));
+        assert!(!is_match("名詞,接尾", "名詞,接尾可能,人名,*,*,*,*"));
+    }
+
+    #[test]
+    fn matches_end_at_field_boundaries_unless_pattern_ends_with_comma() {
+        assert!(!is_match(
+            "副詞,一般,*,*,*,*,さら",
+            "副詞,一般,*,*,*,*,さらに"
+        ));
+        assert!(is_match("副詞,一般,*,*,*,*,さら", "副詞,一般,*,*,*,*,さら"));
+        assert!(is_match("名詞,接尾,", "名詞,接尾,一般,*,*,*,*"));
+        assert!(is_match("名詞,接尾", "名詞,接尾,一般,*,*,*,*"));
     }
 
     #[test]

@@ -376,6 +376,13 @@ impl InMemoryDictionary {
 mod tests {
     use super::*;
 
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn compiled_dict_is_send_and_sync() {
+        assert_send_sync::<CompiledDict>();
+    }
+
     #[test]
     fn in_memory_lookups_match_reading() {
         let mut dictionary = InMemoryDictionary::default();

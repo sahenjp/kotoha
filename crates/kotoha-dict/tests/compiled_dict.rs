@@ -94,6 +94,18 @@ fn connection_boundary_and_segmenter_use_row_major_pos_indexes() {
 }
 
 #[test]
+fn non_utf8_surface_blob_is_rejected_at_open() {
+    let mut bytes = fixture_bytes(&fixture_entries());
+    let surface = "今日".as_bytes();
+    let position = bytes
+        .windows(surface.len())
+        .position(|window| window == surface)
+        .expect("fixture contains a surface blob");
+    bytes[position + 1] = 0xff;
+    assert!(CompiledDict::from_bytes(bytes).is_err());
+}
+
+#[test]
 fn corrupted_truncated_and_mutated_headers_are_rejected_without_panics() {
     let bytes = fixture_bytes(&fixture_entries());
     for len in 0..bytes.len().min(512) {
