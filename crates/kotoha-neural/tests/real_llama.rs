@@ -227,10 +227,15 @@ fn real_llama_converts_and_rescores_kotoha_prompts_with_lfm2_hybrid_memory() {
     let model = std::env::var_os("KOTOHA_TEST_LFM2")
         .map(PathBuf::from)
         .or_else(|| {
-            let models = dict.with_file_name("models");
-            let name = "LFM2-350M-Q4_K_M.gguf";
-            [models.join(name), models.join("gguf").join(name)]
-                .into_iter()
+            let repo_models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/models");
+            let model_names = [
+                "kotoha-lfm2-350m-v1-Q4_K_M.gguf",
+                "LFM2-350M-Q4_K_M.gguf",
+                "gguf/LFM2-350M-Q4_K_M.gguf",
+            ];
+            [repo_models, dict.with_file_name("models")]
+                .iter()
+                .flat_map(|models| model_names.map(|name| models.join(name)))
                 .find(|model| model.is_file())
         });
     let Some(model) = model.filter(|model| model.is_file() && dict.is_file()) else {
@@ -242,7 +247,8 @@ fn real_llama_converts_and_rescores_kotoha_prompts_with_lfm2_hybrid_memory() {
 
     let format = PromptFormat::detect_from_path(&model);
     assert_eq!(format, PromptFormat::KotohaV1);
-    let mut engine = LlamaEngine::new(engine_config(model)).expect("open LFM2 model");
+    let config = engine_config(model);
+    let mut engine = LlamaEngine::new(config.clone()).expect("open LFM2 model");
     let dict = CompiledDict::open(&dict).expect("open compiled dictionary");
     let lexicon = CompiledDictLexicon(&dict);
     let input = PromptInput::new("きょうはいいてんきです", "昨日は雨だった。")
@@ -270,11 +276,11 @@ fn real_llama_converts_and_rescores_kotoha_prompts_with_lfm2_hybrid_memory() {
             stops.push(*token);
         }
     }
-    let greedy = engine
+    let greedy_tokens = engine
         .generate_greedy(&tokens, completion_budget(input.reading), &stops)
         .expect("Kotoha greedy generation");
     let greedy = engine
-        .detokenize(&greedy)
+        .detokenize(&greedy_tokens)
         .expect("detokenize greedy output");
     let end = format
         .stop_strings()
@@ -303,23 +309,66 @@ fn real_llama_converts_and_rescores_kotoha_prompts_with_lfm2_hybrid_memory() {
         .expect("speculative Kotoha conversion");
     assert!(conversion.verify_calls > 0);
     assert_eq!(conversion.surface, greedy[..end]);
+    drop(engine);
 
+    let mut engine = LlamaEngine::new(config.clone()).expect("open LFM2 rescore model");
     let mut rescorer = LatticeRescorer::new(&mut engine, &lexicon, format);
     let result = rescorer
-        .rescore_with_metadata(input, format, 3, &options)
-        .expect("rescore three candidates with LFM2");
-    assert_eq!(result.candidates.len(), 3);
-    assert!(
-        result
-            .candidates
-            .iter()
-            .all(|candidate| candidate.neural_logprob.is_finite())
-    );
+        .rescore_with_metadata(input, format, 12, &options)
+        .expect("rescore top 12 candidates with LFM2");
+    let hits = engine.prompt_snapshot_hits();
+    assert!(hits > 0, "LFM2 rescoring must restore prompt snapshots");
     assert!(
         result
             .candidates
             .iter()
             .any(|candidate| candidate.surface == "今日も快晴です"
                 && candidate.lattice_cost == -2500)
+    );
+
+    let mut oversized = vec![tokens[0]; 4096];
+    oversized[1] = i32::from(tokens[1] == 0);
+    assert!(matches!(
+        engine.verify_draft(&oversized, &[], &[]),
+        Err(NeuralError::Shim(-24))
+    ));
+    assert!(matches!(
+        engine.score_candidate(&oversized, &[]),
+        Err(NeuralError::Shim(-24))
+    ));
+    assert!(matches!(
+        engine.generate_greedy(&oversized, 1, &[]),
+        Err(NeuralError::Shim(-24))
+    ));
+    let verified = engine
+        .verify_draft(&tokens, &greedy_tokens, &stops)
+        .expect("verify draft with restored snapshot after oversized inputs");
+    assert!(verified.matched_all);
+    assert_eq!(verified.cached_prefix_tokens as usize, tokens.len() - 1);
+    assert_eq!(verified.evaluated_tokens as usize, greedy_tokens.len() + 1);
+    assert_eq!(engine.prompt_snapshot_hits(), hits + 1);
+    drop(engine);
+
+    let mut max_logprob_delta = 0.0_f32;
+    for candidate in &result.candidates {
+        let mut cold = LlamaEngine::new(config.clone()).expect("open cold LFM2 model");
+        let candidate_tokens = cold
+            .tokenize_with_options(&candidate.surface, false, true)
+            .expect("tokenize lattice candidate");
+        let cold_logprob = cold
+            .score_candidate(&tokens, &candidate_tokens)
+            .expect("score lattice candidate without a cache");
+        let delta = (candidate.neural_logprob - cold_logprob).abs();
+        assert!(
+            delta <= 1e-3,
+            "LFM2 logprob delta for {:?}: {delta}",
+            candidate.surface
+        );
+        max_logprob_delta = max_logprob_delta.max(delta);
+    }
+    println!(
+        "BENCH LFM2 rescore_top12_ms={:.3} candidates={} snapshot_hits={hits} max_logprob_delta={max_logprob_delta:.9}",
+        result.latency.as_secs_f64() * 1000.0,
+        result.candidates.len(),
     );
 }

@@ -46,6 +46,7 @@ unsafe extern "C" {
     ) -> i32;
     pub fn kotoha_llama_eos_token(ctx: *mut c_void) -> i32;
     pub fn kotoha_llama_vocab_size(ctx: *mut c_void) -> i32;
+    pub fn kotoha_llama_prompt_snapshot_hits(ctx: *const c_void) -> u64;
 
     pub fn kotoha_llama_verify_draft(
         ctx: *mut c_void,

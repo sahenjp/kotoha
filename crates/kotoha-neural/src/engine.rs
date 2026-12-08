@@ -110,6 +110,11 @@ impl LlamaEngine {
         }
     }
 
+    /// Number of successful prompt-prefix snapshot restores since the engine opened.
+    pub fn prompt_snapshot_hits(&self) -> u64 {
+        unsafe { ffi::kotoha_llama_prompt_snapshot_hits(self.handle) }
+    }
+
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
         self.tokenize_with_options(text, self.config.add_special, self.config.parse_special)
     }

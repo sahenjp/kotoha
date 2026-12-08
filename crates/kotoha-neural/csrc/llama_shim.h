@@ -49,6 +49,7 @@ int32_t kotoha_llama_token_piece(
     int32_t max_buf);
 int32_t kotoha_llama_eos_token(KotohaLlama *ctx);
 int32_t kotoha_llama_vocab_size(KotohaLlama *ctx);
+uint64_t kotoha_llama_prompt_snapshot_hits(const KotohaLlama *ctx);
 
 int32_t kotoha_llama_verify_draft(
     KotohaLlama *ctx,
