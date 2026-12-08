@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use kotoha_core::{ConvertOptions, DynamicEntry, HistoryBoosts, kata_to_hira};
+use kotoha_core::{ConvertOptions, DynamicEntry, HistoryBoosts, MemoryLexicon, kata_to_hira};
 use kotoha_dict::CompiledDict;
 use kotoha_neural::speculative::completion_budget;
 use kotoha_neural::{
-    CompiledDictLexicon, LatticeRescorer, LlamaEngine, LlamaEngineConfig, NeuralError,
-    PromptFormat, PromptInput, SpeculativeConverter,
+    CompiledDictLexicon, HybridConverter, LatticeRescorer, LlamaEngine, LlamaEngineConfig,
+    NeuralError, PromptFormat, PromptInput, SpeculativeConverter,
 };
 
 const MAX_ROUNDS: usize = 4;
@@ -33,7 +33,10 @@ fn engine_config(model: PathBuf) -> LlamaEngineConfig {
     LlamaEngineConfig {
         model_path: model,
         n_ctx: 2048,
-        n_gpu_layers: 99,
+        n_gpu_layers: std::env::var("KOTOHA_TEST_NGL")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
         n_threads: 4,
         add_special: false,
         parse_special: true,
@@ -166,6 +169,112 @@ fn real_llama_speculative_rescorer_and_cache() {
         ajimee.surface
     );
     assert!(!ajimee.surface.is_empty());
+}
+
+#[test]
+fn real_llama_hybrid_fast_path_and_ambiguous_rescore() {
+    let model = model_path();
+    if !model.is_file() {
+        eprintln!("SKIP real_llama_hybrid_fast_path_and_ambiguous_rescore: missing model");
+        return;
+    }
+    let reading = "きょうはいいてんきです";
+    let correct = "今日はいい天気です";
+    let wrong = "今日はいい天気だ";
+
+    let mut fast_lexicon = MemoryLexicon::new();
+    fast_lexicon.insert(reading, correct, 1, 1, 100);
+    let mut engine = LlamaEngine::new(engine_config(model.clone())).expect("open llama model");
+    let fast = HybridConverter::new(&mut engine, &fast_lexicon, PromptFormat::ZenzV3)
+        .convert(reading, "", 4)
+        .expect("fast-path hybrid conversion");
+    assert_eq!(fast.surface, correct);
+    assert!(
+        fast.fast_path,
+        "neural argmax should accept the lattice draft in one pass: {:?}",
+        fast.verified
+    );
+    assert!(fast.rescored.is_none());
+    assert!(fast
+        .verified
+        .is_some_and(|verified| verified.matched_all && verified.eos_after_draft));
+
+    let mut ambiguous_lexicon = MemoryLexicon::new();
+    ambiguous_lexicon.insert(reading, wrong, 1, 1, 100);
+    ambiguous_lexicon.insert(reading, correct, 1, 1, 200);
+    let mut engine = LlamaEngine::new(engine_config(model.clone())).expect("open llama model");
+    let ambiguous = HybridConverter::new(&mut engine, &ambiguous_lexicon, PromptFormat::ZenzV3)
+        .convert(reading, "", 2)
+        .expect("ambiguous hybrid conversion");
+    assert!(!ambiguous.fast_path);
+    assert_eq!(ambiguous.surface, correct);
+    let rescored = ambiguous.rescored.expect("ambiguous path rescored lattice");
+    assert!(
+        rescored.shared_prefix_tokens > 0,
+        "wrong/correct candidates should share a token prefix"
+    );
+    assert!(rescored
+        .candidates
+        .iter()
+        .all(|candidate| candidate.neural_logprob.is_finite()));
+}
+
+#[test]
+fn real_llama_lcp_suffix_scoring_preserves_relative_differences() {
+    let model = model_path();
+    if !model.is_file() {
+        eprintln!(
+            "SKIP real_llama_lcp_suffix_scoring_preserves_relative_differences: missing model"
+        );
+        return;
+    }
+    let mut engine = LlamaEngine::new(engine_config(model.clone())).expect("open llama model");
+    let prompt = PromptFormat::ZenzV3.render(PromptInput::new("きょうはいいてんきです", ""));
+    let prompt_tokens = engine.tokenize(&prompt).expect("tokenize prompt");
+    let tokens = engine
+        .tokenize_with_options("今日はいい天気です", false, true)
+        .expect("tokenize candidate material");
+    assert!(tokens.len() >= 3, "need shared and divergent tokens");
+    let split = tokens.len() - 2;
+    let shared = &tokens[..split];
+    let cand_a = tokens.clone();
+    let mut cand_b = shared.to_vec();
+    cand_b.push(tokens[tokens.len() - 1]);
+
+    let fresh_score = |prompt: &[i32], candidate: &[i32]| {
+        let mut fresh = LlamaEngine::new(engine_config(model.clone())).expect("open fresh model");
+        fresh.score_candidate(prompt, candidate).expect("fresh score")
+    };
+    let full_a = fresh_score(&prompt_tokens, &cand_a);
+    let full_b = fresh_score(&prompt_tokens, &cand_b);
+    let mut extended_prompt = prompt_tokens.clone();
+    extended_prompt.extend_from_slice(shared);
+    let suffix_a = fresh_score(&extended_prompt, &cand_a[shared.len()..]);
+    let suffix_b = fresh_score(&extended_prompt, &cand_b[shared.len()..]);
+
+    let full_difference = full_a - full_b;
+    let suffix_difference = suffix_a - suffix_b;
+    assert!(
+        (full_difference - suffix_difference).abs() < 2e-4,
+        "LCP suffix scoring must preserve score differences: full={full_difference} suffix={suffix_difference}"
+    );
+    let omitted_a = full_a - suffix_a;
+    let omitted_b = full_b - suffix_b;
+    assert!(
+        (omitted_a - omitted_b).abs() < 2e-4,
+        "omitted LCP logprob must be a constant offset: A={omitted_a} B={omitted_b}"
+    );
+
+    let shared_logprob = engine
+        .score_candidate_no_eos(&prompt_tokens, shared)
+        .expect("score shared prefix without EOS");
+    for (full, suffix, label) in [(full_a, suffix_a, "A"), (full_b, suffix_b, "B")] {
+        let reconstructed = shared_logprob + suffix;
+        assert!(
+            (reconstructed - full).abs() < 2e-4,
+            "no-EOS prefix plus EOS-inclusive suffix must reconstruct full score {label}: full={full} reconstructed={reconstructed}"
+        );
+    }
 }
 
 #[test]

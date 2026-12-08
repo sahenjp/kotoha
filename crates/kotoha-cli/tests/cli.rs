@@ -463,3 +463,41 @@ fn convert_rejects_neural_modes_without_a_model() {
     assert!(stderr.contains("--model"), "stderr: {stderr}");
     fs::remove_dir_all(root).expect("cleanup");
 }
+
+#[test]
+fn convert_hybrid_mode_accepts_lattice_weight_on_cpu() {
+    let model = std::env::var_os("KOTOHA_TEST_GGUF")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/lib/mozkey-ibg/models/zenz-v3.2-small-Q5_K_M.gguf"));
+    if !model.is_file() {
+        eprintln!("SKIP convert_hybrid_mode_accepts_lattice_weight_on_cpu: missing model");
+        return;
+    }
+    let (root, kdict) = compile_fixture();
+    let output = Command::new(binary())
+        .args([
+            "convert",
+            "--dict",
+            kdict.to_str().expect("utf8 path"),
+            "--model",
+            model.to_str().expect("utf8 path"),
+            "--mode",
+            "hybrid",
+            "--lattice-weight",
+            "0.35",
+            "--ngl",
+            "0",
+            "--threads",
+            "2",
+            "キョウ",
+        ])
+        .output()
+        .expect("run hybrid convert");
+    assert!(
+        output.status.success(),
+        "hybrid convert failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).expect("utf8").trim(), "今日");
+    fs::remove_dir_all(root).expect("cleanup");
+}

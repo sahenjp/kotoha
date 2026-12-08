@@ -521,12 +521,13 @@ int32_t kotoha_llama_verify_draft(
     }
 }
 
-int32_t kotoha_llama_score_candidate(
+static int32_t score_candidate_impl(
     KotohaLlama *ctx,
     const int32_t *prompt_tokens,
     int32_t n_prompt,
     const int32_t *cand_tokens,
     int32_t n_cand,
+    bool include_eos,
     float *out_sum_logprob) {
     if (out_sum_logprob == nullptr) {
         return -1;
@@ -565,17 +566,41 @@ int32_t kotoha_llama_score_candidate(
             }
             sum += logprob_token(logits, n_vocab, candidate[static_cast<size_t>(j)]);
         }
-        const float *final_logits = logits_at_global_position(ctx, prefix.suffix_start, final_prediction_pos);
-        if (final_logits == nullptr) {
-            return -51;
+        if (include_eos) {
+            const float *final_logits = logits_at_global_position(ctx, prefix.suffix_start, final_prediction_pos);
+            if (final_logits == nullptr) {
+                return -51;
+            }
+            sum += logprob_token(final_logits, n_vocab, llama_vocab_eos(ctx->vocab));
         }
-        sum += logprob_token(final_logits, n_vocab, llama_vocab_eos(ctx->vocab));
         *out_sum_logprob = static_cast<float>(sum);
         return 0;
     } catch (...) {
         clear_cache(ctx);
         return -99;
     }
+}
+
+int32_t kotoha_llama_score_candidate(
+    KotohaLlama *ctx,
+    const int32_t *prompt_tokens,
+    int32_t n_prompt,
+    const int32_t *cand_tokens,
+    int32_t n_cand,
+    float *out_sum_logprob) {
+    return score_candidate_impl(
+        ctx, prompt_tokens, n_prompt, cand_tokens, n_cand, true, out_sum_logprob);
+}
+
+int32_t kotoha_llama_score_candidate_no_eos(
+    KotohaLlama *ctx,
+    const int32_t *prompt_tokens,
+    int32_t n_prompt,
+    const int32_t *cand_tokens,
+    int32_t n_cand,
+    float *out_sum_logprob) {
+    return score_candidate_impl(
+        ctx, prompt_tokens, n_prompt, cand_tokens, n_cand, false, out_sum_logprob);
 }
 
 int32_t kotoha_llama_generate_greedy(

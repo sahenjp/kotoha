@@ -69,6 +69,14 @@ int32_t kotoha_llama_score_candidate(
     int32_t n_cand,
     float *out_sum_logprob);
 
+int32_t kotoha_llama_score_candidate_no_eos(
+    KotohaLlama *ctx,
+    const int32_t *prompt_tokens,
+    int32_t n_prompt,
+    const int32_t *cand_tokens,
+    int32_t n_cand,
+    float *out_sum_logprob);
+
 int32_t kotoha_llama_generate_greedy(
     KotohaLlama *ctx,
     const int32_t *prompt_tokens,

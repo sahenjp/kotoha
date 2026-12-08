@@ -14,8 +14,8 @@ use kotoha_core::{
 };
 use kotoha_dict::{CompiledDict, compile_mozc_dir};
 use kotoha_neural::{
-    LatticeRescorer, LlamaEngine, LlamaEngineConfig, PromptFormat, PromptInput,
-    SpeculativeConverter,
+    HybridConverter as NeuralHybridConverter, LatticeRescorer, LlamaEngine, LlamaEngineConfig,
+    PromptFormat, PromptInput, SpeculativeConverter,
 };
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +76,8 @@ enum ConvertMode {
     Speculative,
     /// Lattice n-best rescored by `libllama`.
     Rescore,
+    /// One-pass verification of lattice top-1, with lattice rescoring only if ambiguous.
+    Hybrid,
 }
 
 impl ConvertMode {
@@ -147,9 +149,13 @@ enum Commands {
         /// Rounds of speculative verification per conversion.
         #[arg(long, default_value_t = 4)]
         max_rounds: usize,
-        /// Lattice candidates rescored by the neural stage in `rescore` mode.
+        /// Lattice candidates rescored by the neural stage in `rescore`/`hybrid` mode.
         #[arg(long, default_value_t = 12)]
         top_k: usize,
+        /// Weight subtracted against scaled lattice cost in `rescore`/`hybrid` mode.
+        /// Defaults to 0.0 for `rescore` compatibility and 0.35 for `hybrid`.
+        #[arg(long, allow_negative_numbers = true)]
+        lattice_weight: Option<f32>,
         /// Fuse the multi-tier context engine (history, interference guard, app domain).
         #[arg(long)]
         use_context: bool,
@@ -223,6 +229,7 @@ struct PipelineOptions {
     threads: i32,
     max_rounds: usize,
     top_k: usize,
+    lattice_weight: f32,
     model: Option<PathBuf>,
 }
 
@@ -239,7 +246,7 @@ impl<'a> Pipeline<'a> {
             let model = options
                 .model
                 .clone()
-                .ok_or("--mode speculative/rescore requires --model")?;
+                .ok_or("--mode speculative/rescore/hybrid requires --model")?;
             Some(LlamaEngine::new(LlamaEngineConfig {
                 model_path: model,
                 n_ctx: 2048,
@@ -368,7 +375,7 @@ impl<'a> Pipeline<'a> {
         let engine = self
             .engine
             .as_mut()
-            .ok_or("speculative/rescore mode requires --model")?;
+            .ok_or("speculative/rescore/hybrid mode requires --model")?;
         match self.options.mode {
             ConvertMode::Lattice => unreachable!("lattice mode already converted"),
             ConvertMode::Speculative => {
@@ -388,7 +395,8 @@ impl<'a> Pipeline<'a> {
                 )
             }
             ConvertMode::Rescore => {
-                let mut rescorer = LatticeRescorer::new(engine, lexicon, format);
+                let mut rescorer = LatticeRescorer::new(engine, lexicon, format)
+                    .with_lattice_weight(self.options.lattice_weight);
                 convert_neural(
                     format,
                     &normalized,
@@ -407,6 +415,22 @@ impl<'a> Pipeline<'a> {
                             .into_iter()
                             .next()
                             .map_or_else(String::new, |candidate| candidate.surface))
+                    },
+                )
+            }
+            ConvertMode::Hybrid => {
+                let mut converter = NeuralHybridConverter::new(engine, lexicon, format)
+                    .with_lattice_weight(self.options.lattice_weight);
+                convert_neural(
+                    format,
+                    &normalized,
+                    request,
+                    hints.as_ref(),
+                    &options,
+                    |input, options| {
+                        Ok(converter
+                            .convert_with_metadata(input, format, self.options.top_k, options)?
+                            .surface)
                     },
                 )
             }
@@ -530,6 +554,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             threads,
             max_rounds,
             top_k,
+            lattice_weight,
             use_context,
             reading,
         } => {
@@ -537,6 +562,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 ConvertMode::Speculative
             } else {
                 ConvertMode::Lattice
+            });
+            let lattice_weight = lattice_weight.unwrap_or(match mode {
+                ConvertMode::Hybrid => 0.35,
+                _ => 0.0,
             });
             convert_command(
                 &dict,
@@ -552,6 +581,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     threads,
                     max_rounds,
                     top_k,
+                    lattice_weight,
                     model,
                 },
                 jsonl,

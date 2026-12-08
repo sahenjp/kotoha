@@ -287,16 +287,49 @@ impl LlamaEngine {
         prompt_tokens: &[i32],
         candidate_tokens: &[i32],
     ) -> Result<f32> {
+        self.score_candidate_impl(prompt_tokens, candidate_tokens, true)
+    }
+
+    /// Scores candidate tokens without appending the EOS log-probability.
+    ///
+    /// This is the exact prefix decomposition companion to [`Self::score_candidate`]:
+    /// scoring a shared prefix without EOS lets a caller add it to suffix scores
+    /// that still include the final EOS term.
+    pub fn score_candidate_no_eos(
+        &mut self,
+        prompt_tokens: &[i32],
+        candidate_tokens: &[i32],
+    ) -> Result<f32> {
+        self.score_candidate_impl(prompt_tokens, candidate_tokens, false)
+    }
+
+    fn score_candidate_impl(
+        &mut self,
+        prompt_tokens: &[i32],
+        candidate_tokens: &[i32],
+        include_eos: bool,
+    ) -> Result<f32> {
         let mut score = 0.0_f32;
         let rc = unsafe {
-            ffi::kotoha_llama_score_candidate(
-                self.handle,
-                prompt_tokens.as_ptr(),
-                checked_len(prompt_tokens)?,
-                candidate_tokens.as_ptr(),
-                checked_len(candidate_tokens)?,
-                &mut score,
-            )
+            if include_eos {
+                ffi::kotoha_llama_score_candidate(
+                    self.handle,
+                    prompt_tokens.as_ptr(),
+                    checked_len(prompt_tokens)?,
+                    candidate_tokens.as_ptr(),
+                    checked_len(candidate_tokens)?,
+                    &mut score,
+                )
+            } else {
+                ffi::kotoha_llama_score_candidate_no_eos(
+                    self.handle,
+                    prompt_tokens.as_ptr(),
+                    checked_len(prompt_tokens)?,
+                    candidate_tokens.as_ptr(),
+                    checked_len(candidate_tokens)?,
+                    &mut score,
+                )
+            }
         };
         check_rc(rc)?;
         Ok(score)

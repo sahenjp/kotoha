@@ -68,6 +68,15 @@ unsafe extern "C" {
         out_sum_logprob: *mut f32,
     ) -> i32;
 
+    pub fn kotoha_llama_score_candidate_no_eos(
+        ctx: *mut c_void,
+        prompt_tokens: *const i32,
+        n_prompt: i32,
+        cand_tokens: *const i32,
+        n_cand: i32,
+        out_sum_logprob: *mut f32,
+    ) -> i32;
+
     pub fn kotoha_llama_generate_greedy(
         ctx: *mut c_void,
         prompt_tokens: *const i32,
