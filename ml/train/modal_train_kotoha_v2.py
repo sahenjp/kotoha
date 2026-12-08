@@ -5,9 +5,10 @@ for the standalone v2 trainer: it ships ``colab_train_kotoha_v2.py`` inside
 the container image, passes ``banned_strings.json`` (~88 KB) and
 ``stage3_hard_negatives.jsonl.gz`` (~1.9 MB) as in-memory ``bytes`` arguments
 (no buckets, no mounts, no persistent storage of any kind), runs the full
-3-stage curriculum on a Modal A100-40GB or L4, and returns the quantized
-GGUF artifacts plus the metrics JSON directly as ``bytes`` in a plain dict,
-which the local side writes to ``--out-dir``.
+3-stage curriculum on a Modal A100-40GB or L4, and streams the quantized GGUF
+artifacts plus the metrics JSON back through ``.remote_gen()`` in 16 MB chunks.
+The local side reassembles the stream and verifies every artifact's SHA-256
+before writing it under ``--out-dir``.
 
 The heavy lifting lives entirely inside ``colab_train_kotoha_v2.py``; this
 wrapper only guarantees that:
@@ -36,11 +37,12 @@ Local usage::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 __all__ = [
     "LLAMA_CPP_DIR",
@@ -48,11 +50,18 @@ __all__ = [
     "REMOTE_SCRIPT",
     "SUPPORTED_GPUS",
     "DEFAULT_GPU",
+    "CHUNK_SIZE",
     "normalize_gpu",
+    "normalize_artifact_tag",
+    "artifact_gguf_filename",
+    "artifact_metrics_filename",
     "build_remote_argv",
+    "file_sha256",
+    "build_artifact_meta",
+    "iter_file_chunks",
+    "consume_artifact_stream",
     "run_remote_impl",
     "collect_artifacts",
-    "write_artifacts",
     "build_parser",
     "main",
 ]
@@ -83,6 +92,12 @@ MODAL_TIMEOUT = 7200  # 2 hours
 MODAL_CPU = 8
 MODAL_MEMORY = 32768  # MiB
 
+#: Chunk size for the ``.remote_gen()`` artifact stream (16 MB).
+CHUNK_SIZE = 16 * 1024 * 1024
+
+#: Filename prefix hardcoded by ``colab_train_kotoha_v2.py``.
+ARTIFACT_PREFIX = "kotoha-lfm2-350m"
+
 
 def normalize_gpu(name: str) -> str:
     """Validate + canonicalize a ``--gpu`` value (case-insensitive)."""
@@ -97,6 +112,35 @@ def normalize_gpu(name: str) -> str:
 # --------------------------------------------------------------------------
 # Pure helpers (unit-tested offline, no modal import required)
 # --------------------------------------------------------------------------
+
+
+def normalize_artifact_tag(tag: str) -> str:
+    """Strip the trainer's hardcoded artifact prefix when users include it.
+
+    ``colab_train_kotoha_v2.py`` blindly writes
+    ``kotoha-lfm2-350m-{tag}-Q4_K_M.gguf``. Passing ``--tag v2`` therefore
+    produces the canonical ``kotoha-lfm2-350m-v2-Q4_K_M.gguf``, while passing
+    ``--tag kotoha-lfm2-350m-v2`` would double the prefix. The wrapper
+    canonicalizes the tag before forwarding it so both spellings produce the
+    same non-double-prefixed artifacts.
+    """
+    normalized = tag.strip()
+    prefix = f"{ARTIFACT_PREFIX}-"
+    while normalized.startswith(prefix):
+        normalized = normalized[len(prefix):]
+    if not normalized:
+        raise ValueError("artifact tag must not be empty")
+    return normalized
+
+
+def artifact_gguf_filename(tag: str, kind: str) -> str:
+    """Canonical local/remote GGUF filename for ``Q4_K_M`` or ``Q8_0``."""
+    return f"{ARTIFACT_PREFIX}-{normalize_artifact_tag(tag)}-{kind}.gguf"
+
+
+def artifact_metrics_filename(tag: str) -> str:
+    """Canonical local/remote metrics JSON filename."""
+    return f"{ARTIFACT_PREFIX}-{normalize_artifact_tag(tag)}-metrics.json"
 
 
 def build_remote_argv(
@@ -121,7 +165,7 @@ def build_remote_argv(
         "--work-dir", f"{REMOTE_DIR}/work",
         "--preset", preset,
         "--max-minutes", str(max_minutes),
-        "--tag", tag,
+        "--tag", normalize_artifact_tag(tag),
     ]
     if stage1_eval_every is not None:
         argv += ["--stage1-eval-every", str(stage1_eval_every)]
@@ -131,53 +175,138 @@ def build_remote_argv(
     return argv
 
 
-def collect_artifacts(out_dir: str | Path, tag: str) -> dict[str, Any]:
-    """Read the trainer's output files back into memory as ``bytes``.
+# --------------------------------------------------------------------------
+# Chunked artifact transfer (.remote_gen() stream <-> local files)
+# --------------------------------------------------------------------------
 
-    Returns the dict shape the Modal function ships home: ``metrics_json`` is
-    required, the GGUFs are ``None`` when the run died before quantizing them
-    (a nonzero exit still raises before this point in normal operation, so
-    ``None`` mainly protects partial exports).
+
+def file_sha256(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def build_artifact_meta(files: dict[str, dict[str, Any]], metrics: dict[str, Any]) -> bytes:
+    """Manifest frame: artifact names + SHA-256 + sizes + training metrics."""
+    return json.dumps(
+        {"files": files, "metrics": metrics}, ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def iter_file_chunks(
+    path: str | Path,
+    tag: str,
+    chunk_size: int = CHUNK_SIZE,
+) -> Iterator[tuple[str, bytes]]:
+    """Container-side: stream one artifact as ``(tag, chunk)`` frames."""
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            yield (tag, chunk)
+
+
+def consume_artifact_stream(
+    chunks: Iterable[tuple[str, bytes]],
+    out_dir: str | Path,
+    tag: str,
+) -> dict[str, Any]:
+    """Local side: reassemble + SHA-256-verify the stream, write artifacts.
+
+    The stream starts with one ``("sha256", manifest_json_bytes)`` frame and
+    then carries ``("q4", chunk_bytes)`` / ``("q8", chunk_bytes)`` frames.
+    Artifact filenames come from the verified manifest; the metrics JSON is
+    written to the canonical non-double-prefixed filename for ``tag``.
     """
     out_dir = Path(out_dir)
-    metrics_path = out_dir / f"kotoha-lfm2-350m-{tag}-metrics.json"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta: dict[str, Any] | None = None
+    buffers: dict[str, bytearray] = {}
+    for index, frame in enumerate(chunks):
+        if not isinstance(frame, tuple) or len(frame) != 2:
+            raise ValueError(f"stream frame {index}: expected (tag, bytes) tuple")
+        kind, payload = frame
+        if kind == "sha256":
+            if meta is not None:
+                raise ValueError("stream frame 0: duplicate sha256 manifest frame")
+            meta = json.loads(payload.decode("utf-8"))
+            continue
+        if kind not in ("q4", "q8"):
+            raise ValueError(f"stream frame {index}: unexpected tag {kind!r}")
+        if meta is None:
+            raise ValueError(f"stream frame {index}: {kind!r} arrived before sha256 manifest")
+        buffers.setdefault(kind, bytearray()).extend(payload)
+    if meta is None:
+        raise ValueError("stream ended without a sha256 manifest frame")
+
+    files = meta["files"]
+    written: dict[str, str] = {}
+    for kind, expected in files.items():
+        data = bytes(buffers.get(kind, b""))
+        if len(data) != expected["size"]:
+            raise ValueError(
+                f"{kind}: size mismatch, got {len(data)}, expected {expected['size']}"
+            )
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != expected["sha256"]:
+            raise ValueError(f"{kind}: sha256 mismatch, got {digest}")
+        filename = Path(expected["filename"]).name
+        path = out_dir / filename
+        path.write_bytes(data)
+        written[kind] = str(path)
+
+    metrics = meta.get("metrics", {})
+    metrics_path = out_dir / artifact_metrics_filename(tag)
+    metrics_path.write_text(
+        json.dumps(metrics, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+    )
+    return {"files": written, "metrics_path": str(metrics_path), "metrics": metrics}
+
+
+def collect_artifacts(out_dir: str | Path, tag: str) -> Iterator[tuple[str, bytes]]:
+    """Stream the trainer's output files as a sha256-manifest + chunk frames.
+
+    The small metrics JSON travels inside the manifest, while the two GGUFs
+    are streamed in ``CHUNK_SIZE`` byte frames. Missing GGUFs are omitted from
+    the manifest (a nonzero trainer exit normally raises before this point).
+    """
+    out_dir = Path(out_dir)
+    metrics_path = out_dir / artifact_metrics_filename(tag)
+    trainer_metrics_path = out_dir / f"{ARTIFACT_PREFIX}-{tag}-metrics.json"
+    if (
+        not metrics_path.is_file()
+        and trainer_metrics_path != metrics_path
+        and trainer_metrics_path.is_file()
+    ):
+        metrics_path = trainer_metrics_path
     if not metrics_path.is_file():
         raise FileNotFoundError(
             f"trainer finished but wrote no metrics JSON at {metrics_path}"
         )
-    artifacts: dict[str, Any] = {
-        "tag": tag,
-        "metrics_json": metrics_path.read_bytes(),
-    }
-    for key, kind in (("q4_gguf", "Q4_K_M"), ("q8_gguf", "Q8_0")):
-        path = out_dir / f"kotoha-lfm2-350m-{tag}-{kind}.gguf"
-        artifacts[key] = path.read_bytes() if path.is_file() else None
-    return artifacts
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
 
+    files: dict[str, dict[str, Any]] = {}
+    paths: dict[str, Path] = {}
+    for kind, qtype in (("q4", "Q4_K_M"), ("q8", "Q8_0")):
+        path = out_dir / artifact_gguf_filename(tag, qtype)
+        trainer_path = out_dir / f"{ARTIFACT_PREFIX}-{tag}-{qtype}.gguf"
+        if not path.is_file() and trainer_path != path and trainer_path.is_file():
+            path = trainer_path
+        if path.is_file():
+            files[kind] = {
+                "filename": artifact_gguf_filename(tag, qtype),
+                "sha256": file_sha256(path),
+                "size": path.stat().st_size,
+            }
+            paths[kind] = path
 
-def write_artifacts(result: dict[str, Any], out_dir: str | Path) -> dict[str, str]:
-    """Local side: write the returned artifact dict to ``out_dir``.
-
-    Writes ``kotoha-lfm2-350m-<tag>-Q4_K_M.gguf``,
-    ``kotoha-lfm2-350m-<tag>-Q8_0.gguf`` (when present) and
-    ``kotoha-lfm2-350m-<tag>-metrics.json``. Returns ``{kind: path}``.
-    """
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    tag = result["tag"]
-    written: dict[str, str] = {}
-    for key, kind in (("q4_gguf", "Q4_K_M"), ("q8_gguf", "Q8_0")):
-        payload = result.get(key)
-        if payload:
-            path = out_dir / f"kotoha-lfm2-350m-{tag}-{kind}.gguf"
-            path.write_bytes(payload)
-            written[kind] = str(path)
-    metrics_payload = result.get("metrics_json")
-    if metrics_payload:
-        metrics_path = out_dir / f"kotoha-lfm2-350m-{tag}-metrics.json"
-        metrics_path.write_bytes(metrics_payload)
-        written["metrics"] = str(metrics_path)
-    return written
+    yield ("sha256", build_artifact_meta(files, metrics))
+    for kind in ("q4", "q8"):
+        if kind in paths:
+            yield from iter_file_chunks(paths[kind], kind)
 
 
 # --------------------------------------------------------------------------
@@ -191,8 +320,8 @@ def run_remote_impl(
     argv: Sequence[str],
     *,
     remote_dir: str | Path = REMOTE_DIR,
-) -> dict[str, Any]:
-    """Write the data files, run the trainer as a subprocess, collect artifacts.
+) -> Iterator[tuple[str, bytes]]:
+    """Write inputs, run the trainer subprocess, then stream artifacts home.
 
     stdout/stderr stream straight through to the container log in real time so
     the Modal web dashboard shows live training progress. A nonzero exit code
@@ -203,9 +332,14 @@ def run_remote_impl(
     (remote_dir / "banned_strings.json").write_bytes(banned_bytes)
     (remote_dir / "stage3_hard_negatives.jsonl.gz").write_bytes(stage3_bytes)
 
+    argv = list(argv)
+    if "--tag" in argv:
+        tag_index = argv.index("--tag") + 1
+        argv[tag_index] = normalize_artifact_tag(argv[tag_index])
+
     print(f"[kotoha-v2-modal] launching: {' '.join(argv)}", flush=True)
     process = subprocess.Popen(
-        list(argv),
+        argv,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -223,7 +357,7 @@ def run_remote_impl(
         )
 
     tag = argv[argv.index("--tag") + 1] if "--tag" in argv else "v2"
-    return collect_artifacts(remote_dir / "out", tag)
+    yield from collect_artifacts(remote_dir / "out", tag)
 
 
 # --------------------------------------------------------------------------
@@ -259,17 +393,19 @@ if modal is not None:  # pragma: no cover - requires modal
         banned_bytes: bytes,
         stage3_bytes: bytes,
         argv: list[str],
-    ) -> dict[str, Any]:
-        return run_remote_impl(banned_bytes, stage3_bytes, argv)
+    ) -> Iterator[tuple[str, bytes]]:
+        yield from run_remote_impl(banned_bytes, stage3_bytes, argv)
 
     train_a100 = _app.function(
         gpu="A100-40GB", timeout=MODAL_TIMEOUT,
         cpu=MODAL_CPU, memory=MODAL_MEMORY, max_containers=1,
+        is_generator=True,
     )(_remote_entry)
 
     train_l4 = _app.function(
         gpu="L4", timeout=MODAL_TIMEOUT,
         cpu=MODAL_CPU, memory=MODAL_MEMORY, max_containers=1,
+        is_generator=True,
     )(_remote_entry)
 
     @_app.local_entrypoint()
@@ -324,18 +460,20 @@ def _execute_run(
     )
     function = train_a100 if gpu_name == "A100-40GB" else train_l4
     with modal.enable_output(), _app.run():
-        result = function.remote(banned_bytes, stage3_bytes, argv)
-    written = write_artifacts(result, out_dir)
+        chunks = function.remote_gen(banned_bytes, stage3_bytes, argv)
+        result = consume_artifact_stream(chunks, out_dir, tag)
 
-    metrics = json.loads(result["metrics_json"].decode("utf-8"))
+    metrics = result["metrics"]
+    written = dict(result["files"])
+    written["metrics"] = result["metrics_path"]
     summary = {
         "written": written,
         "best_checkpoint": metrics.get("best_checkpoint"),
         "wall_minutes": metrics.get("wall_minutes"),
         "gpu": gpu_name,
         "sizes_mb": {
-            key: round(len(result[key]) / 1e6, 1) if result.get(key) else None
-            for key in ("q4_gguf", "q8_gguf")
+            kind: round(Path(path).stat().st_size / 1e6, 1)
+            for kind, path in result["files"].items()
         },
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -370,6 +508,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         gpu_name = normalize_gpu(args.gpu)
+        remote_tag = normalize_artifact_tag(args.tag)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -383,6 +522,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     plan = {
         "preset": args.preset,
         "tag": args.tag,
+        "remote_tag": remote_tag,
         "gpu": gpu_name,
         "out_dir": args.out_dir,
         "max_minutes": args.max_minutes,
@@ -392,7 +532,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "cpu": MODAL_CPU,
             "memory": MODAL_MEMORY,
             "llama_cpp_dir": LLAMA_CPP_DIR,
-            "persistent_storage": "none (zero volumes, bytes in / bytes out)",
+            "persistent_storage": "none (zero volumes, chunked .remote_gen() stream)",
         },
         "banned_path": args.banned_path,
         "hard_negatives": args.hard_negatives,
