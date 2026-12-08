@@ -145,3 +145,60 @@ backend `llama_zenz` · ngl 99 · threads 4 · device `Vulkan0` · warmup 5 conv
 - Exact match is strict by design. For example the model renders `ギットデコミットシテプッシュスル`
   as `gitでコミットしてpushする`; that is scored wrong against the committed
   reference `プッシュ`.
+
+## Kotoha Engine & Trained Models (Final Measured Results)
+
+The rows below compare the Phase 0 `llama_zenz` baselines with the pure
+Rust-Mozc lattice and the speculative Kotoha pipeline. `Kotoha +` rows use
+Mozc-draft speculative verification. Speculative and lattice rows were measured
+on source revision `4d96575`. Where both numbers are present, latency is reported
+as `idle / contended` on the RTX 3070 Vulkan0 device; a single number is the
+median from the measured run for that configuration.
+
+### AJIMEE-Bench
+
+| Configuration | Acc@1 | no_ctx Acc@1 | with_ctx Acc@1 | CER | no_ctx CER | with_ctx CER | p50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `zenz-v3.2-small-Q5_K_M.gguf` (`llama_zenz`, CPU 4T) | 0.845 | 0.880 | 0.810 | 0.0255 |  |  | 53.8 |
+| `zenz-v3.2-small-Q5_K_M.gguf` (`llama_zenz`, Vulkan0) | 0.855 | 0.890 | 0.820 | 0.0177 |  |  | 21.5 |
+| `zenz-v3-medium-ultra-Q8_0.gguf` (`llama_zenz`, Vulkan0) | 0.885 | 0.890 | 0.880 | 0.0284 |  |  | 47.0 |
+| Pure Rust-Mozc lattice (`kotoha_cli`, 0M) | 0.520 |  |  | 0.0572 |  |  | 0.5 |
+| `Kotoha + zenz-v2.5-medium-Q8_0.gguf` (speculative, Vulkan0) | 0.875 | 0.860 | 0.890 | 0.0121 |  |  | 11.3 idle / 21.2 contended |
+| `Kotoha + zenz-v3-medium-ultra-Q8_0.gguf` (speculative, Vulkan0) | 0.875 | 0.870 | 0.880 | 0.0125 |  |  | 11.2 idle / 22.1 contended |
+| `Kotoha + kotoha-lfm2-350m-v3-Q8_0.gguf` (speculative, Vulkan0) | 0.625 |  |  | 0.0430 |  |  | 23.6 |
+| `Kotoha + kotoha-lfm2-350m-v3-Q8_0.gguf` (hybrid `w=0.35`) | 0.655 | 0.700 |  | 0.0393 |  |  |  |
+| `Kotoha + kotoha-ultra-310m-v1-Q4_K_M.gguf` (Stage 2, speculative, Vulkan0) | 0.855 | 0.880 | 0.830 | 0.0142 |  |  | 13.7 idle / 21.4 contended |
+| `Kotoha + kotoha-ultra-310m-v1-Q8_0.gguf` (Stage 2, speculative, Vulkan0) | 0.880 | 0.890 | 0.870 | 0.0116 |  |  | 12.9 idle / 20.4 contended |
+| `Kotoha + kotoha-ultra-310m-v1-s3-Q8_0.gguf` (Stage 3 SimPO, speculative, Vulkan0) | 0.880 | 0.900 | 0.860 | 0.0114 | 0.0095 | 0.0134 | 11.9 idle / 20.8 contended |
+
+### kotoha_hard
+
+| Configuration | Acc@1 | CER | homophone_context | code_mix | history_retention | history_interference | app_domain | p50 ms | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `zenz-v3.2-small-Q5_K_M.gguf` (`llama_zenz`, CPU 4T) | 0.683 | 0.0571 | 0.800 | 0.800 | 0.300 | 1.000 | 0.500 | 37.6 |  |
+| `zenz-v3.2-small-Q5_K_M.gguf` (`llama_zenz`, Vulkan0) | 0.667 | 0.0587 |  |  |  |  |  | 15.1 |  |
+| `zenz-v3-medium-ultra-Q8_0.gguf` (`llama_zenz`, Vulkan0) | 0.683 | 0.0603 |  |  |  |  |  | 32.0 |  |
+| Pure Rust-Mozc lattice (`kotoha_cli`, 0M) | 0.483 |  |  |  |  |  |  | 0.3 |  |
+| `Kotoha + zenz-v2.5-medium-Q8_0.gguf` (speculative, Vulkan0) | 0.750 | 0.0540 |  |  | 0.700 | 1.000 | 0.500 | 5.8 idle / 13.2 contended |  |
+| `Kotoha + zenz-v3-medium-ultra-Q8_0.gguf` (speculative, Vulkan0) | 0.750 | 0.0508 |  |  | 0.700 | 1.000 | 0.500 | 12.9 contended |  |
+| `Kotoha + kotoha-lfm2-350m-v3-Q8_0.gguf` (speculative, Vulkan0) | 0.683 |  |  | 0.867 |  |  |  | 14.0 |  |
+| `Kotoha + kotoha-ultra-310m-v1-Q4_K_M.gguf` (Stage 2, speculative, Vulkan0) | 0.733 | 0.0524 |  |  |  |  |  | 7.3 idle / 13.1 contended |  |
+| `Kotoha + kotoha-ultra-310m-v1-Q8_0.gguf` (Stage 2, speculative, Vulkan0) | 0.733 | 0.0556 |  |  |  |  |  | 6.8 idle / 15.0 contended |  |
+| `Kotoha + kotoha-ultra-310m-v1-s3-Q8_0.gguf` (Stage 3 SimPO, speculative, Vulkan0) | 0.750 | 0.0524 | 0.800 | 0.800 | 0.700 | 1.000 | 0.500 | 6.3 idle / 13.6 contended | best `app_domain` CER 0.0841 |
+
+### Takeaways
+
+1. Speculative Mozc-draft verification cuts Vulkan0 median latency by about 4x
+   versus `llama-server`: `47.0 ms -> 11.9 ms` on AJIMEE and
+   `32.0 ms -> 6.3 ms` on `kotoha_hard` when comparing the medium-ultra server
+   baseline with `kotoha-ultra-310m-v1-s3-Q8_0.gguf`.
+2. Stage 3 SimPO, the safe 240-token Zenz window, and byte-level BPE
+   continuation lower AJIMEE CER to `0.0114`. That is 2.5x lower than
+   `zenz-v3-medium-ultra` (`0.0284`) and 1.6x lower than `zenz-v3.2-small`
+   (`0.0177`), while `kotoha_hard` Acc@1 rises from `0.683` to `0.750`,
+   `history_retention` rises from `0.300` to `0.700`, and
+   `history_interference` remains `1.000`.
+3. Idle latency is measured while the RTX 3070 is otherwise available for the
+   benchmark. Contended latency is measured while the GPU is shared with other
+   desktop work, so it is the more conservative interactive estimate; both are
+   reported where the final measurement protocol captured them.

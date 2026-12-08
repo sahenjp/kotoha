@@ -2443,22 +2443,73 @@ def gguf_output_stem(
     return f"{family}-{tag}"
 
 
+def gpt2_pre_tokenizer_fallback(call: Callable[[], str]) -> str:
+    """Call ``call`` and use the GPT-2 pre-tokenizer only when it is unrecognized."""
+    try:
+        return call()
+    except NotImplementedError:
+        return "gpt-2"
+
+
+def zenz_kotoha_conversion_wrapper(root: Path, model_dir: Path, out: Path) -> str:
+    """Inline converter driver for the custom GPT-2 BPE used by zenz-kotoha."""
+    return f"""import sys
+from pathlib import Path
+root = Path({str(root)!r})
+model_dir = Path({str(model_dir)!r})
+out = Path({str(out)!r})
+sys.path[:0] = [str(root), str(root / "gguf-py")]
+import conversion.base as conversion_base
+
+def _wrap_pre_tokenizer(original):
+    if getattr(original, "_kotoha_gpt2_fallback", False):
+        return original
+    def wrapped(self, tokenizer):
+        try:
+            return original(self, tokenizer)
+        except NotImplementedError:
+            return "gpt-2"
+    wrapped._kotoha_gpt2_fallback = True
+    return wrapped
+
+def _patch_tree(cls):
+    own = cls.__dict__.get("get_vocab_base_pre")
+    if own is not None:
+        cls.get_vocab_base_pre = _wrap_pre_tokenizer(own)
+    for subclass in cls.__subclasses__():
+        _patch_tree(subclass)
+
+_patch_tree(conversion_base.ModelBase)
+sys.argv = ["convert_hf_to_gguf.py", str(model_dir), "--outfile", str(out), "--outtype", "f16"]
+import convert_hf_to_gguf
+convert_hf_to_gguf.main()
+"""
+
+
 def convert_to_gguf_f16(
     model_dir: str | os.PathLike[str],
     workdir: str | os.PathLike[str],
     llama_cpp_dir: str | os.PathLike[str] | None = None,
     output_stem: str = "kotoha-lfm2-350m-v2",
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> Path:
     """Convert a saved HF checkpoint to an f16 GGUF via ``convert_hf_to_gguf.py``."""
+    validate_prompt_style(prompt_style)
     root = Path(llama_cpp_dir) if llama_cpp_dir is not None else resolve_llama_cpp_dir(workdir)
     out = Path(workdir) / f"{output_stem}-f16.gguf"
     if not (Path(model_dir) / "config.json").is_file():
         raise FileNotFoundError(f"checkpoint has no config.json: {model_dir}")
     out.parent.mkdir(parents=True, exist_ok=True)
-    run_command([
-        sys.executable, str(root / "convert_hf_to_gguf.py"), str(model_dir),
-        "--outfile", str(out), "--outtype", "f16",
-    ])
+    if prompt_style == PROMPT_STYLE_ZENZ_KOTOHA:
+        run_command([
+            sys.executable, "-c",
+            zenz_kotoha_conversion_wrapper(root, Path(model_dir), out),
+        ])
+    else:
+        run_command([
+            sys.executable, str(root / "convert_hf_to_gguf.py"), str(model_dir),
+            "--outfile", str(out), "--outtype", "f16",
+        ])
     return out
 
 
@@ -2585,8 +2636,8 @@ def export_gguf(
     llama_cpp_dir = resolve_llama_cpp_dir(workdir)
     binary_dir = ensure_llama_cpp(workdir)
     output_stem = gguf_output_stem(tag, prompt_style)
-    # Tests commonly substitute a narrow 3-argument fake; only pass the stem when
-    # the active converter implementation supports the keyword.
+    # Tests commonly substitute a narrow 3-argument fake; only pass optional
+    # keywords when the active converter implementation supports them.
     import inspect
 
     convert_parameters = inspect.signature(convert_to_gguf_f16).parameters
@@ -2596,7 +2647,14 @@ def export_gguf(
         or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in convert_parameters.values())
         else {}
     )
-    f16 = convert_to_gguf_f16(model_dir, workdir, llama_cpp_dir, **convert_kwargs)
+    if "prompt_style" in convert_parameters or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in convert_parameters.values()
+    ):
+        f16 = convert_to_gguf_f16(
+            model_dir, workdir, llama_cpp_dir, prompt_style=prompt_style, **convert_kwargs,
+        )
+    else:
+        f16 = convert_to_gguf_f16(model_dir, workdir, llama_cpp_dir, **convert_kwargs)
     quants: dict[str, dict[str, Any]] = {}
     for kind in ("Q4_K_M", "Q8_0"):
         out = out_dir / f"{output_stem}-{kind}.gguf"

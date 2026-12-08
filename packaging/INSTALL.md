@@ -132,7 +132,7 @@ cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
 ```json
 {
   "dict_path": "/usr/share/kotoha/mozc.kdict",
-  "model_path": "~/models/kotoha-lfm2-350m-v1-Q4_K_M.gguf",
+  "model_path": "~/models/kotoha-ultra-310m-v1-s3-Q8_0.gguf",
   "prompt_format": "auto",
   "ngl": 99,
   "threads": 4,
@@ -146,7 +146,7 @@ cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
 | --- | --- |
 | `dict_path` | compiled dictionary; `null` uses the lookup order above |
 | `model_path` | GGUF checkpoint; `null` disables the neural stage |
-| `prompt_format` | `auto` (Kotoha/LFM2 by filename, else Zenz V3), `kotoha_v1`, `zenz_v3` |
+| `prompt_format` | `auto`, `kotoha_zenz`, `kotoha_v1`, or `zenz_v3` |
 | `ngl` | layers offloaded to the GPU (`0` = CPU only) |
 | `threads` | llama.cpp CPU threads |
 | `enable_neural` | master switch for the neural stage |
@@ -157,16 +157,23 @@ A leading `~` is expanded against `$HOME`. Environment variables override the
 file, which is convenient for one-off runs:
 
 ```sh
-KOTOHA_MODEL_PATH=~/models/kotoha-lfm2-350m-v1-Q4_K_M.gguf fcitx5 -rd
+KOTOHA_MODEL_PATH=~/models/kotoha-ultra-310m-v1-s3-Q8_0.gguf fcitx5 -rd
 ```
 
 Available overrides: `KOTOHA_CONFIG_PATH`, `KOTOHA_DICT_PATH`,
 `KOTOHA_MODEL_PATH`, `KOTOHA_NGL`, `KOTOHA_THREADS`, `KOTOHA_HISTORY_DB`,
 `KOTOHA_CLIPBOARD_RAG`.
 
-With `prompt_format` set to `auto`, `kotoha-lfm2-350m-v1-Q4_K_M.gguf` uses the
-Kotoha V1 prompt. The alternative `zenz-v3-medium-ultra-Q8_0.gguf` uses the
-Zenz V3 prompt.
+With `prompt_format` set to `auto`, detection uses the checkpoint filename:
+`kotoha-ultra-*` and `zenz-kotoha*` select `KotohaZenz`, which carries app and
+clipboard vocabulary through the `\uEE03app=...;rag=...` private-use metadata
+channel; `kotoha-*` and `lfm2*` select `KotohaV1`; anything else selects
+`ZenzV3`. The explicit values `kotoha_zenz`, `kotoha_v1`, and `zenz_v3` override
+this detection when a checkpoint uses an unconventional filename.
+
+The recommended checkpoint is `kotoha-ultra-310m-v1-s3-Q8_0.gguf`.
+`kotoha-ultra-310m-v1-Q4_K_M.gguf` is the compact alternative when storage or
+memory pressure matters more than the last increment of conversion quality.
 
 The addon loads the GGUF once at startup. After startup, inference runs
 asynchronously on a background thread while the lattice supplies the immediate

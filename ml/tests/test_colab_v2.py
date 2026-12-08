@@ -1541,6 +1541,79 @@ class TestLlamaCppResolution:
         assert commands[0][1] == str(expected_script)
         assert "/content/llama.cpp" not in commands[0][1]
 
+    def test_kotoha_v1_conversion_invokes_the_converter_script_directly(
+        self, monkeypatch, tmp_path,
+    ):
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text("{}", encoding="utf-8")
+        workdir = tmp_path / "work"
+        commands: list[list[str]] = []
+
+        def fake_run(command, **_kwargs):
+            commands.append([str(part) for part in command])
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(ct, "run_command", fake_run)
+        ct.convert_to_gguf_f16(
+            model_dir, workdir, prompt_style=ct.PROMPT_STYLE_KOTOHA_V1,
+        )
+        assert len(commands) == 1
+        command = commands[0]
+        assert command[0] == sys.executable
+        assert command[1].endswith("convert_hf_to_gguf.py")
+        assert command[2:] == [
+            str(model_dir), "--outfile", str(workdir / "kotoha-lfm2-350m-v2-f16.gguf"),
+            "--outtype", "f16",
+        ]
+
+    def test_zenz_kotoha_conversion_uses_the_gpt2_fallback_wrapper(
+        self, monkeypatch, tmp_path,
+    ):
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text("{}", encoding="utf-8")
+        workdir = tmp_path / "work"
+        commands: list[list[str]] = []
+
+        def fake_run(command, **_kwargs):
+            commands.append([str(part) for part in command])
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(ct, "run_command", fake_run)
+        ct.convert_to_gguf_f16(
+            model_dir, workdir, prompt_style=ct.PROMPT_STYLE_ZENZ_KOTOHA,
+        )
+        assert len(commands) == 1
+        command = commands[0]
+        assert command[:2] == [sys.executable, "-c"]
+        assert len(command) == 3
+        wrapper = command[2]
+        assert 'sys.path[:0] = [str(root), str(root / "gguf-py")]' in wrapper
+        assert "except NotImplementedError:" in wrapper
+        assert 'return "gpt-2"' in wrapper
+        assert (
+            'sys.argv = ["convert_hf_to_gguf.py", str(model_dir), "--outfile", '
+            'str(out), "--outtype", "f16"]'
+        ) in wrapper
+        assert "convert_hf_to_gguf.main()" in wrapper
+        assert str(model_dir) in wrapper
+        assert str(workdir / "kotoha-lfm2-350m-v2-f16.gguf") in wrapper
+
+    def test_gpt2_fallback_preserves_recognized_values_and_other_errors(self):
+        assert ct.gpt2_pre_tokenizer_fallback(lambda: "qwen2") == "qwen2"
+
+        def unrecognized() -> str:
+            raise NotImplementedError("BPE pre-tokenizer was not recognized")
+
+        assert ct.gpt2_pre_tokenizer_fallback(unrecognized) == "gpt-2"
+
+        def broken() -> str:
+            raise ValueError("tokenizer file is malformed")
+
+        with pytest.raises(ValueError, match="malformed"):
+            ct.gpt2_pre_tokenizer_fallback(broken)
+
     def test_export_passes_the_resolved_checkout_dir_to_the_converter(
         self, monkeypatch, tmp_path,
     ):

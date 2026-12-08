@@ -1,6 +1,6 @@
 {
   "dict_path": "/usr/share/kotoha/mozc.kdict",
-  "model_path": "~/models/kotoha-lfm2-350m-Q4_K_M.gguf",
+  "model_path": "~/models/kotoha-ultra-310m-v1-s3-Q8_0.gguf",
   "prompt_format": "auto",
   "ngl": 99,
   "threads": 4,
