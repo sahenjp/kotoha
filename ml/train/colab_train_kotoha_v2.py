@@ -1007,6 +1007,7 @@ def iter_hf_stream_rows(
     pending = bytearray()
     attempt = 0
     while True:
+        attempt_start_bytes = bytes_read
         headers = {"Accept-Encoding": "identity"}
         if bytes_read:
             headers["Range"] = f"bytes={bytes_read}-"
@@ -1037,7 +1038,18 @@ def iter_hf_stream_rows(
                     yield row
             return
         except Exception as exc:  # noqa: BLE001 - classified right below
-            if attempt >= len(retry_delays) or not _hf_transient_error(exc):
+            transient = _hf_transient_error(exc)
+            if transient and bytes_read > attempt_start_bytes:
+                attempt = 0
+                delay = retry_delays[0] if retry_delays else 1.0
+                _LOGGER(
+                    f"stream {file_name}: connection reset after advancing "
+                    f"+{bytes_read - attempt_start_bytes} bytes (total {bytes_read}); "
+                    f"resuming in {delay:g}s"
+                )
+                time.sleep(delay)
+                continue
+            if attempt >= len(retry_delays) or not transient:
                 raise
             delay = retry_delays[attempt]
             attempt += 1

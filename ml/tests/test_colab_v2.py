@@ -822,6 +822,58 @@ class TestStreamingResilience:
         assert headers_seen[0] == {"Accept-Encoding": "identity"}
         assert headers_seen[1]["Range"] == f"bytes={split}-"
 
+    def test_forward_progress_disconnects_do_not_exhaust_retry_budget(self, monkeypatch):
+        """Byte progress on every attempt must reset the consecutive-failure count."""
+        import httpx
+
+        payload = b"".join(
+            f'{{"input": "r{index}", "output": "o{index}"}}\n'.encode()
+            for index in range(12)
+        )
+        responses = []
+        position = 0
+        for _ in range(11):
+            end = position + 17
+            responses.append((
+                [payload[position:end], httpx.ReadError("dropped")],
+                200 if position == 0 else 206,
+            ))
+            position = end
+        responses.append(([payload[position:]], 206))
+        headers_seen: list[dict[str, str]] = []
+        self._fake_httpx(monkeypatch, responses, headers_seen)
+
+        rows = list(ct.iter_hf_stream_rows(ct.WIKI_FILE, retry_delays=(0.0, 0.0)))
+
+        assert [row["output"] for row in rows] == [f"o{index}" for index in range(12)]
+        assert len(headers_seen) == 12
+        assert headers_seen[0] == {"Accept-Encoding": "identity"}
+        assert [
+            headers["Range"] for headers in headers_seen[1:]
+        ] == [f"bytes={17 * index}-" for index in range(1, 12)]
+
+    def test_zero_progress_disconnects_still_exhaust_retry_budget_after_progress(
+        self, monkeypatch,
+    ):
+        """Progress resets the budget, but consecutive zero-byte retries still raise."""
+        import httpx
+
+        payload = b'{"input": "a", "output": "A"}\n{"input": "b", "output": "B"}\n'
+        split = payload.index(b"\n") + 1
+        headers_seen: list[dict[str, str]] = []
+        self._fake_httpx(monkeypatch, [
+            ([payload[:split], httpx.ReadError("dropped")], 200),
+            (httpx.ConnectError("no route"), None),
+            (httpx.ConnectError("no route"), None),
+        ], headers_seen)
+
+        with pytest.raises(httpx.ConnectError):
+            list(ct.iter_hf_stream_rows(ct.WIKI_FILE, retry_delays=(0.0,)))
+
+        assert len(headers_seen) == 3
+        assert headers_seen[1]["Range"] == f"bytes={split}-"
+        assert headers_seen[2]["Range"] == f"bytes={split}-"
+
     def test_server_ignoring_the_range_does_not_duplicate_rows(self, monkeypatch):
         """A 200 on the retry must skip the bytes we already parsed."""
         import httpx
