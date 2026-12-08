@@ -1005,10 +1005,36 @@ def collate_sft(
 def _split_model_head(model: Any) -> tuple[Any, Any] | None:
     """Return ``(trunk, lm_head)`` when the model exposes them, else ``None``."""
     trunk = getattr(model, "model", None)
+    if trunk is None:
+        trunk = getattr(model, "transformer", None)
     head = getattr(model, "lm_head", None)
     if trunk is None or head is None:
         return None
     return trunk, head
+
+
+def _disable_dropout(model: Any) -> int:
+    """Zero every dropout probability for zero-dropout continual fine-tuning.
+
+    ``zenz-v2.5-medium`` was trained with dropout disabled, but its HF config
+    still carries the GPT-2 default ``pdrop=0.1`` values. Resetting both the
+    instantiated modules and the config keeps ``model.train()`` faithful to the
+    checkpoint's original optimization regime. Returns the number of patched
+    dropout modules.
+    """
+    import torch
+
+    patched = 0
+    for module in model.modules():
+        if isinstance(module, torch.nn.Dropout):
+            module.p = 0.0
+            patched += 1
+    config = getattr(model, "config", None)
+    if config is not None:
+        for field in ("resid_pdrop", "embd_pdrop", "attn_pdrop"):
+            if hasattr(config, field):
+                setattr(config, field, 0.0)
+    return patched
 
 
 def completion_only_ce_loss(
@@ -2750,8 +2776,8 @@ PRESETS: dict[str, dict[str, Any]] = {
     },
     "ultra_l4_600k": {
         "description": (
-            "Continual FT on a 24 GB L4 from zenz-v2.5-medium: 300k streamed + "
-            "60k code-mix Stage 1, 240k Stage 2 (75% replay), 16k Mozc SimPO Stage 3"
+            "Continual FT on a 24 GB L4 from zenz-v2.5-medium: 240k streamed + "
+            "40k code-mix Stage 1, 200k Stage 2 (75% replay), 12k Mozc SimPO Stage 3"
         ),
         "base_model": "Miwa-Keita/zenz-v2.5-medium",
         "prompt_style": PROMPT_STYLE_ZENZ_KOTOHA,
@@ -2760,24 +2786,24 @@ PRESETS: dict[str, dict[str, Any]] = {
         "grad_accum": 4,
         "mega_bucket": MEGA_BUCKET,
         "use_grad_checkpointing": False,
-        "stage1_streamed": 300_000,
-        "stage1_code_mix": 60_000,
-        "stage1_lr_start": 3e-5,
+        "stage1_streamed": 240_000,
+        "stage1_code_mix": 40_000,
+        "stage1_lr_start": 2e-5,
         "stage1_lr_end": 5e-6,
-        "stage1_eval_every": 180_000,
-        "stage2_total": 240_000,
-        "stage2_replay": 180_000,
+        "stage1_eval_every": 140_000,
+        "stage2_total": 200_000,
+        "stage2_replay": 150_000,
         "stage2_families": {
-            "retention": 15_000, "interference": 15_000,
-            "register": 15_000, "rag": 15_000,
+            "retention": 12_500, "interference": 12_500,
+            "register": 12_500, "rag": 12_500,
         },
-        "stage2_lr_start": 1.5e-5,
+        "stage2_lr_start": 1e-5,
         "stage2_lr_end": 2e-6,
         "stage2_dev_per_family": 25,
-        "stage3_pairs": 16_000,
-        "stage3_replay": 16_000,
-        "stage3_lr_start": 3e-6,
-        "stage3_lr_end": 3e-7,
+        "stage3_pairs": 12_000,
+        "stage3_replay": 12_000,
+        "stage3_lr_start": 2e-6,
+        "stage3_lr_end": 2e-7,
         "dev_items_per_shard": 250,
         "warmup_ratio": 0.02,
         "simpo_beta": 1.0,
@@ -3048,6 +3074,9 @@ def train_and_export(
     model_dtype = torch.float32
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = _from_pretrained_with_dtype(AutoModelForCausalLM, base, model_dtype).to(device)
+    if prompt_style == PROMPT_STYLE_ZENZ_KOTOHA:
+        _disable_dropout(model)
+        log("zero-dropout enabled for zenz-kotoha continual fine-tuning")
     if torch_compile:
         log("torch.compile enabled")
         model = torch.compile(model)
