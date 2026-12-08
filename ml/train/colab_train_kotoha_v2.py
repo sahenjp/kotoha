@@ -202,11 +202,40 @@ KOTOHA_STOP_STRINGS: tuple[str, ...] = (
 def hira_to_kata(text: str) -> str:
     """Hiragana -> katakana, exactly like ``kotoha_core::romaji::hira_to_kata``.
 
-    Shift first, then NFC. The order matters for readings such as ``わ`` +
-    U+3099: hiragana has no precomposed ``wa``+dakuten, so the pair only folds
-    into ``ヷ`` once the base character has been shifted to katakana.
+    Shift first, then compose dakuten/handakuten exactly like Rust ``compose_mark``
+    and finish with NFC. The order matters for readings such as ``わ`` + U+3099:
+    hiragana has no precomposed ``wa``+dakuten, so the pair only folds into ``ヷ``
+    once the base character has been shifted to katakana. Halfwidth ``ﾞ``/``ﾟ``
+    compose only after a voiceable kana; otherwise the mark is preserved verbatim.
     """
-    return unicodedata.normalize("NFC", text.translate(_HIRA_TO_KATA))
+    pieces: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        codepoint = ord(char)
+        mapped = chr(_HIRA_TO_KATA.get(codepoint, codepoint))
+        mark = text[index + 1] if index + 1 < len(text) else ""
+        if mark in {"\u3099", "\uff9e"}:
+            voiced = ""
+            if mapped == "ウ":
+                voiced = "ヴ"
+            elif mapped in {"ワ", "ヰ", "ヱ", "ヲ"}:
+                voiced = {"ワ": "ヷ", "ヰ": "ヸ", "ヱ": "ヹ", "ヲ": "ヺ"}[mapped]
+            elif mapped == "ヽ":
+                voiced = "ヾ"
+            elif mapped in "カキクケコサシスセソタチツテトハヒフヘホ":
+                voiced = chr(ord(mapped) + 1)
+            if voiced:
+                pieces.append(voiced)
+                index += 2
+                continue
+        elif mark in {"\u309a", "\uff9f"} and mapped in "ハヒフヘホ":
+            pieces.append(chr(ord(mapped) + 2))
+            index += 2
+            continue
+        pieces.append(mapped)
+        index += 1
+    return unicodedata.normalize("NFC", "".join(pieces))
 
 
 def kata_to_hira(text: str) -> str:
@@ -314,8 +343,12 @@ def is_contaminated(reading: str, output: str, banned: frozenset[str]) -> bool:
 
 
 def dev_key(reading: str, output: str) -> str:
-    """Stable identity of a corpus row; used to ban held-out rows from training."""
-    payload = f"{normalize_text(reading)}\t{normalize_text(output)}"
+    """Stable identity of a corpus row; used to ban held-out rows from training.
+
+    Readings are canonicalized to katakana before hashing so hiragana and
+    katakana spellings of the same dev row collapse to one held-out key.
+    """
+    payload = f"{hira_to_kata(normalize_text(reading))}\t{normalize_text(output)}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -568,6 +601,7 @@ def build_code_mix_records(
     seed: int,
     banned: frozenset[str],
     *,
+    held_out_keys: frozenset[str] = frozenset(),
     budget_chars: int = INPUT_BUDGET_CHARS,
 ) -> Iterator[dict[str, Any]]:
     """Synthetic mixed EN/JP developer pairs; a generator, not a materialized list.
@@ -590,6 +624,8 @@ def build_code_mix_records(
             reading = hira_to_kata(reading_tpl.format(kata))
             target = target_tpl.format(ascii_word)
             if is_contaminated(reading, target, banned):
+                continue
+            if held_out_keys and dev_key(reading, target) in held_out_keys:
                 continue
             overhead = len(f"<app:code><ctx>{PROMPT_IN_TAG}{reading}{PROMPT_OUT_TAG}")
             left_ctx = trim_left_ctx_chars(
@@ -614,8 +650,8 @@ def _stage2_record(
     banned: frozenset[str],
     *,
     budget_chars: int = INPUT_BUDGET_CHARS,
-) -> dict[str, Any] | None:
-    """Build one Stage 2 synthetic record for ``family`` (``None`` on rejection)."""
+) -> tuple[dict[str, Any], str, str] | None:
+    """Build one Stage 2 synthetic record plus its raw reading/target identity."""
     if family == "retention":
         kata, kanji = rng.choice(NAME_POOL)
         history = [kanji]
@@ -665,14 +701,45 @@ def _stage2_record(
     left_ctx = trim_left_ctx_chars(
         left_ctx, budget_chars=budget_chars, overhead_chars=overhead,
     )
-    return {
-        "prompt": format_kotoha_prompt(
-            domain=domain, rag=rag, left_ctx=left_ctx, reading=reading_katakana,
-        ),
-        "completion": target,
-        "family": family,
-        "with_ctx": bool(left_ctx),
-    }
+    return (
+        {
+            "prompt": format_kotoha_prompt(
+                domain=domain, rag=rag, left_ctx=left_ctx, reading=reading_katakana,
+            ),
+            "completion": target,
+            "family": family,
+            "with_ctx": bool(left_ctx),
+        },
+        reading,
+        target,
+    )
+
+
+def _iter_stage2_synthetic_with_source(
+    family: str,
+    count: int,
+    *,
+    seed: int,
+    banned: frozenset[str],
+    exclude_keys: frozenset[str] = frozenset(),
+) -> Iterator[tuple[dict[str, Any], str, str]]:
+    """Yield synthetic records with their raw reading/target identity."""
+    if count <= 0:
+        return
+    rng = random.Random(f"{seed}:{family}")
+    emitted = 0
+    attempts = 0
+    max_attempts = max(count * 40, 1000)
+    while emitted < count and attempts < max_attempts:
+        attempts += 1
+        built = _stage2_record(family, rng, banned)
+        if built is None:
+            continue
+        record, reading, target = built
+        if exclude_keys and dev_key(reading, target) in exclude_keys:
+            continue
+        yield record, reading, target
+        emitted += 1
 
 
 def iter_stage2_synthetic(
@@ -685,24 +752,13 @@ def iter_stage2_synthetic(
 ) -> Iterator[dict[str, Any]]:
     """Yield ``count`` Stage 2 synthetic records of one family.
 
-    Records whose row key is in ``exclude_keys`` are skipped, which is how the
-    Stage 2 dev set is kept out of training.
+    Records whose raw ``reading``/``target`` key is in ``exclude_keys`` are
+    skipped, which is how the Stage 2 dev set is kept out of training.
     """
-    if count <= 0:
-        return
-    rng = random.Random(f"{seed}:{family}")
-    emitted = 0
-    attempts = 0
-    max_attempts = max(count * 40, 1000)
-    while emitted < count and attempts < max_attempts:
-        attempts += 1
-        record = _stage2_record(family, rng, banned)
-        if record is None:
-            continue
-        if exclude_keys and dev_key(record["prompt"], record["completion"]) in exclude_keys:
-            continue
+    for record, _reading, _target in _iter_stage2_synthetic_with_source(
+        family, count, seed=seed, banned=banned, exclude_keys=exclude_keys,
+    ):
         yield record
-        emitted += 1
 
 
 def reserve_stage2_dev(
@@ -715,11 +771,11 @@ def reserve_stage2_dev(
     items: list[dict[str, Any]] = []
     keys: set[str] = set()
     for offset, family in enumerate(STAGE2_FAMILIES):
-        generator = iter_stage2_synthetic(
+        generator = _iter_stage2_synthetic_with_source(
             family, per_family, seed=seed + 7919 * (offset + 1), banned=banned,
         )
-        for record in generator:
-            key = dev_key(record["prompt"], record["completion"])
+        for record, reading, target in generator:
+            key = dev_key(reading, target)
             if key in keys:
                 continue
             keys.add(key)
@@ -1164,7 +1220,9 @@ def iter_stage1_records(
     if code_mix <= 0:
         yield from stream_records
         return
-    pending: Iterator[dict[str, Any]] = iter(build_code_mix_records(code_mix, seed, banned))
+    pending: Iterator[dict[str, Any]] = iter(build_code_mix_records(
+        code_mix, seed, banned, held_out_keys=held_out_keys,
+    ))
     stride = max(1, streamed // max(1, code_mix))
     code_done = False
     for index, record in enumerate(stream_records, start=1):
@@ -1256,7 +1314,10 @@ def iter_stage3_records(
         rejected = str(pair.get("rejected") or "").strip()
         if not reading or not chosen or not rejected or chosen == rejected:
             continue
-        if held_out_keys and dev_key(reading, chosen) in held_out_keys:
+        if held_out_keys and (
+            dev_key(reading, chosen) in held_out_keys
+            or dev_key(reading, rejected) in held_out_keys
+        ):
             continue
         if is_contaminated(reading, chosen, banned) or is_contaminated(reading, rejected, banned):
             continue
@@ -1606,11 +1667,12 @@ def evaluate_dev(
                         return_tensors="pt", padding=True, add_special_tokens=True,
                     )
                 encoded = {key: value.to(device) for key, value in encoded.items()}
-                autocast_context = (
-                    torch.amp.autocast("cuda", dtype=torch.float16)
-                    if amp_mode == "fp16" and getattr(device, "type", None) == "cuda"
-                    else contextlib.nullcontext()
-                )
+                autocast_context = contextlib.nullcontext()
+                if getattr(device, "type", None) == "cuda":
+                    if amp_mode == "fp16":
+                        autocast_context = torch.amp.autocast("cuda", dtype=torch.float16)
+                    elif amp_mode == "bf16":
+                        autocast_context = torch.amp.autocast("cuda", dtype=torch.bfloat16)
                 with autocast_context:
                     generated = model.generate(
                         **encoded,
@@ -1680,10 +1742,24 @@ def _make_grad_scaler(torch: Any) -> Any:
 
 
 def _amp_autocast_context(torch: Any, device: Any, amp_mode: str) -> Any:
-    """FP16 autocast on CUDA when requested; otherwise a no-op context."""
-    if amp_mode == "fp16" and getattr(device, "type", None) == "cuda":
+    """Autocast CUDA forwards for FP16/BF16; otherwise a no-op context."""
+    if getattr(device, "type", None) != "cuda":
+        return contextlib.nullcontext()
+    if amp_mode == "fp16":
         return torch.amp.autocast("cuda", dtype=torch.float16)
+    if amp_mode == "bf16":
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
     return contextlib.nullcontext()
+
+
+def _scale_accumulated_gradients(model: Any, factor: float) -> None:
+    """Scale accumulated parameter gradients before clipping/stepping."""
+    if factor == 1.0:
+        return
+    for parameter in model.parameters():
+        gradient = getattr(parameter, "grad", None)
+        if gradient is not None:
+            gradient.mul_(factor)
 
 
 def _LOGGER(message: str) -> None:  # noqa: N802 - module-level sink, patchable
@@ -1821,21 +1897,30 @@ def train_sft_stage(
         nonlocal step, loss_total, window_loss, window_micros
         if window_micros == 0:
             return
+        partial_factor = (
+            grad_accum / window_micros if 0 < window_micros < grad_accum else 1.0
+        )
+        optimizer_stepped = True
         if scaler is not None:
+            scale_before = scaler.get_scale()
             scaler.unscale_(optimizer)
+            _scale_accumulated_gradients(model, partial_factor)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(optimizer)
             scaler.update()
+            optimizer_stepped = scaler.get_scale() >= scale_before
         else:
+            _scale_accumulated_gradients(model, partial_factor)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
-        scheduler.step()
+        if optimizer_stepped:
+            scheduler.step()
+            step += 1
+            loss_total += window_loss / window_micros
         optimizer.zero_grad(set_to_none=True)
-        step += 1
-        loss_total += window_loss / window_micros
         window_loss = 0.0
         window_micros = 0
-        if step % 50 == 0 or step == total_steps:
+        if step and (step % 50 == 0 or step == total_steps):
             _LOGGER(f"{stage_name}: step {step}/{total_steps} loss={loss_total / step:.4f}")
 
     batcher.start()
@@ -1987,21 +2072,30 @@ def train_simpo_stage(
         nonlocal step, loss_total, window_loss, window_micros
         if window_micros == 0:
             return
+        partial_factor = (
+            grad_accum / window_micros if 0 < window_micros < grad_accum else 1.0
+        )
+        optimizer_stepped = True
         if scaler is not None:
+            scale_before = scaler.get_scale()
             scaler.unscale_(optimizer)
+            _scale_accumulated_gradients(model, partial_factor)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(optimizer)
             scaler.update()
+            optimizer_stepped = scaler.get_scale() >= scale_before
         else:
+            _scale_accumulated_gradients(model, partial_factor)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
-        scheduler.step()
+        if optimizer_stepped:
+            scheduler.step()
+            step += 1
+            loss_total += window_loss / window_micros
         optimizer.zero_grad(set_to_none=True)
-        step += 1
-        loss_total += window_loss / window_micros
         window_loss = 0.0
         window_micros = 0
-        if step % 25 == 0 or step == total_steps:
+        if step and (step % 25 == 0 or step == total_steps):
             _LOGGER(f"stage3: step {step}/{total_steps} loss={loss_total / step:.4f}")
 
     pair_batcher.start()
@@ -2020,17 +2114,17 @@ def train_simpo_stage(
                         model, [item["rejected"] for item in payload], pad_id, torch, device,
                     )
                     preference = -F.logsigmoid(beta * (chosen_lp - rejected_lp) - gamma)
-                    loss = (preference - sft_anchor * chosen_lp).sum()
+                    loss = (preference - sft_anchor * chosen_lp).mean()
                     pairs_scored += len(payload)
                 else:
                     batch = collate_sft(payload, pad_id, torch, device)
-                    loss = completion_only_ce_loss(model, **batch) * len(payload)
+                    loss = completion_only_ce_loss(model, **batch)
                     replay_scored += len(payload)
             if scaler is not None:
                 scaler.scale(loss / grad_accum).backward()
             else:
                 (loss / grad_accum).backward()
-            window_loss += float(loss.detach()) / max(1, len(payload))
+            window_loss += float(loss.detach())
             window_micros += 1
             micros += 1
             if micros % grad_accum == 0:
@@ -2217,14 +2311,17 @@ def run_gguf_sanity(
     for prompt in prompts:
         try:
             proc = subprocess.run(
-                [str(binary), "-m", str(gguf_path), "-no-cnv", "-p", prompt,
-                 "-n", str(n_predict), "--temp", "0"],
+                [str(binary), "-m", str(gguf_path), "-no-cnv", "--no-display-prompt",
+                 "-p", prompt, "-n", str(n_predict), "--temp", "0"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                 timeout=timeout,
             )
+            stdout = proc.stdout or ""
+            if stdout.startswith(prompt):
+                stdout = stdout[len(prompt):]
             results.append({
                 "prompt": prompt,
-                "output": truncate_at_stop((proc.stdout or "").strip())[-400:],
+                "output": truncate_at_stop(stdout.strip())[-400:],
                 "error": (proc.stderr or "").strip()[-200:] if proc.returncode else "",
             })
         except subprocess.TimeoutExpired:
@@ -2645,7 +2742,13 @@ def train_and_export(
     tag: str = "v2",
     log: Callable[[str], None] = _LOGGER,
 ) -> dict[str, Any]:
-    """Run the 3-stage curriculum, dev-gate the checkpoints, and export GGUFs."""
+    """Run the 3-stage curriculum, dev-gate the checkpoints, and export GGUFs.
+
+    Both BF16 and FP16 keep FP32 master weights for AdamW; autocast only lowers
+    the forward/backward activations. On sub-12 GB GPUs the automatic runtime
+    config compensates for the extra master-weight/optimizer memory with
+    activation checkpointing plus 8-bit AdamW.
+    """
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     preset = validate_preset(preset_name)
@@ -2678,7 +2781,9 @@ def train_and_export(
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     log(f"eos_token_id={resolve_eos_token_id(tokenizer)} bos={tokenizer.bos_token_id}")
-    model_dtype = torch.bfloat16 if amp_mode == "bf16" else torch.float32
+    # BF16/FP16 autocast must not lower the master weights themselves: small
+    # Stage 2/3 AdamW updates would otherwise round to zero in BF16 storage.
+    model_dtype = torch.float32
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = _from_pretrained_with_dtype(AutoModelForCausalLM, base, model_dtype).to(device)
     if torch_compile:
@@ -3026,7 +3131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         work_dir=plan["work_dir"],
         base_model=plan["base_model"],
         max_minutes=plan["max_minutes"],
-        micro_batch=plan["micro_batch"],
+        micro_batch=args.micro_batch,
         optimizer=plan["optimizer"],
         stage1_rows=plan["stage1"]["streamed"],
         stage1_eval_every=plan["stage1"]["eval_every_rows"],

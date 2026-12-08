@@ -683,14 +683,15 @@ class CharTokenizer:
     def __call__(self, texts, add_special_tokens=True, return_tensors=None, padding=False):
         import torch
 
-        if isinstance(texts, str):
+        single = isinstance(texts, str)
+        if single:
             texts = [texts]
         sequences = [
             ([1] if add_special_tokens else []) + [ord(char) for char in text]
             for text in texts
         ]
         if return_tensors != "pt":
-            return {"input_ids": sequences}
+            return {"input_ids": sequences[0] if single else sequences}
         width = max(len(sequence) for sequence in sequences)
         ids = torch.full((len(sequences), width), self.pad_token_id, dtype=torch.long)
         attention = torch.zeros((len(sequences), width), dtype=torch.long)
