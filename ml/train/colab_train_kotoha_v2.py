@@ -2512,7 +2512,20 @@ def _detect_amp_mode(torch: Any) -> str:
             return "fp32"
     except Exception:  # noqa: BLE001 - broken CUDA probes must not block CPU dry-runs
         return "fp32"
+    get_device_capability = getattr(torch.cuda, "get_device_capability", None)
+    if get_device_capability is not None:
+        try:
+            major, _minor = get_device_capability(0)
+        except Exception:  # noqa: BLE001 - broken capability probes fall through to the BF16 probe
+            major = None
+        if major is not None and major < 8:
+            return "fp16"
     try:
+        if get_device_capability is None:
+            try:
+                return "bf16" if torch.cuda.is_bf16_supported(including_emulation=False) else "fp16"
+            except TypeError:
+                pass
         return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
     except Exception:  # noqa: BLE001 - old torch builds predate the BF16 probe
         return "fp16"

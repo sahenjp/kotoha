@@ -1097,6 +1097,24 @@ def _fake_torch_with_vram(vram_gb: float | None, bf16_supported: bool = True):
     return SimpleNamespace(cuda=FakeCuda)
 
 
+def _fake_torch_with_capability(capability: tuple[int, int], bf16_supported: bool):
+    """Minimal torch CUDA facade exposing a hardware compute capability."""
+    class FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def is_bf16_supported() -> bool:
+            return bf16_supported
+
+        @staticmethod
+        def get_device_capability(_index: int) -> tuple[int, int]:
+            return capability
+
+    return SimpleNamespace(cuda=FakeCuda)
+
+
 class TestGpuRuntimeAdaptation:
     def test_a100_class_gpu_keeps_the_preset_shape(self):
         preset = ct.validate_preset("v2_a100_6m")
@@ -1181,6 +1199,10 @@ class TestAmpMode:
 
     def test_tesla_t4_cuda_without_bf16_support_uses_fp16(self):
         assert ct._detect_amp_mode(_fake_torch_with_vram(15.36, bf16_supported=False)) == "fp16"
+
+    def test_hardware_capability_overrides_software_emulated_bf16(self):
+        assert ct._detect_amp_mode(_fake_torch_with_capability((7, 5), bf16_supported=True)) == "fp16"
+        assert ct._detect_amp_mode(_fake_torch_with_capability((8, 0), bf16_supported=True)) == "bf16"
 
     def test_cpu_uses_fp32(self):
         assert ct._detect_amp_mode(_fake_torch_with_vram(None)) == "fp32"
