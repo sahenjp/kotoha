@@ -1569,7 +1569,7 @@ def evaluate_dev(
     tokenizer: Any,
     dev_items: Sequence[dict[str, Any]],
     *,
-    max_new_tokens: int = 24,
+    max_new_tokens: int = 64,
     batch_size: int = 16,
     log: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -2028,7 +2028,8 @@ def run_command(
     """Run a command, logging it, and raise with its output tail on failure."""
     _LOGGER("$ " + " ".join(str(part) for part in command))
     proc = subprocess.run(
-        [str(part) for part in command], capture_output=True, text=True, timeout=timeout,
+        [str(part) for part in command], capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=timeout,
     )
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip()[-1200:]
@@ -2171,7 +2172,8 @@ def run_gguf_sanity(
             proc = subprocess.run(
                 [str(binary), "-m", str(gguf_path), "-no-cnv", "-p", prompt,
                  "-n", str(n_predict), "--temp", "0"],
-                capture_output=True, text=True, timeout=timeout,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout,
             )
             results.append({
                 "prompt": prompt,
@@ -2468,6 +2470,7 @@ def _resolve_gpu_runtime_config(
     *,
     optimizer: str = "auto",
     force_grad_checkpointing: bool = False,
+    disable_grad_checkpointing: bool = False,
 ) -> dict[str, Any]:
     """Resolve batch shape, checkpointing, and optimizer for the visible GPU.
 
@@ -2479,6 +2482,8 @@ def _resolve_gpu_runtime_config(
     """
     if optimizer not in {"auto", "adamw", "adamw8bit"}:
         raise ValueError(f"unknown optimizer {optimizer!r}")
+    if force_grad_checkpointing and disable_grad_checkpointing:
+        raise ValueError("grad checkpointing cannot be both forced and disabled")
     explicit_micro = requested_micro_batch is not None
     micro_batch = int(requested_micro_batch if explicit_micro else preset["micro_batch"])
     grad_accum = int(preset["grad_accum"])
@@ -2505,7 +2510,10 @@ def _resolve_gpu_runtime_config(
             use_grad_checkpointing = True
             if optimizer == "auto":
                 optimizer_kind = "adamw8bit"
-    if force_grad_checkpointing and not use_grad_checkpointing:
+    if disable_grad_checkpointing and use_grad_checkpointing:
+        _LOGGER("--no-grad-checkpointing: disabling activation checkpointing")
+        use_grad_checkpointing = False
+    elif force_grad_checkpointing and not use_grad_checkpointing:
         _LOGGER("--grad-checkpointing: enabling activation checkpointing")
         use_grad_checkpointing = True
     return {
@@ -2534,7 +2542,9 @@ def train_and_export(
     micro_batch: int | None = None,
     optimizer: str = "auto",
     stage1_rows: int | None = None,
+    stage1_eval_every: int | None = None,
     force_grad_checkpointing: bool = False,
+    disable_grad_checkpointing: bool = False,
     torch_compile: bool = False,
     tag: str = "v2",
     log: Callable[[str], None] = _LOGGER,
@@ -2549,7 +2559,9 @@ def train_and_export(
     max_seq_len = int(preset["max_seq_len"])
     runtime_config = _resolve_gpu_runtime_config(
         preset, torch, micro_batch,
-        optimizer=optimizer, force_grad_checkpointing=force_grad_checkpointing,
+        optimizer=optimizer,
+        force_grad_checkpointing=force_grad_checkpointing,
+        disable_grad_checkpointing=disable_grad_checkpointing,
     )
     plan_micro = int(runtime_config["micro_batch"])
     grad_accum = int(runtime_config["grad_accum"])
@@ -2557,6 +2569,10 @@ def train_and_export(
     dev_per_shard = int(preset["dev_items_per_shard"])
     use_grad_checkpointing = bool(runtime_config["use_grad_checkpointing"])
     stage1_streamed = int(stage1_rows) if stage1_rows is not None else int(preset["stage1_streamed"])
+    stage1_eval_every_rows = (
+        int(stage1_eval_every)
+        if stage1_eval_every is not None else int(preset["stage1_eval_every"])
+    )
 
     log(f"loading {base}")
     tokenizer = AutoTokenizer.from_pretrained(base)
@@ -2652,7 +2668,7 @@ def train_and_export(
         max_seq_len=max_seq_len,
         use_grad_checkpointing=use_grad_checkpointing,
         optimizer_kind=optimizer_kind,
-        eval_every_rows=int(preset["stage1_eval_every"]),
+        eval_every_rows=stage1_eval_every_rows,
         eval_fn=stage1_eval,
         evals=metrics["stage1_progress"],
     )
@@ -2803,8 +2819,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="optimizer implementation (auto picks 8-bit AdamW under 12 GB)")
     parser.add_argument("--stage1-rows", type=int, default=None,
                         help="override the preset number of streamed Stage 1 rows")
-    parser.add_argument("--grad-checkpointing", action="store_true",
-                        help="force activation checkpointing on")
+    checkpointing = parser.add_mutually_exclusive_group()
+    checkpointing.add_argument("--grad-checkpointing", action="store_true",
+                               help="force activation checkpointing on")
+    checkpointing.add_argument("--no-grad-checkpointing", action="store_true",
+                               help="disable automatic activation checkpointing")
+    parser.add_argument("--stage1-eval-every", type=int, default=None,
+                        help="override the Stage 1 periodic dev-eval row interval")
     parser.add_argument("--content-dir", default=str(CONTENT_DIR))
     parser.add_argument("--out-dir", default=None)
     parser.add_argument("--work-dir", default=None)
@@ -2838,6 +2859,7 @@ def resolve_plan(args: argparse.Namespace) -> dict[str, Any]:
         "grad_accum": preset["grad_accum"],
         "optimizer": getattr(args, "optimizer", "auto"),
         "grad_checkpointing": bool(getattr(args, "grad_checkpointing", False)),
+        "no_grad_checkpointing": bool(getattr(args, "no_grad_checkpointing", False)),
         "effective_batch": micro_batch * preset["grad_accum"],
         "max_seq_len": preset["max_seq_len"],
         "mega_bucket": preset["mega_bucket"],
@@ -2845,7 +2867,11 @@ def resolve_plan(args: argparse.Namespace) -> dict[str, Any]:
             "streamed": stage1_streamed,
             "code_mix": preset["stage1_code_mix"],
             "lr": f"{preset['stage1_lr_start']:g} -> {preset['stage1_lr_end']:g}",
-            "eval_every_rows": preset["stage1_eval_every"],
+            "eval_every_rows": (
+                int(args.stage1_eval_every)
+                if getattr(args, "stage1_eval_every", None) is not None
+                else preset["stage1_eval_every"]
+            ),
         },
         "stage2": {
             "total": preset["stage2_total"],
@@ -2898,7 +2924,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         micro_batch=plan["micro_batch"],
         optimizer=plan["optimizer"],
         stage1_rows=plan["stage1"]["streamed"],
+        stage1_eval_every=plan["stage1"]["eval_every_rows"],
         force_grad_checkpointing=plan["grad_checkpointing"],
+        disable_grad_checkpointing=plan["no_grad_checkpointing"],
         torch_compile=plan["compile"],
         tag=args.tag,
     )

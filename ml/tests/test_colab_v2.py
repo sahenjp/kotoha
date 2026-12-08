@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import json
 import re
 import sys
@@ -734,6 +735,10 @@ class TestEvaluateDev:
     def test_empty_dev_set_is_zero(self):
         assert ct.evaluate_dev(None, None, [])["items"] == 0
 
+    def test_default_max_new_tokens_allows_longer_wikipedia_targets(self):
+        parameter = inspect.signature(ct.evaluate_dev).parameters["max_new_tokens"]
+        assert parameter.default == 64
+
 
 # --------------------------------------------------------------------------
 # Streaming helpers
@@ -1040,6 +1045,35 @@ class TestExportPlumbing:
         ]
 
 
+class TestSubprocessDecoding:
+    def test_run_command_replaces_non_utf8_stderr(self):
+        proc = ct.run_command([
+            sys.executable, "-c",
+            "import sys; sys.stderr.buffer.write(b'\\xc4')",
+        ])
+        assert "\ufffd" in proc.stderr
+
+    def test_run_gguf_sanity_replaces_non_utf8_output_and_error(self, tmp_path):
+        binary_dir = tmp_path / "bin"
+        binary_dir.mkdir()
+        binary = binary_dir / "llama-completion"
+        binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "sys.stdout.buffer.write(b'out\\xc4')\n"
+            "sys.stderr.buffer.write(b'err\\xc4')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        binary.chmod(0o755)
+
+        results = ct.run_gguf_sanity(
+            tmp_path / "model.gguf", binary_dir, prompts=["prompt"], timeout=5.0,
+        )
+        assert "\ufffd" in results[0]["output"]
+        assert "\ufffd" in results[0]["error"]
+
+
 # --------------------------------------------------------------------------
 # Local GPU adaptation and optimizer selection
 # --------------------------------------------------------------------------
@@ -1118,6 +1152,23 @@ class TestGpuRuntimeAdaptation:
         assert config["micro_batch"] == 64
         assert config["grad_accum"] == 2
         assert config["use_grad_checkpointing"] is True
+
+    def test_no_grad_checkpointing_disables_tiny_gpu_auto_checkpointing(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        config = ct._resolve_gpu_runtime_config(
+            preset, _fake_torch_with_vram(8.0), None, disable_grad_checkpointing=True,
+        )
+        assert config["micro_batch"] == 16
+        assert config["use_grad_checkpointing"] is False
+        assert config["optimizer"] == "adamw8bit"
+
+    def test_conflicting_checkpointing_overrides_are_rejected(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        with pytest.raises(ValueError, match="both forced and disabled"):
+            ct._resolve_gpu_runtime_config(
+                preset, _fake_torch_with_vram(8.0), None,
+                force_grad_checkpointing=True, disable_grad_checkpointing=True,
+            )
 
 
 class _FakeParameter:
@@ -1223,6 +1274,24 @@ class TestCliOverrides:
         assert plan["stage1"]["streamed"] == 2_000
         assert plan["optimizer"] == "auto"
         assert plan["grad_checkpointing"] is False
+        assert plan["no_grad_checkpointing"] is False
+        assert plan["stage1"]["eval_every_rows"] == 1_000
+
+    def test_no_grad_checkpointing_and_stage1_eval_every_are_in_the_plan(self):
+        args = ct.build_arg_parser().parse_args([
+            "--dry-run", "--preset", "v2_smoke",
+            "--no-grad-checkpointing", "--stage1-eval-every", "250",
+        ])
+        plan = ct.resolve_plan(args)
+        assert plan["grad_checkpointing"] is False
+        assert plan["no_grad_checkpointing"] is True
+        assert plan["stage1"]["eval_every_rows"] == 250
+
+    def test_grad_checkpointing_flags_are_mutually_exclusive(self):
+        with pytest.raises(SystemExit):
+            ct.build_arg_parser().parse_args([
+                "--grad-checkpointing", "--no-grad-checkpointing",
+            ])
 
 
 # --------------------------------------------------------------------------
