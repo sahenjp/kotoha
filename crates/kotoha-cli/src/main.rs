@@ -156,7 +156,7 @@ enum Commands {
         top_k: usize,
         /// Weight subtracted against scaled lattice cost in `rescore`/`hybrid` mode.
         /// Defaults to 0.0 for `rescore` compatibility and 0.35 for `hybrid`.
-        #[arg(long, allow_negative_numbers = true)]
+        #[arg(long, allow_negative_numbers = true, value_parser = parse_lattice_weight)]
         lattice_weight: Option<f32>,
         /// Fuse the multi-tier context engine (history, interference guard, app domain).
         #[arg(long)]
@@ -357,17 +357,13 @@ impl<'a> Pipeline<'a> {
 
         let hints = self.hints(request)?;
         let format = self.options.prompt_format;
-        let boosts = if format == PromptFormat::KotohaV1 && hints.is_none() {
-            self.boosts(request, None)
-        } else {
-            None
-        };
+        // Merge `--use-history` exact-match boosts with the context-tier boosts
+        // for every prompt format, so ZenzV3/KotohaZenz lattice drafts observe
+        // the same history as KotohaV1 instead of a default-constructed lattice.
+        let boosts = self.boosts(request, hints.as_ref());
         let options = ConvertOptions {
             prefix_constraint: self.options.prefix.as_deref(),
-            history_boosts: hints
-                .as_ref()
-                .map(|hints| &hints.history_boosts)
-                .or(boosts.as_ref()),
+            history_boosts: boosts.as_ref(),
             dynamic_entries: hints
                 .as_ref()
                 .map_or_else(Vec::new, |hints| hints.dynamic_entries.clone()),
@@ -482,7 +478,6 @@ fn convert_neural(
     }
 
     let spans = hints.map_or(&[][..], |hints| hints.spans.as_slice());
-    let defaults = ConvertOptions::default();
     convert_with_spans(reading, request.context, spans, |reading, context| {
         let mut input = PromptInput::new(reading, context);
         if format == PromptFormat::KotohaZenz {
@@ -491,7 +486,7 @@ fn convert_neural(
                 hints.map_or("", |hints| hints.rag_context.as_str()),
             );
         }
-        convert(input, &defaults)
+        convert(input, options)
     })
 }
 
@@ -643,6 +638,21 @@ fn compile_command(
 
 fn normalize_reading(input: &str) -> String {
     kata_to_hira(input)
+}
+
+/// Clap value parser for `--lattice-weight`: rejects NaN, infinite, and
+/// negative weights so a nonsense neural/lattice mixture fails at startup.
+fn parse_lattice_weight(value: &str) -> Result<f32, String> {
+    let weight: f32 = value
+        .parse()
+        .map_err(|_| format!("invalid lattice weight: {value:?}"))?;
+    if !weight.is_finite() {
+        return Err(format!("lattice weight must be finite, got {weight}"));
+    }
+    if weight < 0.0 {
+        return Err(format!("lattice weight must be >= 0.0, got {weight}"));
+    }
+    Ok(weight)
 }
 
 fn make_boosts(pairs: &[HistoryPair], boost: i32) -> HistoryBoosts {
@@ -919,6 +929,94 @@ mod tests {
         .expect("convert");
         assert_eq!(calls, 1);
         assert_eq!(output, "佳苗です");
+    }
+
+    #[test]
+    fn zenz_formats_forward_history_options_instead_of_defaults() {
+        for format in [PromptFormat::ZenzV3, PromptFormat::KotohaZenz] {
+            let history = [HistoryPair {
+                reading: "カナエ".into(),
+                surface: "佳苗".into(),
+            }];
+            let request = ConversionRequest {
+                reading: "かなえさん",
+                context: "",
+                history: &history,
+                app_domain: "chat",
+            };
+            let hints = ContextHints::resolve(
+                request.reading,
+                request.context,
+                request.app_domain,
+                &history,
+            )
+            .expect("resolve");
+            let boosts = make_boosts(request.history, -500);
+            let options = ConvertOptions {
+                dynamic_entries: hints.dynamic_entries.clone(),
+                history_boosts: Some(&boosts),
+                ..ConvertOptions::default()
+            };
+            let mut calls = 0;
+            convert_neural(
+                format,
+                request.reading,
+                &request,
+                Some(&hints),
+                &options,
+                |_, draft_options| {
+                    calls += 1;
+                    assert_eq!(
+                        draft_options.history_boosts,
+                        options.history_boosts,
+                        "{format:?} must forward history boosts to the lattice"
+                    );
+                    assert_eq!(
+                        draft_options.dynamic_entries.len(),
+                        options.dynamic_entries.len(),
+                        "{format:?} must forward dynamic entries to the lattice"
+                    );
+                    Ok("model output".to_owned())
+                },
+            )
+            .expect("convert");
+            assert!(calls > 0, "{format:?} never invoked the converter");
+        }
+    }
+
+    #[test]
+    fn zenz_formats_forward_use_history_boosts_without_context_tiers() {
+        for format in [PromptFormat::ZenzV3, PromptFormat::KotohaZenz] {
+            let history = [HistoryPair {
+                reading: "キョウ".into(),
+                surface: "今日".into(),
+            }];
+            let request = ConversionRequest {
+                reading: "きょう",
+                context: "",
+                history: &history,
+                app_domain: "",
+            };
+            let boosts = make_boosts(request.history, -500);
+            let options = ConvertOptions {
+                history_boosts: Some(&boosts),
+                ..ConvertOptions::default()
+            };
+            let mut calls = 0;
+            convert_neural(format, request.reading, &request, None, &options, |_, draft_options| {
+                calls += 1;
+                assert_eq!(
+                    draft_options
+                        .history_boosts
+                        .and_then(|boosts| boosts.get(&("きょう".to_owned(), "今日".to_owned()))),
+                    Some(&-500),
+                    "{format:?} must forward --use-history boosts to the lattice"
+                );
+                Ok("model output".to_owned())
+            })
+            .expect("convert");
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]

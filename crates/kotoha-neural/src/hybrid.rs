@@ -20,6 +20,13 @@ pub struct HybridConversion {
 
 /// Hybrid converter: verify Mozc's top-1 in one pass, and only rescore the
 /// lattice when the neural model disagrees or would continue past the draft.
+///
+/// Note on the fast path: the one-pass agreement shortcut is a speed-first
+/// heuristic. It is strictly equivalent to running the full `rescore` pipeline
+/// only when `lattice_weight == 0.0` and the neural argmax continuation after
+/// the draft is exactly the EOS/stop token; lattice-cost tie-breaking and any
+/// nonzero lattice weight can reorder candidates in ways a single greedy
+/// verification pass cannot observe.
 pub struct HybridConverter<'a> {
     pub engine: &'a mut LlamaEngine,
     pub lexicon: &'a dyn Lexicon,
@@ -73,7 +80,9 @@ impl<'a> HybridConverter<'a> {
         let prompt_tokens = self.engine.tokenize_prompt(input, format)?;
         let paths =
             Lattice::new().convert_nbest(self.lexicon, input.reading, top_k, options.clone());
-        let Some(draft) = paths.first().filter(|draft| !draft.surface.is_empty()) else {
+        // Pick the first non-empty candidate surface as the draft, skipping
+        // empty leading candidates that would tokenize to nothing.
+        let Some(draft) = paths.iter().find(|path| !path.surface.is_empty()) else {
             return Ok(HybridConversion {
                 surface: String::new(),
                 fast_path: false,
@@ -83,15 +92,43 @@ impl<'a> HybridConverter<'a> {
             });
         };
 
+        // When the lattice only produced a single unique non-empty surface,
+        // neither verification nor rescoring can change the outcome: there is
+        // no alternative surface for the neural stage to prefer. Return it
+        // immediately without spending any neural pass.
+        let unique_count = paths
+            .iter()
+            .filter(|path| !path.surface.is_empty())
+            .map(|path| path.surface.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if unique_count <= 1 {
+            return Ok(HybridConversion {
+                surface: draft.surface.clone(),
+                fast_path: false,
+                verified: None,
+                rescored: None,
+                latency: started.elapsed(),
+            });
+        }
+
         let draft_tokens = self
             .engine
             .tokenize_with_options(&draft.surface, false, true)?;
         let stop_tokens = self.engine.stop_tokens_for_prompt(format)?;
+        // Verification can fail for over-long drafts (e.g. the draft plus the
+        // prompt exceeds the context window). Fall back to lattice rescoring
+        // instead of aborting; if rescoring also fails, its error propagates
+        // as a clean `NeuralError`.
         let verified = self
             .engine
-            .verify_draft(&prompt_tokens, &draft_tokens, &stop_tokens)?;
+            .verify_draft(&prompt_tokens, &draft_tokens, &stop_tokens)
+            .ok();
 
-        if verified.matched_all && verified.eos_after_draft {
+        if let Some(verified) = verified
+            && verified.matched_all
+            && verified.eos_after_draft
+        {
             return Ok(HybridConversion {
                 surface: draft.surface.clone(),
                 fast_path: true,
@@ -112,7 +149,7 @@ impl<'a> HybridConverter<'a> {
         Ok(HybridConversion {
             surface,
             fast_path: false,
-            verified: Some(verified),
+            verified,
             rescored: Some(rescored),
             latency: started.elapsed(),
         })

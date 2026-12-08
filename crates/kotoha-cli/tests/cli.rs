@@ -465,6 +465,57 @@ fn convert_rejects_neural_modes_without_a_model() {
 }
 
 #[test]
+fn convert_rejects_invalid_lattice_weight_values() {
+    let (root, kdict) = compile_fixture();
+    for value in ["nan", "inf", "-inf", "-0.5", "NaN", "Infinity"] {
+        let output = Command::new(binary())
+            .args([
+                "convert",
+                "--dict",
+                kdict.to_str().expect("utf8 path"),
+                "--lattice-weight",
+                value,
+                "キョウ",
+            ])
+            .output()
+            .expect("run convert");
+        assert!(
+            !output.status.success(),
+            "--lattice-weight {value} unexpectedly succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // `-inf` never reaches the value parser because clap rejects it as an
+        // unknown flag-like argument first; either way the CLI exits non-zero
+        // with a clean error instead of accepting a nonsense weight.
+        assert!(
+            stderr.contains("lattice weight")
+                || stderr.contains("invalid value")
+                || stderr.contains("unexpected argument"),
+            "--lattice-weight {value} stderr: {stderr}"
+        );
+    }
+    for value in ["0", "0.0", "0.35", "1e2"] {
+        let output = Command::new(binary())
+            .args([
+                "convert",
+                "--dict",
+                kdict.to_str().expect("utf8 path"),
+                "--lattice-weight",
+                value,
+                "キョウ",
+            ])
+            .output()
+            .expect("run convert");
+        assert!(
+            output.status.success(),
+            "--lattice-weight {value} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn convert_hybrid_mode_accepts_lattice_weight_on_cpu() {
     let model = std::env::var_os("KOTOHA_TEST_GGUF")
         .map(PathBuf::from)
