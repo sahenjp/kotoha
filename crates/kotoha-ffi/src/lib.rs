@@ -79,11 +79,18 @@ struct NeuralRequest {
     rag: String,
 }
 
+fn neural_app_domain(format: PromptFormat, domain: AppDomain) -> &'static str {
+    match (format, domain) {
+        (PromptFormat::KotohaV1 | PromptFormat::KotohaZenz, AppDomain::General) => "generic",
+        (_, domain) => domain.as_tag(),
+    }
+}
+
 impl NeuralRequest {
     fn format_rag(snapshot: &ContextSnapshot, format: PromptFormat) -> String {
         match format {
             PromptFormat::ZenzV3 => snapshot.format_rag_prefix(),
-            PromptFormat::KotohaV1 => snapshot
+            PromptFormat::KotohaZenz | PromptFormat::KotohaV1 => snapshot
                 .rag_hints
                 .iter()
                 .map(|hint| format!("{}={}", hint.reading, hint.surface))
@@ -333,7 +340,21 @@ impl KotohaSession {
         let mut converter =
             SpeculativeConverter::new(&mut guard, &lexicon, self.prompt_format)
                 .with_max_rounds(NEURAL_MAX_ROUNDS);
-        match converter.convert(&view.reading, &snapshot.left_context) {
+        let conversion = if self.prompt_format == PromptFormat::KotohaZenz {
+            let rag = NeuralRequest::format_rag(snapshot, self.prompt_format);
+            let input = PromptInput::new(&view.reading, &snapshot.left_context).with_metadata(
+                neural_app_domain(self.prompt_format, snapshot.app_domain),
+                &rag,
+            );
+            converter.convert_with_metadata(
+                input,
+                self.prompt_format,
+                &ConvertOptions::default(),
+            )
+        } else {
+            converter.convert(&view.reading, &snapshot.left_context)
+        };
+        match conversion {
             Ok(conversion) => {
                 if conversion.surface.trim().is_empty() {
                     warn_once(|| {
@@ -1166,10 +1187,7 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
         };
         let snapshot = session.last_snapshot.as_deref();
         let domain = snapshot.map_or(AppDomain::General, |snapshot| snapshot.app_domain);
-        let app_domain = match (session.prompt_format, domain) {
-            (PromptFormat::KotohaV1, AppDomain::General) => "generic",
-            (_, domain) => domain.as_tag(),
-        };
+        let app_domain = neural_app_domain(session.prompt_format, domain);
         let request = NeuralRequest {
             revision: id,
             reading: view.reading,

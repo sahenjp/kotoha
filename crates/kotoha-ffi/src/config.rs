@@ -39,10 +39,12 @@ const USER_DICT_SUFFIX: &str = "kotoha/mozc.kdict";
 /// How the neural stage formats its prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum PromptFormatSetting {
-    /// `KotohaV1` for a Kotoha/LFM2 checkpoint, `ZenzV3` otherwise.
+    /// `KotohaZenz` for a Kotoha Ultra checkpoint, `KotohaV1` for a
+    /// Kotoha/LFM2 checkpoint, and `ZenzV3` otherwise.
     #[default]
     Auto,
     KotohaV1,
+    KotohaZenz,
     ZenzV3,
 }
 
@@ -51,32 +53,24 @@ impl PromptFormatSetting {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "auto" | "detect" => Some(Self::Auto),
             "kotoha" | "kotoha_v1" | "kotohav1" | "lfm2" => Some(Self::KotohaV1),
+            "kotoha-zenz" | "kotoha_zenz" | "kotohazenz" | "zenz-kotoha" | "zenz_kotoha" => {
+                Some(Self::KotohaZenz)
+            }
             "zenz" | "zenz_v3" | "zenzv3" => Some(Self::ZenzV3),
             _ => None,
         }
     }
 
-    /// Resolves `Auto` from the checkpoint filename: the Kotoha/LFM2 chat
-    /// template carries `<app:…><ctx>…<in>…<out>` markers, while everything
-    /// else is treated as a Zenz V3 checkpoint.
+    /// Resolves `Auto` from the checkpoint filename with the same detection
+    /// order as the neural crate.
     pub(crate) fn resolve(self, model_path: Option<&Path>) -> PromptFormat {
         match self {
             Self::KotohaV1 => PromptFormat::KotohaV1,
+            Self::KotohaZenz => PromptFormat::KotohaZenz,
             Self::ZenzV3 => PromptFormat::ZenzV3,
-            Self::Auto => match model_path.and_then(normalized_file_name) {
-                Some(name) if name.contains("kotoha") || name.contains("lfm2") => {
-                    PromptFormat::KotohaV1
-                }
-                _ => PromptFormat::ZenzV3,
-            },
+            Self::Auto => model_path.map_or(PromptFormat::ZenzV3, PromptFormat::detect_from_path),
         }
     }
-}
-
-fn normalized_file_name(path: &Path) -> Option<String> {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| name.to_ascii_lowercase())
 }
 
 /// The resolved runtime configuration.
@@ -483,6 +477,12 @@ mod tests {
     fn prompt_format_auto_detects_kotoha_and_lfm2_checkpoints() {
         assert_eq!(
             PromptFormatSetting::Auto.resolve(Some(Path::new(
+                "/models/kotoha-ultra-310m-v1-Q8_0.gguf"
+            ))),
+            PromptFormat::KotohaZenz
+        );
+        assert_eq!(
+            PromptFormatSetting::Auto.resolve(Some(Path::new(
                 "/models/kotoha-lfm2-350m-Q4_K_M.gguf"
             ))),
             PromptFormat::KotohaV1
@@ -500,6 +500,15 @@ mod tests {
             PromptFormatSetting::ZenzV3.resolve(Some(Path::new("kotoha.gguf"))),
             PromptFormat::ZenzV3,
             "an explicit format always wins"
+        );
+        assert_eq!(
+            PromptFormatSetting::parse("kotoha-zenz"),
+            Some(PromptFormatSetting::KotohaZenz)
+        );
+        assert_eq!(
+            PromptFormatSetting::KotohaZenz.resolve(Some(Path::new("zenz.gguf"))),
+            PromptFormat::KotohaZenz,
+            "an explicit KotohaZenz format always wins"
         );
     }
 

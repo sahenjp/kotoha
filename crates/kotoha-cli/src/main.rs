@@ -91,6 +91,7 @@ enum PromptFormatArg {
     Auto,
     ZenzV3,
     KotohaV1,
+    KotohaZenz,
 }
 
 impl PromptFormatArg {
@@ -98,6 +99,7 @@ impl PromptFormatArg {
         match self {
             Self::Auto => model.map_or(PromptFormat::default(), PromptFormat::detect_from_path),
             Self::ZenzV3 => PromptFormat::ZenzV3,
+            Self::KotohaZenz => PromptFormat::KotohaZenz,
             Self::KotohaV1 => PromptFormat::KotohaV1,
         }
     }
@@ -482,7 +484,14 @@ fn convert_neural(
     let spans = hints.map_or(&[][..], |hints| hints.spans.as_slice());
     let defaults = ConvertOptions::default();
     convert_with_spans(reading, request.context, spans, |reading, context| {
-        convert(PromptInput::new(reading, context), &defaults)
+        let mut input = PromptInput::new(reading, context);
+        if format == PromptFormat::KotohaZenz {
+            input = input.with_metadata(
+                request.app_domain,
+                hints.map_or("", |hints| hints.rag_context.as_str()),
+            );
+        }
+        convert(input, &defaults)
     })
 }
 
@@ -861,6 +870,55 @@ mod tests {
             PromptFormatArg::KotohaV1.resolve(zenz),
             PromptFormat::KotohaV1
         );
+        assert_eq!(
+            PromptFormatArg::KotohaZenz.resolve(zenz),
+            PromptFormat::KotohaZenz
+        );
+        assert_eq!(
+            PromptFormatArg::Auto.resolve(Some(Path::new("kotoha-ultra-310m-v1-Q8_0.gguf"))),
+            PromptFormat::KotohaZenz
+        );
+    }
+
+    #[test]
+    fn kotoha_zenz_carries_metadata_through_span_conversion() {
+        let history = [HistoryPair {
+            reading: "カナエ".into(),
+            surface: "佳苗".into(),
+        }];
+        let request = ConversionRequest {
+            reading: "かなえさんです",
+            context: "先ほどは",
+            history: &history,
+            app_domain: "chat",
+        };
+        let hints = ContextHints::resolve(
+            request.reading,
+            request.context,
+            request.app_domain,
+            &history,
+        )
+        .expect("resolve");
+        let mut calls = 0;
+        let output = convert_neural(
+            PromptFormat::KotohaZenz,
+            request.reading,
+            &request,
+            Some(&hints),
+            &ConvertOptions::default(),
+            |input, _| {
+                calls += 1;
+                assert_eq!(
+                    input,
+                    PromptInput::new("さんです", "先ほどは佳苗")
+                        .with_metadata("chat", "かなえ=佳苗")
+                );
+                Ok("です".to_owned())
+            },
+        )
+        .expect("convert");
+        assert_eq!(calls, 1);
+        assert_eq!(output, "佳苗です");
     }
 
     #[test]
