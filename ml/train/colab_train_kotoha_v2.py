@@ -67,6 +67,7 @@ import math
 import os
 import queue
 import random
+import shutil
 import subprocess
 import sys
 import threading
@@ -143,7 +144,6 @@ DEFAULT_OUT_DIR = CONTENT_DIR / "out"
 DEFAULT_WORK_DIR = CONTENT_DIR / "work"
 
 LLAMA_CPP_GIT = "https://github.com/ggml-org/llama.cpp"
-LLAMA_CPP_DIR = Path(os.environ.get("LLAMA_CPP_DIR", "/content/llama.cpp"))
 
 #: Sequence cap; the completion is always kept and left context is trimmed.
 MAX_SEQ_LEN = 192
@@ -155,10 +155,14 @@ QUEUE_MAXSIZE = 32
 INPUT_BUDGET_CHARS = 512
 #: Rows with a longer reading than this are dropped as unusable.
 MAX_READING_CHARS = 160
-#: A100-class VRAM threshold; below it the micro-batch is halved for an L4.
+#: A100-class VRAM threshold; at or above it the preset shape is kept as-is.
 LARGE_GPU_VRAM_GB = 38.0
+#: Below this VRAM threshold the run needs activation checkpointing and 8-bit AdamW.
+TINY_GPU_VRAM_GB = 12.0
 #: Micro-batch that fits a 24 GB L4 at 192 tokens.
 SMALL_GPU_MICRO_BATCH = 32
+#: Micro-batch used as the automatic ceiling on an 8 GB consumer GPU.
+TINY_GPU_MICRO_BATCH = 16
 
 #: Tokenizer workers would deadlock the prefetch thread with the fast tokenizer.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -1683,6 +1687,45 @@ def _prep_model_for_training(model: Any, *, use_grad_checkpointing: bool) -> Non
             _LOGGER(f"gradient checkpointing unavailable: {exc}")
 
 
+def _build_optimizer(model: Any, lr: float, optimizer_kind: str) -> Any:
+    """Build the optimizer, with an optional bitsandbytes 8-bit AdamW fast path.
+
+    ``adamw8bit`` is opt-in (or selected by the low-VRAM auto configuration). If
+    bitsandbytes is unavailable the run must not die before training starts: log
+    the fallback and use regular AdamW. ``fused=True`` is CUDA-only in PyTorch,
+    so CPU fallback explicitly uses ``fused=False``.
+    """
+    import torch
+
+    kind = optimizer_kind if optimizer_kind != "auto" else "adamw"
+    if kind not in {"adamw", "adamw8bit"}:
+        raise ValueError(f"unknown optimizer {optimizer_kind!r}")
+    params = list(model.parameters())
+    device_type = str(params[0].device.type) if params and hasattr(params[0], "device") else "cpu"
+    fused = device_type == "cuda"
+    if kind == "adamw8bit":
+        try:
+            from bitsandbytes.optim import AdamW8bit
+        except ImportError as exc:
+            _LOGGER(
+                "warning: bitsandbytes is unavailable "
+                f"({exc}); falling back to torch.optim.AdamW"
+            )
+        else:
+            try:
+                return AdamW8bit(
+                    params, lr=lr, betas=(0.9, 0.95), weight_decay=0.01,
+                )
+            except Exception as exc:  # noqa: BLE001 - broken local CUDA/bnb install
+                _LOGGER(
+                    "warning: bitsandbytes AdamW8bit could not initialize "
+                    f"({exc}); falling back to torch.optim.AdamW"
+                )
+    return torch.optim.AdamW(
+        params, lr=lr, betas=(0.9, 0.95), weight_decay=0.01, fused=fused,
+    )
+
+
 def save_checkpoint(model: Any, tokenizer: Any, path: str | os.PathLike[str]) -> Path:
     """Persist model + tokenizer (safetensors) for a later GGUF conversion."""
     target = Path(path)
@@ -1707,6 +1750,7 @@ def train_sft_stage(
     deadline: float,
     max_seq_len: int = MAX_SEQ_LEN,
     use_grad_checkpointing: bool = False,
+    optimizer_kind: str = "adamw",
     eval_every_rows: int | None = None,
     eval_fn: Callable[[str, int], dict[str, Any]] | None = None,
     evals: list[dict[str, Any]] | None = None,
@@ -1723,10 +1767,7 @@ def train_sft_stage(
 
     model.train()
     _prep_model_for_training(model, use_grad_checkpointing=use_grad_checkpointing)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=lr_start, betas=(0.9, 0.95),
-        weight_decay=0.01, fused=True,
-    )
+    optimizer = _build_optimizer(model, lr_start, optimizer_kind)
     effective_batch = max(1, micro_batch * grad_accum)
     total_steps = max(1, planned_rows // effective_batch)
     warmup_steps = max(1, int(total_steps * warmup_ratio))
@@ -1860,6 +1901,7 @@ def train_simpo_stage(
     sft_anchor: float,
     max_seq_len: int = MAX_SEQ_LEN,
     use_grad_checkpointing: bool = False,
+    optimizer_kind: str = "adamw",
 ) -> dict[str, Any]:
     """SimPO on hard negatives, alternating 1:1 with general replay SFT.
 
@@ -1874,10 +1916,7 @@ def train_simpo_stage(
 
     model.train()
     _prep_model_for_training(model, use_grad_checkpointing=use_grad_checkpointing)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=lr_start, betas=(0.9, 0.95),
-        weight_decay=0.01, fused=True,
-    )
+    optimizer = _build_optimizer(model, lr_start, optimizer_kind)
     effective_batch = max(1, micro_batch * grad_accum)
     total_steps = max(1, planned_rows // effective_batch)
     warmup_steps = max(1, int(total_steps * warmup_ratio))
@@ -1997,9 +2036,45 @@ def run_command(
     return proc
 
 
-def ensure_llama_cpp(workdir: str | os.PathLike[str] = LLAMA_CPP_DIR) -> Path:
-    """Clone and CPU-build ``llama-quantize`` + ``llama-completion``."""
-    root = Path(workdir)
+def resolve_llama_cpp_dir(workdir: str | os.PathLike[str]) -> Path:
+    """Resolve where the llama.cpp checkout should live on this machine.
+
+    Colab keeps the historical ``/content/llama.cpp`` location. A local Linux
+    workstation usually has no writable ``/content`` directory, so the checkout
+    goes under the run workdir instead of failing at the filesystem boundary.
+    ``LLAMA_CPP_DIR`` always wins and is read at call time so tests and users can
+    change it without re-importing this module.
+    """
+    override = os.environ.get("LLAMA_CPP_DIR")
+    if override:
+        return Path(override).expanduser()
+    content = Path("/content")
+    if content.is_dir() and os.access(content, os.W_OK):
+        return content / "llama.cpp"
+    return Path(workdir) / "llama.cpp"
+
+
+def ensure_llama_cpp(workdir: str | os.PathLike[str] = DEFAULT_WORK_DIR) -> Path:
+    """Make ``llama-quantize`` + ``llama-completion`` available.
+
+    A machine-wide llama.cpp installation (common on a local workstation) is a
+    fast path: no cmake build is needed. The Python conversion script is still
+    required, so a source checkout is shallow-cloned only when that script is
+    absent. Without system binaries this keeps the original clone + CPU cmake
+    build behavior.
+    """
+    root = resolve_llama_cpp_dir(workdir)
+    system_quantize = shutil.which("llama-quantize")
+    system_completion = shutil.which("llama-completion")
+    if system_quantize and system_completion:
+        if not (root / "convert_hf_to_gguf.py").is_file():
+            root.parent.mkdir(parents=True, exist_ok=True)
+            if not (root / ".git").exists():
+                run_command(["git", "clone", "--depth", "1", LLAMA_CPP_GIT, str(root)])
+        binary_dir = Path(system_quantize).parent
+        _LOGGER(f"using system llama.cpp binaries at {binary_dir}")
+        return binary_dir
+
     binary_dir = root / "build" / "bin"
     if (binary_dir / "llama-quantize").exists() and (binary_dir / "llama-completion").exists():
         _LOGGER(f"llama.cpp already built at {binary_dir}")
@@ -2021,9 +2096,10 @@ def ensure_llama_cpp(workdir: str | os.PathLike[str] = LLAMA_CPP_DIR) -> Path:
 def convert_to_gguf_f16(
     model_dir: str | os.PathLike[str],
     workdir: str | os.PathLike[str],
+    llama_cpp_dir: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Convert a saved HF checkpoint to an f16 GGUF via ``convert_hf_to_gguf.py``."""
-    root = Path(LLAMA_CPP_DIR)
+    root = Path(llama_cpp_dir) if llama_cpp_dir is not None else resolve_llama_cpp_dir(workdir)
     out = Path(workdir) / "kotoha-lfm2-350m-v2-f16.gguf"
     if not (Path(model_dir) / "config.json").is_file():
         raise FileNotFoundError(f"checkpoint has no config.json: {model_dir}")
@@ -2129,8 +2205,9 @@ def export_gguf(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     workdir.mkdir(parents=True, exist_ok=True)
-    binary_dir = ensure_llama_cpp()
-    f16 = convert_to_gguf_f16(model_dir, workdir)
+    llama_cpp_dir = resolve_llama_cpp_dir(workdir)
+    binary_dir = ensure_llama_cpp(workdir)
+    f16 = convert_to_gguf_f16(model_dir, workdir, llama_cpp_dir)
     quants: dict[str, dict[str, Any]] = {}
     for kind in ("Q4_K_M", "Q8_0"):
         out = out_dir / f"kotoha-lfm2-350m-{tag}-{kind}.gguf"
@@ -2374,19 +2451,75 @@ def _setup_runtime(seed: int) -> Any:
     return torch
 
 
+def _cuda_total_vram_gb(torch: Any) -> float | None:
+    """Total VRAM in decimal GB, or ``None`` when CUDA is unavailable."""
+    try:
+        if not torch.cuda.is_available():
+            return None
+        return float(torch.cuda.get_device_properties(0).total_memory) / 1e9
+    except Exception:  # noqa: BLE001 - broken CUDA probes must not block CPU dry-runs
+        return None
+
+
+def _resolve_gpu_runtime_config(
+    preset: dict[str, Any],
+    torch: Any,
+    requested_micro_batch: int | None,
+    *,
+    optimizer: str = "auto",
+    force_grad_checkpointing: bool = False,
+) -> dict[str, Any]:
+    """Resolve batch shape, checkpointing, and optimizer for the visible GPU.
+
+    Colab A100s keep the preset exactly. L4-class cards cap the automatic
+    micro-batch at 32, while sub-12 GB consumer cards cap it at 16 and add
+    activation checkpointing plus 8-bit AdamW. An explicit ``--micro-batch`` is
+    never capped; gradient accumulation is still recalculated from the final
+    micro-batch so the effective batch stays as close as possible to 128.
+    """
+    if optimizer not in {"auto", "adamw", "adamw8bit"}:
+        raise ValueError(f"unknown optimizer {optimizer!r}")
+    explicit_micro = requested_micro_batch is not None
+    micro_batch = int(requested_micro_batch if explicit_micro else preset["micro_batch"])
+    grad_accum = int(preset["grad_accum"])
+    use_grad_checkpointing = bool(preset["use_grad_checkpointing"])
+    optimizer_kind = "adamw" if optimizer == "auto" else optimizer
+    total_gb = _cuda_total_vram_gb(torch)
+
+    if total_gb is not None and total_gb < LARGE_GPU_VRAM_GB:
+        tiny_gpu = total_gb < TINY_GPU_VRAM_GB
+        cap = TINY_GPU_MICRO_BATCH if tiny_gpu else SMALL_GPU_MICRO_BATCH
+        if not explicit_micro and micro_batch > cap:
+            _LOGGER(
+                f"vram {total_gb:.0f} GB < {LARGE_GPU_VRAM_GB:.0f} GB: "
+                f"micro-batch {micro_batch} -> {cap}"
+            )
+            micro_batch = cap
+        grad_accum = max(1, round(TARGET_EFFECTIVE_BATCH / micro_batch))
+        if tiny_gpu:
+            if not use_grad_checkpointing:
+                _LOGGER(
+                    f"vram {total_gb:.0f} GB < {TINY_GPU_VRAM_GB:.0f} GB: "
+                    "enabling activation checkpointing"
+                )
+            use_grad_checkpointing = True
+            if optimizer == "auto":
+                optimizer_kind = "adamw8bit"
+    if force_grad_checkpointing and not use_grad_checkpointing:
+        _LOGGER("--grad-checkpointing: enabling activation checkpointing")
+        use_grad_checkpointing = True
+    return {
+        "micro_batch": micro_batch,
+        "grad_accum": grad_accum,
+        "use_grad_checkpointing": use_grad_checkpointing,
+        "optimizer": optimizer_kind,
+        "vram_gb": total_gb,
+    }
+
+
 def _detect_micro_batch(preset: dict[str, Any], torch: Any, requested: int | None) -> int:
-    """Honour ``--micro-batch`` but shrink it when the GPU has less VRAM than planned."""
-    micro_batch = int(requested or preset["micro_batch"])
-    if requested is not None or not torch.cuda.is_available():
-        return micro_batch
-    total_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-    if total_gb < LARGE_GPU_VRAM_GB and micro_batch > SMALL_GPU_MICRO_BATCH:
-        _LOGGER(
-            f"vram {total_gb:.0f} GB < {LARGE_GPU_VRAM_GB} GB: "
-            f"micro-batch {micro_batch} -> {SMALL_GPU_MICRO_BATCH}"
-        )
-        return SMALL_GPU_MICRO_BATCH
-    return micro_batch
+    """Backward-compatible micro-batch view of :func:`_resolve_gpu_runtime_config`."""
+    return int(_resolve_gpu_runtime_config(preset, torch, requested)["micro_batch"])
 
 
 def train_and_export(
@@ -2399,6 +2532,9 @@ def train_and_export(
     base_model: str | None = None,
     max_minutes: float = 110.0,
     micro_batch: int | None = None,
+    optimizer: str = "auto",
+    stage1_rows: int | None = None,
+    force_grad_checkpointing: bool = False,
     torch_compile: bool = False,
     tag: str = "v2",
     log: Callable[[str], None] = _LOGGER,
@@ -2411,10 +2547,16 @@ def train_and_export(
     torch = _setup_runtime(int(preset["seed"]))
     budget = Budget(max_minutes)
     max_seq_len = int(preset["max_seq_len"])
-    plan_micro = _detect_micro_batch(preset, torch, micro_batch)
-    grad_accum = int(preset["grad_accum"])
+    runtime_config = _resolve_gpu_runtime_config(
+        preset, torch, micro_batch,
+        optimizer=optimizer, force_grad_checkpointing=force_grad_checkpointing,
+    )
+    plan_micro = int(runtime_config["micro_batch"])
+    grad_accum = int(runtime_config["grad_accum"])
+    optimizer_kind = str(runtime_config["optimizer"])
     dev_per_shard = int(preset["dev_items_per_shard"])
-    use_grad_checkpointing = bool(preset["use_grad_checkpointing"])
+    use_grad_checkpointing = bool(runtime_config["use_grad_checkpointing"])
+    stage1_streamed = int(stage1_rows) if stage1_rows is not None else int(preset["stage1_streamed"])
 
     log(f"loading {base}")
     tokenizer = AutoTokenizer.from_pretrained(base)
@@ -2438,6 +2580,8 @@ def train_and_export(
         "micro_batch": plan_micro,
         "grad_accum": grad_accum,
         "effective_batch": plan_micro * grad_accum,
+        "optimizer": optimizer_kind,
+        "stage1_streamed": stage1_streamed,
         "max_minutes": max_minutes,
         "banned_strings": len(banned),
         "dev": {},
@@ -2484,21 +2628,21 @@ def train_and_export(
             "checkpoint": str(checkpoint),
         }
 
-    stage1_rows = int(preset["stage1_streamed"]) + int(preset["stage1_code_mix"])
+    stage1_total_rows = stage1_streamed + int(preset["stage1_code_mix"])
     log(
-        f"stage 1: {preset['stage1_streamed']:,} streamed + "
+        f"stage 1: {stage1_streamed:,} streamed + "
         f"{preset['stage1_code_mix']:,} code-mix rows"
     )
     metrics["stages"]["stage1"] = train_sft_stage(
         model, tokenizer,
         iter_stage1_records(
-            streamed=int(preset["stage1_streamed"]),
+            streamed=stage1_streamed,
             code_mix=int(preset["stage1_code_mix"]),
             banned=banned, held_out_keys=held_out_from_training,
             stats=stage1_stats, seed=int(preset["seed"]),
         ),
         stage_name="stage1",
-        planned_rows=stage1_rows,
+        planned_rows=stage1_total_rows,
         lr_start=float(preset["stage1_lr_start"]),
         lr_end=float(preset["stage1_lr_end"]),
         micro_batch=plan_micro,
@@ -2507,6 +2651,7 @@ def train_and_export(
         deadline=budget.stage_deadline(0.72),
         max_seq_len=max_seq_len,
         use_grad_checkpointing=use_grad_checkpointing,
+        optimizer_kind=optimizer_kind,
         eval_every_rows=int(preset["stage1_eval_every"]),
         eval_fn=stage1_eval,
         evals=metrics["stage1_progress"],
@@ -2543,6 +2688,7 @@ def train_and_export(
             deadline=budget.stage_deadline(0.8),
             max_seq_len=max_seq_len,
             use_grad_checkpointing=use_grad_checkpointing,
+            optimizer_kind=optimizer_kind,
         )
         metrics["stages"]["stage2"]["stream"] = stage2_stats.as_dict()
         save_checkpoint(model, tokenizer, work_path / "ckpt_stage2")
@@ -2593,6 +2739,7 @@ def train_and_export(
             sft_anchor=float(preset["simpo_sft_anchor"]),
             max_seq_len=max_seq_len,
             use_grad_checkpointing=use_grad_checkpointing,
+            optimizer_kind=optimizer_kind,
         )
         save_checkpoint(model, tokenizer, work_path / "ckpt_stage3")
         dev500 = evaluate_dev(model, tokenizer, dev_items, log=log)
@@ -2651,7 +2798,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-minutes", type=float, default=110.0,
                         help="soft wall-clock budget before GGUF export (default 110)")
     parser.add_argument("--micro-batch", type=int, default=None,
-                        help="override the preset micro-batch (auto-shrinks under 30 GB)")
+                        help="override the preset micro-batch (VRAM-aware auto-capping)")
+    parser.add_argument("--optimizer", choices=("auto", "adamw", "adamw8bit"), default="auto",
+                        help="optimizer implementation (auto picks 8-bit AdamW under 12 GB)")
+    parser.add_argument("--stage1-rows", type=int, default=None,
+                        help="override the preset number of streamed Stage 1 rows")
+    parser.add_argument("--grad-checkpointing", action="store_true",
+                        help="force activation checkpointing on")
     parser.add_argument("--content-dir", default=str(CONTENT_DIR))
     parser.add_argument("--out-dir", default=None)
     parser.add_argument("--work-dir", default=None)
@@ -2672,17 +2825,24 @@ def resolve_plan(args: argparse.Namespace) -> dict[str, Any]:
     preset = validate_preset(args.preset)
     seed = args.seed if args.seed is not None else preset["seed"]
     micro_batch = args.micro_batch or preset["micro_batch"]
+    stage1_rows_override = getattr(args, "stage1_rows", None)
+    stage1_streamed = (
+        int(stage1_rows_override)
+        if stage1_rows_override is not None else int(preset["stage1_streamed"])
+    )
     return {
         "preset": args.preset,
         "base_model": args.base_model or preset["base_model"],
         "max_minutes": args.max_minutes,
         "micro_batch": micro_batch,
         "grad_accum": preset["grad_accum"],
+        "optimizer": getattr(args, "optimizer", "auto"),
+        "grad_checkpointing": bool(getattr(args, "grad_checkpointing", False)),
         "effective_batch": micro_batch * preset["grad_accum"],
         "max_seq_len": preset["max_seq_len"],
         "mega_bucket": preset["mega_bucket"],
         "stage1": {
-            "streamed": preset["stage1_streamed"],
+            "streamed": stage1_streamed,
             "code_mix": preset["stage1_code_mix"],
             "lr": f"{preset['stage1_lr_start']:g} -> {preset['stage1_lr_end']:g}",
             "eval_every_rows": preset["stage1_eval_every"],
@@ -2736,6 +2896,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_model=plan["base_model"],
         max_minutes=plan["max_minutes"],
         micro_batch=plan["micro_batch"],
+        optimizer=plan["optimizer"],
+        stage1_rows=plan["stage1"]["streamed"],
+        force_grad_checkpointing=plan["grad_checkpointing"],
         torch_compile=plan["compile"],
         tag=args.tag,
     )

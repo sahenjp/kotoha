@@ -11,8 +11,9 @@ import gzip
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -34,8 +35,9 @@ def _source() -> str:
 class TestStandaloneContract:
     def test_source_has_no_home_paths(self):
         text = _source()
-        assert "/home/" not in text
-        assert not re.search(r"/home/\w", text)
+        home_marker = "/" + "home/"
+        assert home_marker not in text
+        assert not re.search(home_marker + r"\w", text)
         assert "Path.home()" not in text
 
     def test_source_has_no_persistent_storage_sdk(self):
@@ -1036,3 +1038,325 @@ class TestExportPlumbing:
             "kotoha-lfm2-350m-v2-Q4_K_M.gguf",
             "kotoha-lfm2-350m-v2-Q8_0.gguf",
         ]
+
+
+# --------------------------------------------------------------------------
+# Local GPU adaptation and optimizer selection
+# --------------------------------------------------------------------------
+
+
+def _fake_torch_with_vram(vram_gb: float | None):
+    """Minimal torch CUDA facade for runtime-config tests (no PyTorch needed)."""
+    class FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return vram_gb is not None
+
+        @staticmethod
+        def get_device_properties(_index: int):
+            return SimpleNamespace(total_memory=int(vram_gb * 1e9))
+
+    return SimpleNamespace(cuda=FakeCuda)
+
+
+class TestGpuRuntimeAdaptation:
+    def test_a100_class_gpu_keeps_the_preset_shape(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        config = ct._resolve_gpu_runtime_config(preset, _fake_torch_with_vram(40.0), None)
+        assert config["micro_batch"] == 64
+        assert config["grad_accum"] == 2
+        assert config["use_grad_checkpointing"] is False
+        assert config["optimizer"] == "adamw"
+        assert config["vram_gb"] == pytest.approx(40.0)
+
+    def test_l4_class_gpu_caps_micro_batch_and_preserves_effective_batch(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        config = ct._resolve_gpu_runtime_config(preset, _fake_torch_with_vram(24.0), None)
+        assert config["micro_batch"] == 32
+        assert config["grad_accum"] == 4
+        assert config["micro_batch"] * config["grad_accum"] == ct.TARGET_EFFECTIVE_BATCH
+        assert config["use_grad_checkpointing"] is False
+        assert config["optimizer"] == "adamw"
+
+    def test_twelve_gb_boundary_is_medium_not_tiny(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        config = ct._resolve_gpu_runtime_config(preset, _fake_torch_with_vram(12.0), None)
+        assert config["micro_batch"] == 32
+        assert config["grad_accum"] == 4
+        assert config["use_grad_checkpointing"] is False
+        assert config["optimizer"] == "adamw"
+
+    def test_eight_gb_gpu_enables_checkpointing_and_adamw8bit(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        config = ct._resolve_gpu_runtime_config(preset, _fake_torch_with_vram(8.0), None)
+        assert config["micro_batch"] == 16
+        assert config["grad_accum"] == 8
+        assert config["micro_batch"] * config["grad_accum"] == ct.TARGET_EFFECTIVE_BATCH
+        assert config["use_grad_checkpointing"] is True
+        assert config["optimizer"] == "adamw8bit"
+
+    def test_explicit_micro_batch_is_not_capped_but_accumulation_is_rebalanced(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        config = ct._resolve_gpu_runtime_config(preset, _fake_torch_with_vram(8.0), 32)
+        assert config["micro_batch"] == 32
+        assert config["grad_accum"] == 4
+        assert config["use_grad_checkpointing"] is True
+        assert config["optimizer"] == "adamw8bit"
+
+    def test_explicit_optimizer_overrides_low_vram_auto_selection(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        config = ct._resolve_gpu_runtime_config(
+            preset, _fake_torch_with_vram(8.0), None, optimizer="adamw",
+        )
+        assert config["optimizer"] == "adamw"
+
+    def test_grad_checkpointing_flag_forces_checkpointing_on_large_gpus(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        config = ct._resolve_gpu_runtime_config(
+            preset, _fake_torch_with_vram(40.0), None, force_grad_checkpointing=True,
+        )
+        assert config["micro_batch"] == 64
+        assert config["grad_accum"] == 2
+        assert config["use_grad_checkpointing"] is True
+
+
+class _FakeParameter:
+    def __init__(self, device_type: str):
+        self.device = SimpleNamespace(type=device_type)
+
+
+class _FakeModel:
+    def __init__(self, device_type: str = "cpu"):
+        self._params = [_FakeParameter(device_type)]
+
+    def parameters(self):
+        return iter(self._params)
+
+
+def _install_fake_torch(monkeypatch):
+    calls: list[dict[str, object]] = []
+
+    class FakeAdamW:
+        def __init__(self, params, **kwargs):
+            self.params = list(params)
+            self.kwargs = kwargs
+            calls.append(kwargs)
+
+    fake_torch = ModuleType("torch")
+    fake_torch.optim = SimpleNamespace(AdamW=FakeAdamW)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    return FakeAdamW, calls
+
+
+class TestBuildOptimizer:
+    def test_adamw8bit_dispatches_to_bitsandbytes_with_training_hyperparams(self, monkeypatch):
+        _install_fake_torch(monkeypatch)
+        bnb = ModuleType("bitsandbytes")
+        bnb_optim = ModuleType("bitsandbytes.optim")
+        captured: dict[str, object] = {}
+
+        class FakeAdamW8bit:
+            def __init__(self, params, **kwargs):
+                captured["params"] = list(params)
+                captured["kwargs"] = kwargs
+
+        bnb_optim.AdamW8bit = FakeAdamW8bit
+        bnb.optim = bnb_optim
+        monkeypatch.setitem(sys.modules, "bitsandbytes", bnb)
+        monkeypatch.setitem(sys.modules, "bitsandbytes.optim", bnb_optim)
+
+        optimizer = ct._build_optimizer(_FakeModel("cuda"), 1.5e-4, "adamw8bit")
+        assert isinstance(optimizer, FakeAdamW8bit)
+        assert captured["kwargs"] == {
+            "lr": 1.5e-4,
+            "betas": (0.9, 0.95),
+            "weight_decay": 0.01,
+        }
+
+    def test_adamw8bit_falls_back_to_cpu_adamw_without_bitsandbytes(self, monkeypatch):
+        FakeAdamW, calls = _install_fake_torch(monkeypatch)
+        monkeypatch.setitem(sys.modules, "bitsandbytes", None)
+        monkeypatch.delitem(sys.modules, "bitsandbytes.optim", raising=False)
+        messages: list[str] = []
+        monkeypatch.setattr(ct, "_LOGGER", messages.append)
+
+        optimizer = ct._build_optimizer(_FakeModel("cpu"), 2.5e-5, "adamw8bit")
+        assert isinstance(optimizer, FakeAdamW)
+        assert calls[-1]["fused"] is False
+        assert calls[-1]["betas"] == (0.9, 0.95)
+        assert calls[-1]["weight_decay"] == 0.01
+        assert any("bitsandbytes" in message and "falling back" in message for message in messages)
+
+    def test_regular_adamw_uses_fused_only_on_cuda(self, monkeypatch):
+        FakeAdamW, calls = _install_fake_torch(monkeypatch)
+        cpu_optimizer = ct._build_optimizer(_FakeModel("cpu"), 1e-4, "adamw")
+        cuda_optimizer = ct._build_optimizer(_FakeModel("cuda"), 1e-4, "adamw")
+        assert isinstance(cpu_optimizer, FakeAdamW)
+        assert isinstance(cuda_optimizer, FakeAdamW)
+        assert calls[0]["fused"] is False
+        assert calls[1]["fused"] is True
+
+    def test_training_loops_route_through_the_optimizer_factory(self):
+        source = _source()
+        assert source.count("optimizer = _build_optimizer(model, lr_start, optimizer_kind)") == 2
+
+
+# --------------------------------------------------------------------------
+# CLI overrides
+# --------------------------------------------------------------------------
+
+
+class TestCliOverrides:
+    def test_stage1_rows_optimizer_and_checkpointing_are_in_the_plan(self):
+        args = ct.build_arg_parser().parse_args([
+            "--dry-run", "--preset", "v2_smoke", "--stage1-rows", "1234",
+            "--optimizer", "adamw8bit", "--grad-checkpointing",
+        ])
+        plan = ct.resolve_plan(args)
+        assert plan["stage1"]["streamed"] == 1234
+        assert plan["optimizer"] == "adamw8bit"
+        assert plan["grad_checkpointing"] is True
+
+    def test_stage1_rows_defaults_to_the_preset(self):
+        args = ct.build_arg_parser().parse_args(["--dry-run", "--preset", "v2_smoke"])
+        plan = ct.resolve_plan(args)
+        assert plan["stage1"]["streamed"] == 2_000
+        assert plan["optimizer"] == "auto"
+        assert plan["grad_checkpointing"] is False
+
+
+# --------------------------------------------------------------------------
+# llama.cpp location and local fast path
+# --------------------------------------------------------------------------
+
+
+class TestLlamaCppResolution:
+    def test_environment_override_wins(self, monkeypatch, tmp_path):
+        override = tmp_path / "custom-llama"
+        monkeypatch.setenv("LLAMA_CPP_DIR", str(override))
+        assert ct.resolve_llama_cpp_dir(tmp_path / "work") == override
+
+    def test_local_fallback_uses_workdir_when_content_is_unwritable(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("LLAMA_CPP_DIR", raising=False)
+        monkeypatch.setattr(ct.os, "access", lambda _path, _mode: False)
+        workdir = tmp_path / "work"
+        assert ct.resolve_llama_cpp_dir(workdir) == workdir / "llama.cpp"
+
+    def test_convert_uses_the_resolved_workdir_checkout(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("LLAMA_CPP_DIR", raising=False)
+        monkeypatch.setattr(ct.os, "access", lambda _path, _mode: False)
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text("{}", encoding="utf-8")
+        workdir = tmp_path / "work"
+        commands: list[list[str]] = []
+
+        def fake_run(command, **_kwargs):
+            commands.append([str(part) for part in command])
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(ct, "run_command", fake_run)
+        ct.convert_to_gguf_f16(model_dir, workdir)
+        assert commands
+        expected_script = workdir / "llama.cpp" / "convert_hf_to_gguf.py"
+        assert commands[0][1] == str(expected_script)
+        assert "/content/llama.cpp" not in commands[0][1]
+
+    def test_export_passes_the_resolved_checkout_dir_to_the_converter(
+        self, monkeypatch, tmp_path,
+    ):
+        root = tmp_path / "resolved-llama.cpp"
+        monkeypatch.setenv("LLAMA_CPP_DIR", str(root))
+        model_dir = tmp_path / "model"
+        workdir = tmp_path / "work"
+        out_dir = tmp_path / "out"
+        model_dir.mkdir()
+        binary_dir = tmp_path / "bin"
+        captured: dict[str, object] = {}
+
+        monkeypatch.setattr(ct, "ensure_llama_cpp", lambda _workdir: binary_dir)
+
+        def fake_convert(model, work, llama_cpp_dir):
+            captured["model"] = model
+            captured["workdir"] = work
+            captured["llama_cpp_dir"] = llama_cpp_dir
+            return workdir / "model-f16.gguf"
+
+        def fake_quantize(_binary_dir, _source, out, _qtype):
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"gguf")
+            return out
+
+        monkeypatch.setattr(ct, "convert_to_gguf_f16", fake_convert)
+        monkeypatch.setattr(ct, "quantize_gguf", fake_quantize)
+        monkeypatch.setattr(ct, "run_gguf_sanity", lambda *_args, **_kwargs: [])
+
+        result = ct.export_gguf(model_dir, workdir, out_dir)
+        assert captured["llama_cpp_dir"] == root
+        assert captured["model"] == model_dir
+        assert captured["workdir"] == workdir
+        assert set(result["quants"]) == {"Q4_K_M", "Q8_0"}
+
+    def test_system_binaries_fast_path_skips_cmake_and_clone_when_script_exists(
+        self, monkeypatch, tmp_path,
+    ):
+        root = tmp_path / "llama.cpp"
+        root.mkdir()
+        (root / "convert_hf_to_gguf.py").write_text("# converter\n", encoding="utf-8")
+        monkeypatch.setenv("LLAMA_CPP_DIR", str(root))
+        binary_dir = tmp_path / "system-bin"
+        binary_dir.mkdir()
+        monkeypatch.setattr(
+            ct.shutil, "which",
+            lambda name: str(binary_dir / name)
+            if name in {"llama-quantize", "llama-completion"} else None,
+        )
+        commands: list[list[str]] = []
+        monkeypatch.setattr(
+            ct, "run_command",
+            lambda command, **_: commands.append([str(part) for part in command]),
+        )
+
+        assert ct.ensure_llama_cpp(tmp_path / "work") == binary_dir
+        assert commands == []
+
+    def test_system_binaries_fast_path_shallow_clones_only_missing_converter(
+        self, monkeypatch, tmp_path,
+    ):
+        root = tmp_path / "llama.cpp"
+        monkeypatch.setenv("LLAMA_CPP_DIR", str(root))
+        binary_dir = tmp_path / "system-bin"
+        binary_dir.mkdir()
+        monkeypatch.setattr(
+            ct.shutil, "which",
+            lambda name: str(binary_dir / name)
+            if name in {"llama-quantize", "llama-completion"} else None,
+        )
+        commands: list[list[str]] = []
+        monkeypatch.setattr(
+            ct, "run_command",
+            lambda command, **_: commands.append([str(part) for part in command]),
+        )
+
+        assert ct.ensure_llama_cpp(tmp_path / "work") == binary_dir
+        assert len(commands) == 1
+        assert commands[0][:3] == ["git", "clone", "--depth"]
+        assert str(root) in commands[0]
+        assert all("cmake" not in command[0] for command in commands)
+
+    def test_without_system_binaries_cmake_build_is_kept(self, monkeypatch, tmp_path):
+        root = tmp_path / "llama.cpp"
+        (root / ".git").mkdir(parents=True)
+        monkeypatch.setenv("LLAMA_CPP_DIR", str(root))
+        monkeypatch.setattr(ct.shutil, "which", lambda _name: None)
+        commands: list[list[str]] = []
+        monkeypatch.setattr(
+            ct, "run_command",
+            lambda command, **_: commands.append([str(part) for part in command]),
+        )
+
+        assert ct.ensure_llama_cpp(tmp_path / "work") == root / "build" / "bin"
+        cmake_commands = [command for command in commands if command[0] == "cmake"]
+        assert len(cmake_commands) == 2
+        assert cmake_commands[0][1:3] == ["-S", str(root)]
+        assert "llama-quantize" in cmake_commands[1]
