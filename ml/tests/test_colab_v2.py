@@ -532,6 +532,45 @@ class TestCompletionOnlyCrossEntropy:
         with pytest.raises(ValueError, match="no completion token"):
             ct.completion_only_ce_loss(model, input_ids, torch.ones_like(input_ids), labels)
 
+    def test_transformer_trunk_and_lm_head_are_detected(self):
+        model = SimpleNamespace(
+            transformer=SimpleNamespace(name="gpt2-trunk"),
+            lm_head=SimpleNamespace(name="lm-head"),
+        )
+        trunk, head = ct._split_model_head(model)
+        assert trunk is model.transformer
+        assert head is model.lm_head
+
+    def test_disable_dropout_zeroes_modules_and_hf_config(self, monkeypatch):
+        class FakeDropout:
+            def __init__(self, p: float):
+                self.p = p
+
+        fake_torch = ModuleType("torch")
+        fake_torch.nn = SimpleNamespace(Dropout=FakeDropout)
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+        class DropoutModel:
+            def __init__(self):
+                self.drop1 = FakeDropout(0.1)
+                self.drop2 = FakeDropout(0.2)
+                self.config = SimpleNamespace(
+                    resid_pdrop=0.1,
+                    embd_pdrop=0.1,
+                    attn_pdrop=0.1,
+                )
+
+            def modules(self):
+                return [self, self.drop1, self.drop2]
+
+        model = DropoutModel()
+        ct._disable_dropout(model)
+        assert model.drop1.p == 0.0
+        assert model.drop2.p == 0.0
+        assert model.config.resid_pdrop == 0.0
+        assert model.config.embd_pdrop == 0.0
+        assert model.config.attn_pdrop == 0.0
+
 
 # --------------------------------------------------------------------------
 # Prefetch queue
@@ -1679,21 +1718,23 @@ class TestUltraL4Preset:
         assert preset["micro_batch"] == 32
         assert preset["grad_accum"] == 4
         assert preset["mega_bucket"] == 4096
-        assert preset["stage1_streamed"] == 300_000
-        assert preset["stage1_code_mix"] == 60_000
-        assert preset["stage1_lr_start"] == pytest.approx(3e-5)
+        assert preset["stage1_streamed"] == 240_000
+        assert preset["stage1_code_mix"] == 40_000
+        assert preset["stage1_lr_start"] == pytest.approx(2e-5)
         assert preset["stage1_lr_end"] == pytest.approx(5e-6)
-        assert preset["stage1_eval_every"] == 180_000
-        assert preset["stage2_total"] == 240_000
-        assert preset["stage2_replay"] == 180_000
+        assert preset["stage1_eval_every"] == 140_000
+        assert preset["stage2_total"] == 200_000
+        assert preset["stage2_replay"] == 150_000
         assert preset["stage2_families"] == {
-            "retention": 15_000, "interference": 15_000,
-            "register": 15_000, "rag": 15_000,
+            "retention": 12_500, "interference": 12_500,
+            "register": 12_500, "rag": 12_500,
         }
-        assert preset["stage2_lr_start"] == pytest.approx(1.5e-5)
+        assert preset["stage2_lr_start"] == pytest.approx(1e-5)
         assert preset["stage2_lr_end"] == pytest.approx(2e-6)
-        assert preset["stage3_pairs"] == 16_000
-        assert preset["stage3_replay"] == 16_000
+        assert preset["stage3_pairs"] == 12_000
+        assert preset["stage3_replay"] == 12_000
+        assert preset["stage3_lr_start"] == pytest.approx(2e-6)
+        assert preset["stage3_lr_end"] == pytest.approx(2e-7)
         assert preset["dev_items_per_shard"] == 250
 
     def test_ultra_plan_uses_zenz_by_default_and_cli_can_override_it(self):
@@ -1709,6 +1750,63 @@ class TestUltraL4Preset:
             "--dry-run", "--preset", "v2_smoke",
         ]))
         assert v2_plan["prompt_style"] == "kotoha-v1"
+
+    def test_train_and_export_disables_dropout_before_zenz_training(
+        self, monkeypatch, tmp_path,
+    ):
+        transformers = ModuleType("transformers")
+        tokenizer = SimpleNamespace(
+            pad_token_id=None,
+            eos_token="</s>",
+            eos_token_id=2,
+            bos_token_id=None,
+        )
+        transformers.AutoTokenizer = SimpleNamespace(from_pretrained=lambda _base: tokenizer)
+        transformers.AutoModelForCausalLM = object()
+        monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+        class FakeCuda:
+            @staticmethod
+            def is_available() -> bool:
+                return False
+
+        fake_torch = SimpleNamespace(cuda=FakeCuda, float32=object())
+        model = SimpleNamespace()
+        model.to = lambda _device: model
+        monkeypatch.setattr(ct, "_setup_runtime", lambda _seed: fake_torch)
+        monkeypatch.setattr(ct, "_detect_amp_mode", lambda _torch: "fp32")
+        monkeypatch.setattr(
+            ct, "_resolve_gpu_runtime_config",
+            lambda *_args, **_kwargs: {
+                "micro_batch": 32,
+                "grad_accum": 4,
+                "optimizer": "adamw",
+                "use_grad_checkpointing": False,
+            },
+        )
+        monkeypatch.setattr(
+            ct, "_from_pretrained_with_dtype",
+            lambda *_args, **_kwargs: model,
+        )
+        disabled: list[object] = []
+        monkeypatch.setattr(ct, "_disable_dropout", disabled.append)
+
+        def stop_after_wiring(**_kwargs):
+            raise RuntimeError("stop after wiring")
+
+        monkeypatch.setattr(ct, "reserve_dev_set", stop_after_wiring)
+        messages: list[str] = []
+        with pytest.raises(RuntimeError, match="stop after wiring"):
+            ct.train_and_export(
+                preset_name="ultra_l4_600k",
+                banned=frozenset(),
+                stage3_pairs=[],
+                out_dir=tmp_path / "out",
+                work_dir=tmp_path / "work",
+                log=messages.append,
+            )
+        assert disabled == [model]
+        assert "zero-dropout enabled for zenz-kotoha continual fine-tuning" in messages
 
 
 class TestStage3VramGuard:
