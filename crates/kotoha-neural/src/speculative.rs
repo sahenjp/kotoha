@@ -61,39 +61,69 @@ impl<'a> SpeculativeConverter<'a> {
         format: PromptFormat,
         options: &ConvertOptions<'_>,
     ) -> Result<SpeculativeConversion> {
-        if self.should_convert_in_chunks(input, format, options)? {
-            let chunks = split_reading_chunks(input.reading, ZENZ_MAX_CHUNK_CHARS, self.lexicon);
-            if chunks.len() > 1 {
-                return self.convert_chunked(input, format, options, &chunks);
-            }
+        let est_out = estimated_output_tokens(input.reading);
+        let initial_prompt_tokens = self.engine.tokenize_prompt(input, format)?;
+        if !uses_zenz_window(format)
+            || initial_prompt_tokens.len() + est_out <= ZENZ_SAFE_WINDOW_TOKENS
+        {
+            return self.convert_single_chunk_with_prompt(
+                input,
+                format,
+                options,
+                initial_prompt_tokens,
+            );
         }
-        self.convert_single_chunk(input, format, options)
+
+        let trimmed = self.trim_context_to_safe_window(input, format, est_out)?;
+        if trimmed != input.context {
+            let conversion_input = PromptInput {
+                context: &trimmed,
+                ..input
+            };
+            let prompt_tokens = self.engine.tokenize_prompt(conversion_input, format)?;
+            return self.convert_after_window_check(
+                conversion_input,
+                format,
+                options,
+                prompt_tokens,
+            );
+        }
+        self.convert_after_window_check(input, format, options, initial_prompt_tokens)
     }
 
-    fn should_convert_in_chunks(
+    fn convert_after_window_check(
         &mut self,
         input: PromptInput<'_>,
         format: PromptFormat,
         options: &ConvertOptions<'_>,
-    ) -> Result<bool> {
-        if !matches!(format, PromptFormat::ZenzV3 | PromptFormat::KotohaZenz)
-            || options.prefix_constraint.is_some()
-            || input.reading.chars().count() <= ZENZ_MAX_CHUNK_CHARS
-        {
-            return Ok(false);
+        prompt_tokens: Vec<i32>,
+    ) -> Result<SpeculativeConversion> {
+        if prompt_tokens.len() + estimated_output_tokens(input.reading) > ZENZ_SAFE_WINDOW_TOKENS {
+            let empty_ctx_prompt_tokens = if input.context.is_empty() {
+                prompt_tokens.len()
+            } else {
+                let empty_context_input = PromptInput {
+                    context: "",
+                    ..input
+                };
+                self.engine
+                    .tokenize_prompt(empty_context_input, format)?
+                    .len()
+            };
+            if should_convert_in_chunks(input, format, options, empty_ctx_prompt_tokens) {
+                let chunks = split_reading_chunks(
+                    input.reading,
+                    ZENZ_MAX_CHUNK_CHARS,
+                    self.lexicon,
+                    options,
+                );
+                let chunks = self.subdivide_chunks_to_safe_window(&chunks, input, format)?;
+                if chunks.len() > 1 {
+                    return self.convert_chunked(input, format, options, &chunks);
+                }
+            }
         }
-        let empty_context_input = PromptInput {
-            context: "",
-            ..input
-        };
-        let empty_ctx_prompt_tokens = self
-            .engine
-            .tokenize_prompt(empty_context_input, format)?
-            .len();
-        Ok(
-            empty_ctx_prompt_tokens + estimated_output_tokens(input.reading)
-                > ZENZ_SAFE_WINDOW_TOKENS,
-        )
+        self.convert_single_chunk_with_prompt(input, format, options, prompt_tokens)
     }
 
     fn convert_chunked(
@@ -124,7 +154,7 @@ impl<'a> SpeculativeConverter<'a> {
                 .map(|boundary| boundary - chunk_byte_start)
                 .collect::<Vec<_>>();
             let chunk_options = ConvertOptions {
-                prefix_constraint: options.prefix_constraint,
+                prefix_constraint: effective_prefix_constraint(options),
                 forced_boundaries: &forced_boundaries,
                 history_boosts: options.history_boosts,
                 dynamic_entries: options.dynamic_entries.clone(),
@@ -171,10 +201,20 @@ impl<'a> SpeculativeConverter<'a> {
         format: PromptFormat,
         options: &ConvertOptions<'_>,
     ) -> Result<SpeculativeConversion> {
+        let prompt_tokens = self.engine.tokenize_prompt(input, format)?;
+        self.convert_single_chunk_with_prompt(input, format, options, prompt_tokens)
+    }
+
+    fn convert_single_chunk_with_prompt(
+        &mut self,
+        input: PromptInput<'_>,
+        format: PromptFormat,
+        options: &ConvertOptions<'_>,
+        mut prompt_tokens: Vec<i32>,
+    ) -> Result<SpeculativeConversion> {
         let started = Instant::now();
-        let zenz_window = matches!(format, PromptFormat::ZenzV3 | PromptFormat::KotohaZenz);
+        let zenz_window = uses_zenz_window(format);
         let est_out = estimated_output_tokens(input.reading);
-        let mut prompt_tokens = self.engine.tokenize_prompt(input, format)?;
 
         if zenz_window
             && prompt_tokens.len() + est_out > ZENZ_SAFE_WINDOW_TOKENS
@@ -191,16 +231,10 @@ impl<'a> SpeculativeConverter<'a> {
         }
 
         let stop_tokens = self.engine.stop_tokens_for_prompt(format)?;
-        let mut completion_budget = completion_budget(input.reading);
-        if zenz_window {
-            completion_budget = completion_budget.min(
-                ZENZ_SAFE_WINDOW_TOKENS
-                    .saturating_sub(prompt_tokens.len())
-                    .max(8),
-            );
-        }
+        let completion_budget =
+            capped_completion_budget(input.reading, prompt_tokens.len(), zenz_window);
 
-        let mut prefix_constraint = options.prefix_constraint.map(str::to_owned);
+        let mut prefix_constraint = effective_prefix_constraint(options).map(str::to_owned);
         let mut verify_calls = 0_usize;
         let mut total_evaluated_tokens = 0_usize;
         let mut max_cached_prefix_tokens = 0_usize;
@@ -387,6 +421,31 @@ impl<'a> SpeculativeConverter<'a> {
         Ok(trim_context_suffix_chars(input.context, low).to_owned())
     }
 
+    fn subdivide_chunks_to_safe_window<'chunk>(
+        &mut self,
+        chunks: &[&'chunk str],
+        input: PromptInput<'_>,
+        format: PromptFormat,
+    ) -> Result<Vec<&'chunk str>> {
+        let mut subdivided = Vec::new();
+        for &chunk in chunks {
+            let engine = &*self.engine;
+            let mut fits = |candidate: &str| -> Result<bool> {
+                let candidate_input = PromptInput {
+                    reading: candidate,
+                    context: "",
+                    app_domain: input.app_domain,
+                    rag: input.rag,
+                };
+                Ok(engine.tokenize_prompt(candidate_input, format)?.len()
+                    + estimated_output_tokens(candidate)
+                    <= ZENZ_SAFE_WINDOW_TOKENS)
+            };
+            subdivide_chunk_until_fit(chunk, &mut fits, &mut subdivided)?;
+        }
+        Ok(subdivided)
+    }
+
     fn neural_completion(
         &mut self,
         prompt_tokens: &[i32],
@@ -430,6 +489,61 @@ impl<'a> SpeculativeConverter<'a> {
     }
 }
 
+fn uses_zenz_window(format: PromptFormat) -> bool {
+    matches!(format, PromptFormat::ZenzV3 | PromptFormat::KotohaZenz)
+}
+
+fn effective_prefix_constraint<'a>(options: &ConvertOptions<'a>) -> Option<&'a str> {
+    options
+        .prefix_constraint
+        .filter(|prefix| !prefix.is_empty())
+}
+
+fn should_convert_in_chunks(
+    input: PromptInput<'_>,
+    format: PromptFormat,
+    options: &ConvertOptions<'_>,
+    empty_ctx_prompt_tokens: usize,
+) -> bool {
+    uses_zenz_window(format)
+        && effective_prefix_constraint(options).is_none()
+        && input.reading.chars().count() > 1
+        && empty_ctx_prompt_tokens + estimated_output_tokens(input.reading)
+            > ZENZ_SAFE_WINDOW_TOKENS
+}
+
+fn capped_completion_budget(reading: &str, prompt_tokens: usize, zenz_window: bool) -> usize {
+    let budget = completion_budget(reading);
+    if zenz_window {
+        budget.min(ZENZ_SAFE_WINDOW_TOKENS.saturating_sub(prompt_tokens).max(1))
+    } else {
+        budget
+    }
+}
+
+fn subdivide_chunk_until_fit<'a, F>(
+    chunk: &'a str,
+    fits: &mut F,
+    output: &mut Vec<&'a str>,
+) -> Result<()>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    let char_count = chunk.chars().count();
+    if char_count <= 1 || fits(chunk)? {
+        output.push(chunk);
+        return Ok(());
+    }
+
+    let split = byte_index_after_chars(chunk, char_count / 2);
+    if split == 0 || split >= chunk.len() {
+        output.push(chunk);
+        return Ok(());
+    }
+    subdivide_chunk_until_fit(&chunk[..split], fits, output)?;
+    subdivide_chunk_until_fit(&chunk[split..], fits, output)
+}
+
 pub fn completion_budget(reading: &str) -> usize {
     (reading.chars().count() * 2).max(16)
 }
@@ -464,6 +578,7 @@ pub(crate) fn split_reading_chunks<'a>(
     reading: &'a str,
     max_chars: usize,
     lexicon: &dyn Lexicon,
+    options: &ConvertOptions<'_>,
 ) -> Vec<&'a str> {
     if reading.is_empty() {
         return vec![reading];
@@ -471,21 +586,24 @@ pub(crate) fn split_reading_chunks<'a>(
     let max_chars = max_chars.max(1);
     let mut chunks = Vec::new();
     let mut start = 0_usize;
+    let mut remaining_chars = reading.chars().count();
     while start < reading.len() {
         let span = &reading[start..];
-        if span.chars().count() <= max_chars {
+        if remaining_chars <= max_chars {
             chunks.push(span);
             break;
         }
         let boundary = punctuation_chunk_boundary(span, max_chars)
-            .or_else(|| lattice_chunk_boundary(span, max_chars, lexicon))
+            .or_else(|| lattice_chunk_boundary(span, max_chars, lexicon, options))
             .unwrap_or_else(|| byte_index_after_chars(span, max_chars));
         let boundary = if boundary == 0 || boundary > span.len() {
             byte_index_after_chars(span, 1)
         } else {
             boundary
         };
-        chunks.push(&span[..boundary]);
+        let chunk = &span[..boundary];
+        chunks.push(chunk);
+        remaining_chars = remaining_chars.saturating_sub(chunk.chars().count());
         start += boundary;
     }
     chunks
@@ -508,9 +626,23 @@ fn punctuation_chunk_boundary(span: &str, max_chars: usize) -> Option<usize> {
     boundary
 }
 
-fn lattice_chunk_boundary(span: &str, max_chars: usize, lexicon: &dyn Lexicon) -> Option<usize> {
+fn lattice_chunk_boundary(
+    span: &str,
+    max_chars: usize,
+    lexicon: &dyn Lexicon,
+    options: &ConvertOptions<'_>,
+) -> Option<usize> {
+    let lookahead_end = byte_index_after_chars(span, max_chars.saturating_add(16));
+    let lattice_span = &span[..lookahead_end];
+    let lattice_options = ConvertOptions {
+        prefix_constraint: None,
+        forced_boundaries: &[],
+        history_boosts: options.history_boosts,
+        dynamic_entries: options.dynamic_entries.clone(),
+        max_nbest: options.max_nbest,
+    };
     let path = Lattice::new()
-        .convert_nbest(lexicon, span, 1, ConvertOptions::default())
+        .convert_nbest(lexicon, lattice_span, 1, lattice_options)
         .into_iter()
         .next()?;
     let mut boundary = 0_usize;
@@ -541,7 +673,7 @@ fn byte_index_after_chars(text: &str, chars: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kotoha_core::MemoryLexicon;
+    use kotoha_core::{DynamicEntry, MemoryLexicon};
 
     #[test]
     fn completion_budget_is_twice_reading_length_with_floor() {
@@ -581,7 +713,7 @@ mod tests {
     fn split_reading_chunks_returns_a_single_short_chunk() {
         let lexicon = MemoryLexicon::new();
         assert_eq!(
-            split_reading_chunks("きょうは", 55, &lexicon),
+            split_reading_chunks("きょうは", 55, &lexicon, &ConvertOptions::default()),
             vec!["きょうは"]
         );
     }
@@ -590,7 +722,7 @@ mod tests {
     fn split_reading_chunks_prefers_the_rightmost_clause_punctuation() {
         let lexicon = MemoryLexicon::new();
         let reading = "あいうえお、かきくけこ。さしすせそたちつてと";
-        let chunks = split_reading_chunks(reading, 12, &lexicon);
+        let chunks = split_reading_chunks(reading, 12, &lexicon, &ConvertOptions::default());
         assert_eq!(chunks[0], "あいうえお、かきくけこ。");
         assert_eq!(chunks.concat(), reading);
         assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 12));
@@ -603,7 +735,7 @@ mod tests {
             lexicon.insert(reading, reading, 1, 1, 1);
         }
         let reading = "あいうかきくさしすたちつなにぬ";
-        let chunks = split_reading_chunks(reading, 5, &lexicon);
+        let chunks = split_reading_chunks(reading, 5, &lexicon, &ConvertOptions::default());
         assert_eq!(chunks[0], "あいう");
         assert_eq!(chunks.concat(), reading);
         assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
@@ -614,10 +746,95 @@ mod tests {
     fn split_reading_chunks_falls_back_to_utf8_char_boundaries() {
         let lexicon = MemoryLexicon::new();
         let reading = "😀😀😀😀😀😀😀";
-        let chunks = split_reading_chunks(reading, 3, &lexicon);
+        let chunks = split_reading_chunks(reading, 3, &lexicon, &ConvertOptions::default());
         assert_eq!(chunks.concat(), reading);
         assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
         assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 3));
+    }
+
+    #[test]
+    fn empty_prefix_constraint_does_not_suppress_chunking_decision() {
+        let reading = "𠮷".repeat(ZENZ_MAX_CHUNK_CHARS);
+        let input = PromptInput::new(&reading, "");
+        let empty_ctx_prompt_tokens =
+            ZENZ_SAFE_WINDOW_TOKENS - estimated_output_tokens(&reading) + 1;
+        let mut options = ConvertOptions::default();
+
+        let without_prefix = should_convert_in_chunks(
+            input,
+            PromptFormat::ZenzV3,
+            &options,
+            empty_ctx_prompt_tokens,
+        );
+        options.prefix_constraint = Some("");
+        let with_empty_prefix = should_convert_in_chunks(
+            input,
+            PromptFormat::ZenzV3,
+            &options,
+            empty_ctx_prompt_tokens,
+        );
+        options.prefix_constraint = Some("既");
+        let with_prefix = should_convert_in_chunks(
+            input,
+            PromptFormat::ZenzV3,
+            &options,
+            empty_ctx_prompt_tokens,
+        );
+
+        assert!(without_prefix);
+        assert_eq!(with_empty_prefix, without_prefix);
+        assert!(!with_prefix);
+    }
+
+    #[test]
+    fn zenz_completion_budget_never_overshoots_the_safe_window() {
+        assert_eq!(capped_completion_budget("あ", 237, true), 3);
+        assert!(237 + capped_completion_budget("あ", 237, true) <= ZENZ_SAFE_WINDOW_TOKENS);
+        assert_eq!(
+            capped_completion_budget("あ", ZENZ_SAFE_WINDOW_TOKENS, true),
+            1
+        );
+        assert_eq!(capped_completion_budget("あ", usize::MAX, true), 1);
+        assert_eq!(capped_completion_budget("あ", 237, false), 16);
+    }
+
+    #[test]
+    fn dynamic_entries_can_define_a_chunk_boundary_within_max_chars() {
+        let lexicon = MemoryLexicon::new();
+        let reading = "abcdxyz";
+        let plain = split_reading_chunks(reading, 5, &lexicon, &ConvertOptions::default());
+        let mut options = ConvertOptions::default();
+        options.dynamic_entries.push(DynamicEntry {
+            reading: "abcd".to_owned(),
+            surface: "ABCD".to_owned(),
+            lid: 1,
+            rid: 1,
+            cost: -10_000,
+        });
+        let dynamic = split_reading_chunks(reading, 5, &lexicon, &options);
+
+        assert_eq!(dynamic[0], "abcd");
+        assert_ne!(plain[0], dynamic[0]);
+        assert_eq!(dynamic.concat(), reading);
+    }
+
+    #[test]
+    fn subdivision_halves_multibyte_text_with_progress_and_exact_concatenation() {
+        let reading = "𠮷".repeat(9);
+        let mut fits = |chunk: &str| -> Result<bool> { Ok(chunk.chars().count() <= 2) };
+        let mut chunks = Vec::new();
+
+        subdivide_chunk_until_fit(&reading, &mut fits, &mut chunks).unwrap();
+
+        assert_eq!(chunks.concat(), reading);
+        assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.chars().count())
+                .collect::<Vec<_>>(),
+            vec![2, 2, 2, 1, 2]
+        );
     }
 
     #[test]
