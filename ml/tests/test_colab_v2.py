@@ -1600,3 +1600,184 @@ class TestLlamaCppResolution:
         assert len(cmake_commands) == 2
         assert cmake_commands[0][1:3] == ["-S", str(root)]
         assert "llama-quantize" in cmake_commands[1]
+
+
+# --------------------------------------------------------------------------
+# Zenz-Kotoha continual fine-tuning additions
+# --------------------------------------------------------------------------
+
+
+class TestZenzKotohaPromptFormat:
+    def test_context_marker_is_always_present_without_metadata(self):
+        prompt = ct.format_kotoha_prompt(
+            reading="キョウ", prompt_style=ct.PROMPT_STYLE_ZENZ_KOTOHA,
+        )
+        assert prompt == "\uEE02\uEE00キョウ\uEE01"
+
+    def test_left_context_uses_native_private_use_markers(self):
+        prompt = ct.format_kotoha_prompt(
+            reading="キョウ", left_ctx="昨日は雨", prompt_style="zenz-kotoha",
+        )
+        assert prompt == "\uEE02昨日は雨\uEE00キョウ\uEE01"
+
+    def test_non_generic_domain_and_rag_are_encoded_as_metadata(self):
+        prompt = ct.format_kotoha_prompt(
+            domain="chat", rag="かなえ=佳苗", left_ctx="昨日", reading="キョウ",
+            prompt_style="zenz-kotoha",
+        )
+        assert prompt == "\uEE03app=chat;rag=かなえ=佳苗\uEE02昨日\uEE00キョウ\uEE01"
+
+    def test_generic_domain_is_omitted_from_metadata(self):
+        prompt = ct.format_kotoha_prompt(
+            domain="generic", rag="かなえ=佳苗", reading="キョウ",
+            prompt_style="zenz-kotoha",
+        )
+        assert prompt == "\uEE03rag=かなえ=佳苗\uEE02\uEE00キョウ\uEE01"
+
+    def test_target_is_appended_after_the_output_marker(self):
+        prompt = ct.format_kotoha_prompt(
+            reading="キョウ", target="今日", prompt_style="zenz-kotoha",
+        )
+        assert prompt == "\uEE02\uEE00キョウ\uEE01今日"
+
+    def test_zenz_stop_strings_cut_control_tokens_newline_and_eos_text(self):
+        for stop in ("\uEE00", "\uEE01", "\uEE02", "\n", "</s>"):
+            assert ct.truncate_at_stop(f"今日{stop}次", "zenz-kotoha") == "今日"
+        assert ct.prompt_adds_bos("zenz-kotoha") is False
+        assert ct.prompt_adds_bos("kotoha-v1") is True
+
+    def test_zenz_tokenization_does_not_inject_bos_but_appends_explicit_eos(self):
+        tokenizer = FakeTokenizer(eos_token_id=9)
+        prompt = "\uEE02\uEE00キョウ\uEE01"
+        encoded = ct.encode_sft_example(
+            tokenizer, prompt, "今日", prompt_style="zenz-kotoha",
+        )
+        assert encoded["input_ids"] == [ord(char) for char in prompt + "今日"] + [9]
+        assert encoded["input_ids"][0] != 1
+        assert encoded["labels"][-1] == 9
+
+    def test_streamed_and_stage3_records_follow_the_selected_style(self):
+        streamed = ct.record_from_row(
+            {"input": "きょう", "output": "今日", "left_context": "昨日"},
+            banned=frozenset(), prompt_style="zenz-kotoha",
+        )
+        assert streamed is not None
+        assert streamed["prompt"] == "\uEE02昨日\uEE00キョウ\uEE01"
+        pair = next(ct.iter_stage3_records(
+            [{"reading": "きょう", "chosen": "今日", "rejected": "教訓", "left_ctx": "昨日"}],
+            banned=frozenset(), prompt_style="zenz-kotoha",
+        ))
+        assert pair["prompt"] == "\uEE02昨日\uEE00キョウ\uEE01"
+
+
+class TestUltraL4Preset:
+    def test_ultra_l4_600k_matches_the_continual_ft_spec(self):
+        preset = ct.validate_preset("ultra_l4_600k")
+        assert preset["base_model"] == "Miwa-Keita/zenz-v2.5-medium"
+        assert preset["prompt_style"] == "zenz-kotoha"
+        assert preset["max_seq_len"] == 256
+        assert preset["micro_batch"] == 32
+        assert preset["grad_accum"] == 4
+        assert preset["mega_bucket"] == 4096
+        assert preset["stage1_streamed"] == 300_000
+        assert preset["stage1_code_mix"] == 60_000
+        assert preset["stage1_lr_start"] == pytest.approx(3e-5)
+        assert preset["stage1_lr_end"] == pytest.approx(5e-6)
+        assert preset["stage1_eval_every"] == 180_000
+        assert preset["stage2_total"] == 240_000
+        assert preset["stage2_replay"] == 180_000
+        assert preset["stage2_families"] == {
+            "retention": 15_000, "interference": 15_000,
+            "register": 15_000, "rag": 15_000,
+        }
+        assert preset["stage2_lr_start"] == pytest.approx(1.5e-5)
+        assert preset["stage2_lr_end"] == pytest.approx(2e-6)
+        assert preset["stage3_pairs"] == 16_000
+        assert preset["stage3_replay"] == 16_000
+        assert preset["dev_items_per_shard"] == 250
+
+    def test_ultra_plan_uses_zenz_by_default_and_cli_can_override_it(self):
+        default_plan = ct.resolve_plan(ct.build_arg_parser().parse_args([
+            "--dry-run", "--preset", "ultra_l4_600k",
+        ]))
+        assert default_plan["prompt_style"] == "zenz-kotoha"
+        override_plan = ct.resolve_plan(ct.build_arg_parser().parse_args([
+            "--dry-run", "--preset", "ultra_l4_600k", "--prompt-style", "kotoha-v1",
+        ]))
+        assert override_plan["prompt_style"] == "kotoha-v1"
+        v2_plan = ct.resolve_plan(ct.build_arg_parser().parse_args([
+            "--dry-run", "--preset", "v2_smoke",
+        ]))
+        assert v2_plan["prompt_style"] == "kotoha-v1"
+
+
+class TestStage3VramGuard:
+    def test_twenty_four_gb_halves_micro_batch_and_enables_checkpointing(self):
+        assert ct._stage3_simpo_vram_shape(32, 4, False, 24.0) == (16, 8, True, True)
+
+    def test_twenty_eight_gb_boundary_applies_and_large_gpu_does_not(self):
+        assert ct._stage3_simpo_vram_shape(32, 4, False, 28.0) == (16, 8, True, True)
+        assert ct._stage3_simpo_vram_shape(32, 4, False, 28.1) == (32, 4, False, False)
+
+    def test_no_grad_checkpointing_disables_only_stage3_checkpointing(self):
+        assert ct._stage3_simpo_vram_shape(
+            32, 4, False, 24.0, disable_grad_checkpointing=True,
+        ) == (16, 8, False, True)
+
+    def test_training_stage_applies_the_guard_before_batching(self):
+        source = _source()
+        assert "_stage3_simpo_vram_shape(" in source
+        assert "disable_grad_checkpointing=disable_grad_checkpointing" in source
+        assert '"stage3_vram_guard": stage3_vram_guard' in source
+        assert '"stage3_micro_batch": micro_batch' in source
+        assert '"stage3_grad_accum": grad_accum' in source
+
+
+class TestZenzArtifactNames:
+    def test_output_stem_follows_the_prompt_family(self):
+        assert ct.gguf_output_stem("v3", "zenz-kotoha") == "kotoha-ultra-310m-v3"
+        assert ct.gguf_output_stem("v2", "kotoha-v1") == "kotoha-lfm2-350m-v2"
+
+    def test_export_quantized_filenames_use_the_ultra_stem(self, monkeypatch, tmp_path):
+        model_dir = tmp_path / "model"
+        workdir = tmp_path / "work"
+        out_dir = tmp_path / "out"
+        model_dir.mkdir()
+        binary_dir = tmp_path / "bin"
+        quantized: list[Path] = []
+        sanity_kwargs: dict[str, object] = {}
+
+        monkeypatch.setattr(ct, "ensure_llama_cpp", lambda _workdir: binary_dir)
+        monkeypatch.setattr(
+            ct, "convert_to_gguf_f16",
+            lambda *_args, **_kwargs: workdir / "model-f16.gguf",
+        )
+
+        def fake_quantize(_binary_dir, _source, out, _qtype):
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"gguf")
+            quantized.append(out)
+            return out
+
+        def fake_sanity(*_args, **kwargs):
+            sanity_kwargs.update(kwargs)
+            return []
+
+        monkeypatch.setattr(ct, "quantize_gguf", fake_quantize)
+        monkeypatch.setattr(ct, "run_gguf_sanity", fake_sanity)
+        result = ct.export_gguf(
+            model_dir, workdir, out_dir, tag="v3", prompt_style="zenz-kotoha",
+        )
+        assert [path.name for path in quantized] == [
+            "kotoha-ultra-310m-v3-Q4_K_M.gguf",
+            "kotoha-ultra-310m-v3-Q8_0.gguf",
+        ]
+        assert result["quants"]["Q4_K_M"]["filename"] == "kotoha-ultra-310m-v3-Q4_K_M.gguf"
+        assert sanity_kwargs["prompt_style"] == "zenz-kotoha"
+
+    def test_zenz_sanity_prompts_use_private_use_markers(self):
+        prompts = ct.sanity_prompts("zenz-kotoha")
+        assert len(prompts) == 10
+        assert all("\uEE02" in prompt and "\uEE00" in prompt and "\uEE01" in prompt
+                   for prompt in prompts)
+        assert not any(prompt.startswith("<app:") for prompt in prompts)

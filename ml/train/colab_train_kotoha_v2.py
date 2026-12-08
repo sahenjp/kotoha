@@ -89,6 +89,11 @@ __all__ = [
     "kata_to_hira",
     "normalize_text",
     "format_kotoha_prompt",
+    "validate_prompt_style",
+    "prompt_adds_bos",
+    "stop_strings_for_prompt_style",
+    "prompt_overhead_chars",
+    "gguf_output_stem",
     "format_rag_entry",
     "truncate_at_stop",
     "build_banned_strings",
@@ -164,6 +169,8 @@ TINY_GPU_VRAM_GB = 12.0
 SMALL_GPU_MICRO_BATCH = 32
 #: Micro-batch used as the automatic ceiling on an 8 GB consumer GPU.
 TINY_GPU_MICRO_BATCH = 16
+#: SimPO scores chosen and rejected in one step, so Stage 3 halves its shape here.
+STAGE3_SIMPO_VRAM_GB = 28.0
 
 #: Tokenizer workers would deadlock the prefetch thread with the fast tokenizer.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -185,6 +192,13 @@ _KATA_TO_HIRA: dict[int, int] = {kata: hira for hira, kata in _HIRA_TO_KATA.item
 PROMPT_IN_TAG = "<in>"
 PROMPT_OUT_TAG = "<out>"
 DEFAULT_DOMAIN = "generic"
+PROMPT_STYLE_KOTOHA_V1 = "kotoha-v1"
+PROMPT_STYLE_ZENZ_KOTOHA = "zenz-kotoha"
+PROMPT_STYLES: tuple[str, ...] = (PROMPT_STYLE_KOTOHA_V1, PROMPT_STYLE_ZENZ_KOTOHA)
+ZENZ_INPUT_TOKEN = "\uEE00"
+ZENZ_OUTPUT_TOKEN = "\uEE01"
+ZENZ_CONTEXT_TOKEN = "\uEE02"
+ZENZ_METADATA_TOKEN = "\uEE03"
 
 #: Stop strings used to cut a generated continuation (mirrors ``PromptFormat``).
 KOTOHA_STOP_STRINGS: tuple[str, ...] = (
@@ -196,6 +210,15 @@ KOTOHA_STOP_STRINGS: tuple[str, ...] = (
     "<ctx>",
     "<in>",
     "<out>",
+)
+
+#: Zenzai v3 stop strings (mirrors ``PromptFormat::ZenzV3``).
+ZENZ_KOTOHA_STOP_STRINGS: tuple[str, ...] = (
+    ZENZ_INPUT_TOKEN,
+    ZENZ_OUTPUT_TOKEN,
+    ZENZ_CONTEXT_TOKEN,
+    "\n",
+    "</s>",
 )
 
 
@@ -248,6 +271,27 @@ def normalize_text(text: str) -> str:
     return unicodedata.normalize("NFKC", text).strip()
 
 
+def validate_prompt_style(prompt_style: str) -> str:
+    """Return a supported prompt style or raise a clear error."""
+    if prompt_style not in PROMPT_STYLES:
+        raise ValueError(f"unknown prompt style {prompt_style!r}; choose from {PROMPT_STYLES}")
+    return prompt_style
+
+
+def prompt_adds_bos(prompt_style: str) -> bool:
+    """Whether the prompt family prepends BOS during tokenization."""
+    return validate_prompt_style(prompt_style) == PROMPT_STYLE_KOTOHA_V1
+
+
+def stop_strings_for_prompt_style(prompt_style: str) -> tuple[str, ...]:
+    """Stop strings matching the selected inference prompt family."""
+    validate_prompt_style(prompt_style)
+    return (
+        KOTOHA_STOP_STRINGS if prompt_style == PROMPT_STYLE_KOTOHA_V1
+        else ZENZ_KOTOHA_STOP_STRINGS
+    )
+
+
 def format_kotoha_prompt(
     *,
     domain: str = DEFAULT_DOMAIN,
@@ -255,12 +299,30 @@ def format_kotoha_prompt(
     left_ctx: str = "",
     reading: str,
     target: str = "",
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> str:
-    """Render the KotohaV1 prompt (optionally with a suffix ``target``).
+    """Render one training/inference prompt (optionally with a suffix ``target``).
 
-    ``<rag:...>`` is omitted entirely when ``rag`` is empty and an empty domain
-    falls back to ``generic``, matching ``PromptFormat::KotohaV1::render``.
+    The default is byte-identical KotohaV1. ``zenz-kotoha`` uses Zenzai's native
+    private-use control tokens and always writes the context token, matching
+    ``PromptFormat::ZenzV3`` even when the context itself is empty.
     """
+    validate_prompt_style(prompt_style)
+    if prompt_style == PROMPT_STYLE_ZENZ_KOTOHA:
+        meta_parts: list[str] = []
+        if domain and domain != DEFAULT_DOMAIN:
+            meta_parts.append(f"app={domain}")
+        if rag:
+            meta_parts.append(f"rag={rag}")
+        metadata = (
+            ZENZ_METADATA_TOKEN + ";".join(meta_parts) if meta_parts else ""
+        )
+        rendered = (
+            metadata + ZENZ_CONTEXT_TOKEN + left_ctx
+            + ZENZ_INPUT_TOKEN + reading + ZENZ_OUTPUT_TOKEN
+        )
+        return rendered + target if target else rendered
+
     parts = [f"<app:{domain or DEFAULT_DOMAIN}>"]
     if rag:
         parts.append(f"<rag:{rag}>")
@@ -270,14 +332,31 @@ def format_kotoha_prompt(
     return "".join(parts)
 
 
+def prompt_overhead_chars(
+    *,
+    domain: str = DEFAULT_DOMAIN,
+    rag: str = "",
+    reading: str,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
+) -> int:
+    """Fixed prompt-character overhead with an empty left context."""
+    return len(format_kotoha_prompt(
+        domain=domain, rag=rag, left_ctx="", reading=reading, prompt_style=prompt_style,
+    ))
+
+
 def format_rag_entry(reading: str, surface: str) -> str:
     """Clipboard hint in the ``<rag:...>`` layout: hiragana key ``=`` surface."""
     return f"{reading.strip().translate(_KATA_TO_HIRA)}={surface}"
 
 
-def truncate_at_stop(text: str) -> str:
-    """Cut ``text`` at the earliest :data:`KOTOHA_STOP_STRINGS` occurrence."""
-    cuts = [index for index in (text.find(stop) for stop in KOTOHA_STOP_STRINGS) if index >= 0]
+def truncate_at_stop(
+    text: str,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
+) -> str:
+    """Cut ``text`` at the earliest stop string for the prompt family."""
+    stops = stop_strings_for_prompt_style(prompt_style)
+    cuts = [index for index in (text.find(stop) for stop in stops) if index >= 0]
     return text[: min(cuts)] if cuts else text
 
 
@@ -603,6 +682,7 @@ def build_code_mix_records(
     *,
     held_out_keys: frozenset[str] = frozenset(),
     budget_chars: int = INPUT_BUDGET_CHARS,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> Iterator[dict[str, Any]]:
     """Synthetic mixed EN/JP developer pairs; a generator, not a materialized list.
 
@@ -627,13 +707,16 @@ def build_code_mix_records(
                 continue
             if held_out_keys and dev_key(reading, target) in held_out_keys:
                 continue
-            overhead = len(f"<app:code><ctx>{PROMPT_IN_TAG}{reading}{PROMPT_OUT_TAG}")
+            overhead = prompt_overhead_chars(
+                domain="code", rag="", reading=reading, prompt_style=prompt_style,
+            )
             left_ctx = trim_left_ctx_chars(
                 ctx, budget_chars=budget_chars, overhead_chars=overhead,
             )
             yield {
                 "prompt": format_kotoha_prompt(
                     domain="code", rag="", left_ctx=left_ctx, reading=reading,
+                    prompt_style=prompt_style,
                 ),
                 "completion": target,
                 "family": "code_mix",
@@ -650,6 +733,7 @@ def _stage2_record(
     banned: frozenset[str],
     *,
     budget_chars: int = INPUT_BUDGET_CHARS,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> tuple[dict[str, Any], str, str] | None:
     """Build one Stage 2 synthetic record plus its raw reading/target identity."""
     if family == "retention":
@@ -693,10 +777,8 @@ def _stage2_record(
     reading_katakana = hira_to_kata(reading)
     if len(reading_katakana) > MAX_READING_CHARS:
         return None
-    overhead = len(
-        f"<app:{domain}>"
-        + (f"<rag:{rag}>" if rag else "")
-        + f"<ctx>{left_ctx}{PROMPT_IN_TAG}{reading_katakana}{PROMPT_OUT_TAG}"
+    overhead = prompt_overhead_chars(
+        domain=domain, rag=rag, reading=reading_katakana, prompt_style=prompt_style,
     )
     left_ctx = trim_left_ctx_chars(
         left_ctx, budget_chars=budget_chars, overhead_chars=overhead,
@@ -705,6 +787,7 @@ def _stage2_record(
         {
             "prompt": format_kotoha_prompt(
                 domain=domain, rag=rag, left_ctx=left_ctx, reading=reading_katakana,
+                prompt_style=prompt_style,
             ),
             "completion": target,
             "family": family,
@@ -722,6 +805,7 @@ def _iter_stage2_synthetic_with_source(
     seed: int,
     banned: frozenset[str],
     exclude_keys: frozenset[str] = frozenset(),
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> Iterator[tuple[dict[str, Any], str, str]]:
     """Yield synthetic records with their raw reading/target identity."""
     if count <= 0:
@@ -732,7 +816,7 @@ def _iter_stage2_synthetic_with_source(
     max_attempts = max(count * 40, 1000)
     while emitted < count and attempts < max_attempts:
         attempts += 1
-        built = _stage2_record(family, rng, banned)
+        built = _stage2_record(family, rng, banned, prompt_style=prompt_style)
         if built is None:
             continue
         record, reading, target = built
@@ -749,6 +833,7 @@ def iter_stage2_synthetic(
     seed: int,
     banned: frozenset[str],
     exclude_keys: frozenset[str] = frozenset(),
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> Iterator[dict[str, Any]]:
     """Yield ``count`` Stage 2 synthetic records of one family.
 
@@ -757,6 +842,7 @@ def iter_stage2_synthetic(
     """
     for record, _reading, _target in _iter_stage2_synthetic_with_source(
         family, count, seed=seed, banned=banned, exclude_keys=exclude_keys,
+        prompt_style=prompt_style,
     ):
         yield record
 
@@ -766,6 +852,7 @@ def reserve_stage2_dev(
     *,
     seed: int,
     banned: frozenset[str],
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> tuple[list[dict[str, Any]], frozenset[str]]:
     """Hold out ``per_family`` synthetic records per family for Stage 2 dev scoring."""
     items: list[dict[str, Any]] = []
@@ -773,6 +860,7 @@ def reserve_stage2_dev(
     for offset, family in enumerate(STAGE2_FAMILIES):
         generator = _iter_stage2_synthetic_with_source(
             family, per_family, seed=seed + 7919 * (offset + 1), banned=banned,
+            prompt_style=prompt_style,
         )
         for record, reading, target in generator:
             key = dev_key(reading, target)
@@ -801,15 +889,23 @@ def resolve_eos_token_id(tokenizer: Any) -> int:
     return int(eos)
 
 
-def encode_sft_example(tokenizer: Any, prompt: str, target: str) -> dict[str, list[int]]:
+def encode_sft_example(
+    tokenizer: Any,
+    prompt: str,
+    target: str,
+    *,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
+) -> dict[str, list[int]]:
     """Tokenize one example with prompt positions masked to ``-100``.
 
-    The prompt gets ``add_special_tokens=True`` (BOS), the target
-    ``add_special_tokens=False`` followed by exactly one ``tokenizer.eos_token_id``.
+    KotohaV1 prompts take the tokenizer BOS; Zenz-style prompts do not. The
+    target is always tokenized with ``add_special_tokens=False`` and followed by
+    exactly one explicit ``tokenizer.eos_token_id``.
     """
     eos_token_id = resolve_eos_token_id(tokenizer)
+    add_special_tokens = prompt_adds_bos(prompt_style)
     with _TOKENIZER_LOCK:
-        prompt_ids = list(tokenizer(prompt, add_special_tokens=True)["input_ids"])
+        prompt_ids = list(tokenizer(prompt, add_special_tokens=add_special_tokens)["input_ids"])
         target_ids = list(tokenizer(target, add_special_tokens=False)["input_ids"])
     input_ids = prompt_ids + target_ids + [eos_token_id]
     labels = [-100] * len(prompt_ids) + target_ids + [eos_token_id]
@@ -1119,6 +1215,7 @@ def record_from_row(
     stats: StreamStats | None = None,
     domain: str = DEFAULT_DOMAIN,
     budget_chars: int = INPUT_BUDGET_CHARS,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> dict[str, Any] | None:
     """KotohaV1 record from one streamed row, or ``None`` when it must be dropped.
 
@@ -1143,7 +1240,9 @@ def record_from_row(
             stats.contaminated += 1
         return None
     reading_katakana = hira_to_kata(reading)
-    overhead = len(f"<app:{domain}><ctx>{PROMPT_IN_TAG}{reading_katakana}{PROMPT_OUT_TAG}")
+    overhead = prompt_overhead_chars(
+        domain=domain, rag="", reading=reading_katakana, prompt_style=prompt_style,
+    )
     left_ctx = trim_left_ctx_chars(
         left_ctx, budget_chars=budget_chars, overhead_chars=overhead,
     )
@@ -1152,6 +1251,7 @@ def record_from_row(
     return {
         "prompt": format_kotoha_prompt(
             domain=domain, rag="", left_ctx=left_ctx, reading=reading_katakana,
+            prompt_style=prompt_style,
         ),
         "completion": target,
         "family": "streamed",
@@ -1195,12 +1295,14 @@ def iter_filtered_records(
     held_out_keys: frozenset[str] = frozenset(),
     stats: StreamStats | None = None,
     limit: int | None = None,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> Iterator[dict[str, Any]]:
     """Filter a raw row stream down to usable records, stopping at ``limit``."""
     emitted = 0
     for row in rows:
         record = record_from_row(
             row, banned=banned, held_out_keys=held_out_keys, stats=stats,
+            prompt_style=prompt_style,
         )
         if record is None:
             continue
@@ -1219,6 +1321,7 @@ def iter_stage1_records(
     stats: StreamStats | None = None,
     files: Sequence[str] = SHARD_FILES,
     seed: int = 3407,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> Iterator[dict[str, Any]]:
     """Stage 1 corpus: ``streamed`` real rows with ``code_mix`` insertion rate.
 
@@ -1228,12 +1331,13 @@ def iter_stage1_records(
     stream_records = iter_filtered_records(
         iter_mixed_rows(files, stats=stats),
         banned=banned, held_out_keys=held_out_keys, stats=stats, limit=streamed,
+        prompt_style=prompt_style,
     )
     if code_mix <= 0:
         yield from stream_records
         return
     pending: Iterator[dict[str, Any]] = iter(build_code_mix_records(
-        code_mix, seed, banned, held_out_keys=held_out_keys,
+        code_mix, seed, banned, held_out_keys=held_out_keys, prompt_style=prompt_style,
     ))
     stride = max(1, streamed // max(1, code_mix))
     code_done = False
@@ -1258,6 +1362,7 @@ def iter_stage2_records(
     stats: StreamStats | None = None,
     files: Sequence[str] = SHARD_FILES,
     seed: int = 3407,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> Iterator[dict[str, Any]]:
     """Stage 2 corpus: ``replay`` real rows plus ``total - replay`` synthetic ones.
 
@@ -1271,6 +1376,7 @@ def iter_stage2_records(
         iter_filtered_records(
             iter_mixed_rows(files, stats=stats),
             banned=banned, held_out_keys=held_out_keys, stats=stats, limit=replay,
+            prompt_style=prompt_style,
         )
         if replay > 0
         else ()
@@ -1282,6 +1388,7 @@ def iter_stage2_records(
         iter_stage2_synthetic(
             family, int(families.get(family, 0)),
             seed=seed, banned=banned, exclude_keys=held_out_keys,
+            prompt_style=prompt_style,
         )
         for family in STAGE2_FAMILIES
         if int(families.get(family, 0)) > 0
@@ -1310,6 +1417,7 @@ def iter_stage3_records(
     held_out_keys: frozenset[str] = frozenset(),
     limit: int | None = None,
     budget_chars: int = INPUT_BUDGET_CHARS,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> Iterator[dict[str, Any]]:
     """Stage 3 SimPO pairs from the harvested Mozc hard negatives.
 
@@ -1335,7 +1443,9 @@ def iter_stage3_records(
             continue
         domain = str(pair.get("domain") or DEFAULT_DOMAIN)
         reading_katakana = hira_to_kata(reading)
-        overhead = len(f"<app:{domain}><ctx>{PROMPT_IN_TAG}{reading_katakana}{PROMPT_OUT_TAG}")
+        overhead = prompt_overhead_chars(
+            domain=domain, rag="", reading=reading_katakana, prompt_style=prompt_style,
+        )
         left_ctx = trim_left_ctx_chars(
             str(pair.get("left_ctx") or ""),
             budget_chars=budget_chars, overhead_chars=overhead,
@@ -1343,6 +1453,7 @@ def iter_stage3_records(
         yield {
             "prompt": format_kotoha_prompt(
                 domain=domain, rag="", left_ctx=left_ctx, reading=reading_katakana,
+                prompt_style=prompt_style,
             ),
             "chosen": chosen,
             "rejected": rejected,
@@ -1378,6 +1489,7 @@ def reserve_dev_set(
     files: Sequence[str] = SHARD_FILES,
     stats: StreamStats | None = None,
     max_scan_rows: int | None = None,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> tuple[list[dict[str, Any]], frozenset[str]]:
     """Reserve the first ``per_shard`` clean rows of each shard as ``dev_500``.
 
@@ -1395,7 +1507,7 @@ def reserve_dev_set(
             scanned += 1
             if max_scan_rows is not None and scanned > max_scan_rows:
                 break
-            record = record_from_row(row, banned=banned, stats=stats)
+            record = record_from_row(row, banned=banned, stats=stats, prompt_style=prompt_style)
             if record is None:
                 continue
             key = dev_key(str(row.get("input") or ""), str(row.get("output") or ""))
@@ -1454,6 +1566,7 @@ class PrefetchBatcher:
         queue_maxsize: int = QUEUE_MAXSIZE,
         name: str = "stage",
         seed: int = 0xB0A7,
+        prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
     ) -> None:
         if micro_batch <= 0:
             raise ValueError("micro_batch must be positive")
@@ -1464,6 +1577,7 @@ class PrefetchBatcher:
         self._mega_bucket = max(mega_bucket, micro_batch)
         self._name = name
         self._rng = random.Random(seed)
+        self._prompt_style = validate_prompt_style(prompt_style)
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=queue_maxsize)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -1474,7 +1588,10 @@ class PrefetchBatcher:
     def prepare(self, record: dict[str, Any]) -> tuple[int, Any] | None:
         """Return ``(length, payload)`` for bucketing, or ``None`` to skip."""
         encoded = truncate_sft_example(
-            encode_sft_example(self._tokenizer, record["prompt"], record["completion"]),
+            encode_sft_example(
+                self._tokenizer, record["prompt"], record["completion"],
+                prompt_style=self._prompt_style,
+            ),
             self._max_seq_len,
         )
         if encoded is None:
@@ -1566,11 +1683,17 @@ class PairBatcher(PrefetchBatcher):
 
     def prepare(self, record: dict[str, Any]) -> tuple[int, Any] | None:
         chosen = truncate_sft_example(
-            encode_sft_example(self._tokenizer, record["prompt"], record["chosen"]),
+            encode_sft_example(
+                self._tokenizer, record["prompt"], record["chosen"],
+                prompt_style=self._prompt_style,
+            ),
             self._max_seq_len,
         )
         rejected = truncate_sft_example(
-            encode_sft_example(self._tokenizer, record["prompt"], record["rejected"]),
+            encode_sft_example(
+                self._tokenizer, record["prompt"], record["rejected"],
+                prompt_style=self._prompt_style,
+            ),
             self._max_seq_len,
         )
         if chosen is None or rejected is None:
@@ -1647,6 +1770,7 @@ def evaluate_dev(
     batch_size: int = 16,
     log: Callable[[str], None] | None = None,
     amp_mode: str = "bf16",
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> dict[str, Any]:
     """Greedy-decode every dev prompt and report Acc@1 plus CER.
 
@@ -1676,7 +1800,8 @@ def evaluate_dev(
                 with _TOKENIZER_LOCK:
                     encoded = tokenizer(
                         [item["prompt"] for item in chunk],
-                        return_tensors="pt", padding=True, add_special_tokens=True,
+                        return_tensors="pt", padding=True,
+                        add_special_tokens=prompt_adds_bos(prompt_style),
                     )
                 encoded = {key: value.to(device) for key, value in encoded.items()}
                 autocast_context = contextlib.nullcontext()
@@ -1698,7 +1823,7 @@ def evaluate_dev(
                 with _TOKENIZER_LOCK:
                     texts = tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
                 for item, text in zip(chunk, texts):
-                    hypothesis = truncate_at_stop(text).strip()
+                    hypothesis = truncate_at_stop(text, prompt_style).strip()
                     reference = str(item["target"]).strip()
                     if hypothesis == reference:
                         correct += 1
@@ -1866,6 +1991,7 @@ def train_sft_stage(
     eval_fn: Callable[[str, int], dict[str, Any]] | None = None,
     evals: list[dict[str, Any]] | None = None,
     amp_mode: str = "bf16",
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> dict[str, Any]:
     """Completion-only SFT over a streamed corpus with cosine LR.
 
@@ -1901,7 +2027,7 @@ def train_sft_stage(
     next_eval = eval_every_rows or 0
     batcher = SftBatcher(
         records, tokenizer, micro_batch=micro_batch,
-        max_seq_len=max_seq_len, name=stage_name,
+        max_seq_len=max_seq_len, name=stage_name, prompt_style=prompt_style,
     )
     optimizer.zero_grad(set_to_none=True)
 
@@ -2015,6 +2141,23 @@ def _mean_completion_logprobs(
     return -losses.sum(dim=1) / mask.sum(dim=1)
 
 
+def _stage3_simpo_vram_shape(
+    micro_batch: int,
+    grad_accum: int,
+    use_grad_checkpointing: bool,
+    vram_gb: float | None,
+    *,
+    disable_grad_checkpointing: bool = False,
+) -> tuple[int, int, bool, bool]:
+    """Halve Stage 3 micro-batches on <=28 GB GPUs unless explicitly disabled."""
+    if vram_gb is not None and vram_gb <= STAGE3_SIMPO_VRAM_GB:
+        checkpointing = use_grad_checkpointing or not disable_grad_checkpointing
+        if disable_grad_checkpointing:
+            checkpointing = False
+        return max(4, micro_batch // 2), grad_accum * 2, checkpointing, True
+    return micro_batch, grad_accum, use_grad_checkpointing, False
+
+
 def train_simpo_stage(
     model: Any,
     tokenizer: Any,
@@ -2035,6 +2178,8 @@ def train_simpo_stage(
     use_grad_checkpointing: bool = False,
     optimizer_kind: str = "adamw",
     amp_mode: str = "bf16",
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
+    disable_grad_checkpointing: bool = False,
 ) -> dict[str, Any]:
     """SimPO on hard negatives, alternating 1:1 with general replay SFT.
 
@@ -2047,6 +2192,16 @@ def train_simpo_stage(
     import torch.nn.functional as F
     from torch.optim.lr_scheduler import LambdaLR
 
+    vram_gb = _cuda_total_vram_gb(torch)
+    micro_batch, grad_accum, use_grad_checkpointing, stage3_vram_guard = _stage3_simpo_vram_shape(
+        micro_batch, grad_accum, use_grad_checkpointing, vram_gb,
+        disable_grad_checkpointing=disable_grad_checkpointing,
+    )
+    if stage3_vram_guard:
+        _LOGGER(
+            f"stage3: vram {vram_gb:.0f} GB <= {STAGE3_SIMPO_VRAM_GB:.0f} GB; "
+            f"micro-batch {micro_batch} with activation checkpointing"
+        )
     model.train()
     _prep_model_for_training(model, use_grad_checkpointing=use_grad_checkpointing)
     optimizer = _build_optimizer(model, lr_start, optimizer_kind)
@@ -2072,11 +2227,11 @@ def train_simpo_stage(
     stopped_early = False
     pair_batcher = PairBatcher(
         pairs, tokenizer, micro_batch=micro_batch, max_seq_len=max_seq_len,
-        name="stage3-pairs", seed=0x51A9,
+        name="stage3-pairs", seed=0x51A9, prompt_style=prompt_style,
     )
     replay_batcher = SftBatcher(
         replay, tokenizer, micro_batch=micro_batch, max_seq_len=max_seq_len,
-        name="stage3-replay", seed=0x51AA,
+        name="stage3-replay", seed=0x51AA, prompt_style=prompt_style,
     )
     optimizer.zero_grad(set_to_none=True)
 
@@ -2160,7 +2315,12 @@ def train_simpo_stage(
         "gamma": gamma,
         "sft_anchor": sft_anchor,
         "max_seq_len": max_seq_len,
+        "micro_batch": micro_batch,
+        "grad_accum": grad_accum,
+        "stage3_micro_batch": micro_batch,
+        "stage3_grad_accum": grad_accum,
         "grad_checkpointing": use_grad_checkpointing,
+        "stage3_vram_guard": stage3_vram_guard,
         "time_budget_reached": stopped_early,
     }
     del optimizer, scheduler
@@ -2247,14 +2407,25 @@ def ensure_llama_cpp(workdir: str | os.PathLike[str] = DEFAULT_WORK_DIR) -> Path
     return binary_dir
 
 
+def gguf_output_stem(
+    tag: str = "v2",
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
+) -> str:
+    """Artifact filename stem that truthfully reflects the prompt/model family."""
+    validate_prompt_style(prompt_style)
+    family = "kotoha-ultra-310m" if prompt_style == PROMPT_STYLE_ZENZ_KOTOHA else "kotoha-lfm2-350m"
+    return f"{family}-{tag}"
+
+
 def convert_to_gguf_f16(
     model_dir: str | os.PathLike[str],
     workdir: str | os.PathLike[str],
     llama_cpp_dir: str | os.PathLike[str] | None = None,
+    output_stem: str = "kotoha-lfm2-350m-v2",
 ) -> Path:
     """Convert a saved HF checkpoint to an f16 GGUF via ``convert_hf_to_gguf.py``."""
     root = Path(llama_cpp_dir) if llama_cpp_dir is not None else resolve_llama_cpp_dir(workdir)
-    out = Path(workdir) / "kotoha-lfm2-350m-v2-f16.gguf"
+    out = Path(workdir) / f"{output_stem}-f16.gguf"
     if not (Path(model_dir) / "config.json").is_file():
         raise FileNotFoundError(f"checkpoint has no config.json: {model_dir}")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -2272,27 +2443,47 @@ def quantize_gguf(binary_dir: Path, source: Path, out: Path, qtype: str) -> Path
     return out
 
 
-def sanity_prompts() -> list[str]:
+def sanity_prompts(prompt_style: str = PROMPT_STYLE_KOTOHA_V1) -> list[str]:
     """Ten greedy prompts covering generic, ctx, rag, code, chat, mail, terminal."""
     return [
-        format_kotoha_prompt(reading=hira_to_kata("きょうはいいってんきですね")),
-        format_kotoha_prompt(reading=hira_to_kata("ゆめをかなえる")),
+        format_kotoha_prompt(
+            reading=hira_to_kata("きょうはいいってんきですね"), prompt_style=prompt_style,
+        ),
+        format_kotoha_prompt(
+            reading=hira_to_kata("ゆめをかなえる"), prompt_style=prompt_style,
+        ),
         format_kotoha_prompt(
             domain="chat", left_ctx="佳苗", reading=hira_to_kata("かなえさんにれんらくする"),
+            prompt_style=prompt_style,
         ),
         format_kotoha_prompt(
             rag=format_rag_entry("カナエ", "佳苗"), reading=hira_to_kata("ゆめをかなえる"),
+            prompt_style=prompt_style,
         ),
-        format_kotoha_prompt(domain="code", reading=hira_to_kata("ぎっとでこみっとする")),
+        format_kotoha_prompt(
+            domain="code", reading=hira_to_kata("ぎっとでこみっとする"),
+            prompt_style=prompt_style,
+        ),
         format_kotoha_prompt(
             domain="code", left_ctx="CIでだけ失敗する", reading=hira_to_kata("ろぐをみる"),
+            prompt_style=prompt_style,
         ),
-        format_kotoha_prompt(domain="chat", reading=hira_to_kata("あとでれんらくするね")),
-        format_kotoha_prompt(domain="mail", reading=hira_to_kata("よろしくおねがいいたします")),
-        format_kotoha_prompt(domain="terminal", reading=hira_to_kata("こまんどがみつかりません")),
+        format_kotoha_prompt(
+            domain="chat", reading=hira_to_kata("あとでれんらくするね"),
+            prompt_style=prompt_style,
+        ),
+        format_kotoha_prompt(
+            domain="mail", reading=hira_to_kata("よろしくおねがいいたします"),
+            prompt_style=prompt_style,
+        ),
+        format_kotoha_prompt(
+            domain="terminal", reading=hira_to_kata("こまんどがみつかりません"),
+            prompt_style=prompt_style,
+        ),
         format_kotoha_prompt(
             domain="mail", rag=format_rag_entry("アビーム", "アビーム"),
             left_ctx="2024年4月15日", reading=hira_to_kata("あびーむにれんらくした"),
+            prompt_style=prompt_style,
         ),
     ]
 
@@ -2304,6 +2495,7 @@ def run_gguf_sanity(
     *,
     n_predict: int = 24,
     timeout: float = 180.0,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> list[dict[str, str]]:
     """Run the sanity prompts through ``llama-completion`` in raw mode.
 
@@ -2316,7 +2508,7 @@ def run_gguf_sanity(
         if candidate.exists():
             binary = candidate
             break
-    prompts = list(prompts if prompts is not None else sanity_prompts())
+    prompts = list(prompts if prompts is not None else sanity_prompts(prompt_style))
     if binary is None:
         return [{"prompt": prompt, "output": "", "error": "no llama binary"} for prompt in prompts]
     results: list[dict[str, str]] = []
@@ -2333,7 +2525,7 @@ def run_gguf_sanity(
                 stdout = stdout[len(prompt):]
             results.append({
                 "prompt": prompt,
-                "output": truncate_at_stop(stdout.strip())[-400:],
+                "output": truncate_at_stop(stdout.strip(), prompt_style)[-400:],
                 "error": (proc.stderr or "").strip()[-200:] if proc.returncode else "",
             })
         except subprocess.TimeoutExpired:
@@ -2357,6 +2549,7 @@ def export_gguf(
     *,
     tag: str = "v2",
     log: Callable[[str], None] = _LOGGER,
+    prompt_style: str = PROMPT_STYLE_KOTOHA_V1,
 ) -> dict[str, Any]:
     """Convert, quantize to Q4_K_M + Q8_0, sanity-check, and hash the artifacts."""
     workdir = Path(workdir)
@@ -2365,10 +2558,22 @@ def export_gguf(
     workdir.mkdir(parents=True, exist_ok=True)
     llama_cpp_dir = resolve_llama_cpp_dir(workdir)
     binary_dir = ensure_llama_cpp(workdir)
-    f16 = convert_to_gguf_f16(model_dir, workdir, llama_cpp_dir)
+    output_stem = gguf_output_stem(tag, prompt_style)
+    # Tests commonly substitute a narrow 3-argument fake; only pass the stem when
+    # the active converter implementation supports the keyword.
+    import inspect
+
+    convert_parameters = inspect.signature(convert_to_gguf_f16).parameters
+    convert_kwargs = (
+        {"output_stem": output_stem}
+        if "output_stem" in convert_parameters
+        or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in convert_parameters.values())
+        else {}
+    )
+    f16 = convert_to_gguf_f16(model_dir, workdir, llama_cpp_dir, **convert_kwargs)
     quants: dict[str, dict[str, Any]] = {}
     for kind in ("Q4_K_M", "Q8_0"):
-        out = out_dir / f"kotoha-lfm2-350m-{tag}-{kind}.gguf"
+        out = out_dir / f"{output_stem}-{kind}.gguf"
         quantize_gguf(binary_dir, f16, out, kind)
         quants[kind] = {
             "path": str(out),
@@ -2377,7 +2582,9 @@ def export_gguf(
             "size": out.stat().st_size,
         }
         log(f"export: {out.name} {quants[kind]['size'] / 1e6:.1f} MB")
-    sanity = run_gguf_sanity(out_dir / quants["Q4_K_M"]["filename"], binary_dir)
+    sanity = run_gguf_sanity(
+        out_dir / quants["Q4_K_M"]["filename"], binary_dir, prompt_style=prompt_style,
+    )
     return {"f16": str(f16), "quants": quants, "sanity": sanity}
 
 
@@ -2439,6 +2646,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "50 dev items, Q4_K_M + Q8_0 export"
         ),
         "base_model": BASE_MODEL,
+        "prompt_style": PROMPT_STYLE_KOTOHA_V1,
         "max_seq_len": MAX_SEQ_LEN,
         "micro_batch": 8,
         "grad_accum": 16,
@@ -2472,6 +2680,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "Stage 1, 400k Stage 2 (80% real replay), 20k real Mozc SimPO Stage 3"
         ),
         "base_model": BASE_MODEL,
+        "prompt_style": PROMPT_STYLE_KOTOHA_V1,
         "max_seq_len": MAX_SEQ_LEN,
         "micro_batch": 64,
         "grad_accum": 2,
@@ -2508,6 +2717,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "32 x grad-accum 4, 250k Stage 2, 12k real Mozc SimPO Stage 3"
         ),
         "base_model": BASE_MODEL,
+        "prompt_style": PROMPT_STYLE_KOTOHA_V1,
         "max_seq_len": MAX_SEQ_LEN,
         "micro_batch": 32,
         "grad_accum": 4,
@@ -2538,10 +2748,47 @@ PRESETS: dict[str, dict[str, Any]] = {
         "simpo_sft_anchor": 0.5,
         "seed": 3407,
     },
+    "ultra_l4_600k": {
+        "description": (
+            "Continual FT on a 24 GB L4 from zenz-v2.5-medium: 300k streamed + "
+            "60k code-mix Stage 1, 240k Stage 2 (75% replay), 16k Mozc SimPO Stage 3"
+        ),
+        "base_model": "Miwa-Keita/zenz-v2.5-medium",
+        "prompt_style": PROMPT_STYLE_ZENZ_KOTOHA,
+        "max_seq_len": 256,
+        "micro_batch": 32,
+        "grad_accum": 4,
+        "mega_bucket": MEGA_BUCKET,
+        "use_grad_checkpointing": False,
+        "stage1_streamed": 300_000,
+        "stage1_code_mix": 60_000,
+        "stage1_lr_start": 3e-5,
+        "stage1_lr_end": 5e-6,
+        "stage1_eval_every": 180_000,
+        "stage2_total": 240_000,
+        "stage2_replay": 180_000,
+        "stage2_families": {
+            "retention": 15_000, "interference": 15_000,
+            "register": 15_000, "rag": 15_000,
+        },
+        "stage2_lr_start": 1.5e-5,
+        "stage2_lr_end": 2e-6,
+        "stage2_dev_per_family": 25,
+        "stage3_pairs": 16_000,
+        "stage3_replay": 16_000,
+        "stage3_lr_start": 3e-6,
+        "stage3_lr_end": 3e-7,
+        "dev_items_per_shard": 250,
+        "warmup_ratio": 0.02,
+        "simpo_beta": 1.0,
+        "simpo_gamma": 0.3,
+        "simpo_sft_anchor": 0.5,
+        "seed": 3407,
+    },
 }
 
 _REQUIRED_PRESET_KEYS: tuple[str, ...] = (
-    "base_model", "max_seq_len", "micro_batch", "grad_accum", "mega_bucket",
+    "base_model", "prompt_style", "max_seq_len", "micro_batch", "grad_accum", "mega_bucket",
     "use_grad_checkpointing", "stage1_streamed", "stage1_code_mix",
     "stage1_lr_start", "stage1_lr_end", "stage1_eval_every", "stage2_total",
     "stage2_replay", "stage2_families", "stage2_lr_start", "stage2_lr_end",
@@ -2565,6 +2812,7 @@ def validate_preset(name: str) -> dict[str, Any]:
     missing = [key for key in _REQUIRED_PRESET_KEYS if key not in preset]
     if missing:
         raise ValueError(f"preset {name!r} missing keys: {missing}")
+    validate_prompt_style(str(preset["prompt_style"]))
     families = preset["stage2_families"]
     if set(families) != set(STAGE2_FAMILIES):
         raise ValueError(f"preset {name!r} must define exactly {STAGE2_FAMILIES}")
@@ -2752,6 +3000,7 @@ def train_and_export(
     disable_grad_checkpointing: bool = False,
     torch_compile: bool = False,
     tag: str = "v2",
+    prompt_style: str | None = None,
     log: Callable[[str], None] = _LOGGER,
 ) -> dict[str, Any]:
     """Run the 3-stage curriculum, dev-gate the checkpoints, and export GGUFs.
@@ -2764,6 +3013,7 @@ def train_and_export(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     preset = validate_preset(preset_name)
+    prompt_style = validate_prompt_style(prompt_style or str(preset["prompt_style"]))
     base = base_model or str(preset["base_model"])
     torch = _setup_runtime(int(preset["seed"]))
     amp_mode = _detect_amp_mode(torch)
@@ -2810,6 +3060,7 @@ def train_and_export(
         "tag": tag,
         "preset": preset_name,
         "base_model": base,
+        "prompt_style": prompt_style,
         "max_seq_len": max_seq_len,
         "micro_batch": plan_micro,
         "grad_accum": grad_accum,
@@ -2829,7 +3080,7 @@ def train_and_export(
     log(f"reserving {dev_per_shard * 2} dev rows (never trained on)")
     dev_stats = StreamStats()
     dev_items, held_out_keys = reserve_dev_set(
-        banned=banned, per_shard=dev_per_shard, stats=dev_stats,
+        banned=banned, per_shard=dev_per_shard, stats=dev_stats, prompt_style=prompt_style,
     )
     if not dev_items:
         raise RuntimeError("dev reservation produced no clean rows; refusing to continue")
@@ -2839,10 +3090,13 @@ def train_and_export(
         "no_ctx": sum(1 for item in dev_items if not item["with_ctx"]),
         **dev_stats.as_dict(),
     }
-    metrics["dev"]["base"] = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
+    metrics["dev"]["base"] = evaluate_dev(
+        model, tokenizer, dev_items, log=log, amp_mode=amp_mode, prompt_style=prompt_style,
+    )
 
     stage2_dev, stage2_dev_keys = reserve_stage2_dev(
         int(preset["stage2_dev_per_family"]), seed=int(preset["seed"]), banned=banned,
+        prompt_style=prompt_style,
     )
     metrics["dev"]["stage2_items"] = len(stage2_dev)
     held_out_from_training = held_out_keys | stage2_dev_keys
@@ -2854,7 +3108,9 @@ def train_and_export(
     def stage1_eval(stage: str, rows: int) -> dict[str, Any]:
         """Mid-Stage-1 checkpoint + dev evaluation every N rows."""
         checkpoint = save_checkpoint(model, tokenizer, work_path / "ckpt_stage1")
-        result = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
+        result = evaluate_dev(
+            model, tokenizer, dev_items, log=log, amp_mode=amp_mode, prompt_style=prompt_style,
+        )
         return {
             "stage": stage,
             "rows": rows,
@@ -2874,7 +3130,7 @@ def train_and_export(
             streamed=stage1_streamed,
             code_mix=int(preset["stage1_code_mix"]),
             banned=banned, held_out_keys=held_out_from_training,
-            stats=stage1_stats, seed=int(preset["seed"]),
+            stats=stage1_stats, seed=int(preset["seed"]), prompt_style=prompt_style,
         ),
         stage_name="stage1",
         planned_rows=stage1_total_rows,
@@ -2891,10 +3147,13 @@ def train_and_export(
         eval_every_rows=stage1_eval_every_rows,
         eval_fn=stage1_eval,
         evals=metrics["stage1_progress"],
+        prompt_style=prompt_style,
     )
     metrics["stages"]["stage1"]["stream"] = stage1_stats.as_dict()
     save_checkpoint(model, tokenizer, work_path / "ckpt_stage1")
-    metrics["dev"]["after_stage1"] = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
+    metrics["dev"]["after_stage1"] = evaluate_dev(
+        model, tokenizer, dev_items, log=log, amp_mode=amp_mode, prompt_style=prompt_style,
+    )
 
     # -- Stage 2: 80% real replay + 20% rich synthetic ---------------------
     if budget.expired():
@@ -2912,7 +3171,7 @@ def train_and_export(
                 replay=int(preset["stage2_replay"]),
                 families=dict(preset["stage2_families"]),
                 banned=banned, held_out_keys=held_out_from_training,
-                stats=stage2_stats, seed=int(preset["seed"]),
+                stats=stage2_stats, seed=int(preset["seed"]), prompt_style=prompt_style,
             ),
             stage_name="stage2",
             planned_rows=int(preset["stage2_total"]),
@@ -2926,12 +3185,17 @@ def train_and_export(
             use_grad_checkpointing=use_grad_checkpointing,
             optimizer_kind=optimizer_kind,
             amp_mode=amp_mode,
+            prompt_style=prompt_style,
         )
         metrics["stages"]["stage2"]["stream"] = stage2_stats.as_dict()
         save_checkpoint(model, tokenizer, work_path / "ckpt_stage2")
-        dev500 = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
+        dev500 = evaluate_dev(
+            model, tokenizer, dev_items, log=log, amp_mode=amp_mode, prompt_style=prompt_style,
+        )
         stage2_dev_result = (
-            evaluate_dev(model, tokenizer, stage2_dev, log=log, amp_mode=amp_mode)
+            evaluate_dev(
+                model, tokenizer, stage2_dev, log=log, amp_mode=amp_mode, prompt_style=prompt_style,
+            )
             if stage2_dev else {"items": 0, "acc1": 0.0, "cer": 0.0}
         )
         checkpoint_metrics["ckpt_stage2"] = {
@@ -2957,12 +3221,12 @@ def train_and_export(
             model, tokenizer,
             iter_stage3_records(
                 stage3_pairs, banned=banned, held_out_keys=held_out_from_training,
-                limit=int(preset["stage3_pairs"]),
+                limit=int(preset["stage3_pairs"]), prompt_style=prompt_style,
             ),
             iter_filtered_records(
                 iter_mixed_rows(SHARD_FILES),
                 banned=banned, held_out_keys=held_out_from_training,
-                limit=int(preset["stage3_replay"]),
+                limit=int(preset["stage3_replay"]), prompt_style=prompt_style,
             ),
             planned_rows=int(preset["stage3_pairs"]) + int(preset["stage3_replay"]),
             lr_start=float(preset["stage3_lr_start"]),
@@ -2978,9 +3242,13 @@ def train_and_export(
             use_grad_checkpointing=use_grad_checkpointing,
             optimizer_kind=optimizer_kind,
             amp_mode=amp_mode,
+            prompt_style=prompt_style,
+            disable_grad_checkpointing=disable_grad_checkpointing,
         )
         save_checkpoint(model, tokenizer, work_path / "ckpt_stage3")
-        dev500 = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
+        dev500 = evaluate_dev(
+            model, tokenizer, dev_items, log=log, amp_mode=amp_mode, prompt_style=prompt_style,
+        )
         checkpoint_metrics["ckpt_stage3"] = {
             "dev500": dev500,
             "acc1": dev500["acc1"],
@@ -3001,7 +3269,9 @@ def train_and_export(
 
     # -- GGUF export in the VM --------------------------------------------
     log(f"exporting GGUF from {best_dir} at {budget.elapsed_minutes():.1f} min")
-    export = export_gguf(best_dir, work_path / "gguf", out_path, tag=tag, log=log)
+    export = export_gguf(
+        best_dir, work_path / "gguf", out_path, tag=tag, log=log, prompt_style=prompt_style,
+    )
     metrics["export"] = {
         "source_checkpoint": best_dir.name,
         "f16": export["f16"],
@@ -3016,7 +3286,9 @@ def train_and_export(
         "sanity": export["sanity"],
     }
     metrics["wall_minutes"] = round(budget.elapsed_minutes(), 1)
-    metrics_path = write_metrics(out_path / f"kotoha-lfm2-350m-{tag}-metrics.json", metrics)
+    metrics_path = write_metrics(
+        out_path / f"{gguf_output_stem(tag, prompt_style)}-metrics.json", metrics,
+    )
     metrics["metrics_path"] = str(metrics_path)
     log(f"metrics written to {metrics_path}")
     return metrics
@@ -3033,6 +3305,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--preset", default="v2_a100_6m", choices=sorted(PRESETS))
     parser.add_argument("--base-model", default=None, help=f"default: {BASE_MODEL}")
+    parser.add_argument(
+        "--prompt-style", choices=PROMPT_STYLES, default=None,
+        help="prompt format; default comes from the preset (kotoha-v1 for v2 presets)",
+    )
     parser.add_argument("--max-minutes", type=float, default=110.0,
                         help="soft wall-clock budget before GGUF export (default 110)")
     parser.add_argument("--micro-batch", type=int, default=None,
@@ -3073,9 +3349,13 @@ def resolve_plan(args: argparse.Namespace) -> dict[str, Any]:
         int(stage1_rows_override)
         if stage1_rows_override is not None else int(preset["stage1_streamed"])
     )
+    prompt_style = validate_prompt_style(
+        getattr(args, "prompt_style", None) or str(preset["prompt_style"])
+    )
     return {
         "preset": args.preset,
         "base_model": args.base_model or preset["base_model"],
+        "prompt_style": prompt_style,
         "max_minutes": args.max_minutes,
         "micro_batch": micro_batch,
         "grad_accum": preset["grad_accum"],
@@ -3151,6 +3431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         disable_grad_checkpointing=plan["no_grad_checkpointing"],
         torch_compile=plan["compile"],
         tag=args.tag,
+        prompt_style=plan["prompt_style"],
     )
     _LOGGER(json.dumps(
         {
