@@ -105,8 +105,10 @@ impl PromptFormat {
 
     pub fn stop_strings(&self) -> &'static [&'static str] {
         match self {
-            Self::ZenzV3 => &["\u{EE00}", "\u{EE01}", "\u{EE02}", "\n", "</s>"],
-            Self::KotohaZenz => &["\u{EE00}", "\u{EE01}", "\u{EE02}", "\u{EE03}", "\n", "</s>"],
+            Self::ZenzV3 => &["\u{EE00}", "\u{EE01}", "\u{EE02}", "\n", "</s>", "<s>"],
+            Self::KotohaZenz => &[
+                "\u{EE00}", "\u{EE01}", "\u{EE02}", "\u{EE03}", "\n", "</s>", "<s>",
+            ],
             Self::KotohaV1 => &[
                 "<|end_of_text|>",
                 "<|im_end|>",
@@ -250,7 +252,7 @@ mod tests {
     fn zenz_stop_strings_are_the_specified_controls_newline_and_eos_text() {
         assert_eq!(
             PromptFormat::ZenzV3.stop_strings(),
-            ["\u{EE00}", "\u{EE01}", "\u{EE02}", "\n", "</s>"]
+            ["\u{EE00}", "\u{EE01}", "\u{EE02}", "\n", "</s>", "<s>"]
         );
     }
 
@@ -258,8 +260,19 @@ mod tests {
     fn kotoha_zenz_stop_strings_include_the_metadata_marker() {
         assert_eq!(
             PromptFormat::KotohaZenz.stop_strings(),
-            ["\u{EE00}", "\u{EE01}", "\u{EE02}", "\u{EE03}", "\n", "</s>"]
+            [
+                "\u{EE00}", "\u{EE01}", "\u{EE02}", "\u{EE03}", "\n", "</s>", "<s>"
+            ]
         );
+    }
+
+    #[test]
+    fn zenz_formats_truncate_at_a_bos_token_emitted_mid_completion() {
+        for format in [PromptFormat::ZenzV3, PromptFormat::KotohaZenz] {
+            let mut output = "春の雨<s>次".to_owned();
+            assert!(format.truncate_at_stop(&mut output));
+            assert_eq!(output, "春の雨");
+        }
     }
 
     #[test]
