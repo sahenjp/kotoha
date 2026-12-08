@@ -429,8 +429,8 @@ class TestTruncation:
 
 class TestCompletionOnlyCrossEntropy:
     @staticmethod
-    def _tiny_model(torch):
-        vocab, hidden = 64, 16
+    def _tiny_model(torch, vocab: int = 64):
+        hidden = 16
 
         class Trunk(torch.nn.Module):
             def __init__(self):
@@ -1079,12 +1079,16 @@ class TestSubprocessDecoding:
 # --------------------------------------------------------------------------
 
 
-def _fake_torch_with_vram(vram_gb: float | None):
+def _fake_torch_with_vram(vram_gb: float | None, bf16_supported: bool = True):
     """Minimal torch CUDA facade for runtime-config tests (no PyTorch needed)."""
     class FakeCuda:
         @staticmethod
         def is_available() -> bool:
             return vram_gb is not None
+
+        @staticmethod
+        def is_bf16_supported() -> bool:
+            return bf16_supported
 
         @staticmethod
         def get_device_properties(_index: int):
@@ -1171,6 +1175,37 @@ class TestGpuRuntimeAdaptation:
             )
 
 
+class TestAmpMode:
+    def test_cuda_with_bf16_support_uses_the_existing_bf16_path(self):
+        assert ct._detect_amp_mode(_fake_torch_with_vram(40.0, bf16_supported=True)) == "bf16"
+
+    def test_tesla_t4_cuda_without_bf16_support_uses_fp16(self):
+        assert ct._detect_amp_mode(_fake_torch_with_vram(15.36, bf16_supported=False)) == "fp16"
+
+    def test_cpu_uses_fp32(self):
+        assert ct._detect_amp_mode(_fake_torch_with_vram(None)) == "fp32"
+
+    def test_t4_fp16_auto_shape_is_16x8_without_checkpointing(self):
+        preset = ct.validate_preset("v2_a100_6m")
+        fake_torch = _fake_torch_with_vram(15.36, bf16_supported=False)
+        amp_mode = ct._detect_amp_mode(fake_torch)
+        config = ct._resolve_gpu_runtime_config(
+            preset, fake_torch, None, amp_mode=amp_mode,
+        )
+        assert amp_mode == "fp16"
+        assert config["micro_batch"] == 16
+        assert config["grad_accum"] == 8
+        assert config["micro_batch"] * config["grad_accum"] == ct.TARGET_EFFECTIVE_BATCH
+        assert config["use_grad_checkpointing"] is False
+        assert config["optimizer"] == "adamw"
+        assert config["amp_mode"] == "fp16"
+
+    def test_training_and_eval_entry_points_expose_amp_mode(self):
+        assert inspect.signature(ct.evaluate_dev).parameters["amp_mode"].default == "bf16"
+        assert inspect.signature(ct.train_sft_stage).parameters["amp_mode"].default == "bf16"
+        assert inspect.signature(ct.train_simpo_stage).parameters["amp_mode"].default == "bf16"
+
+
 class _FakeParameter:
     def __init__(self, device_type: str):
         self.device = SimpleNamespace(type=device_type)
@@ -1250,6 +1285,67 @@ class TestBuildOptimizer:
     def test_training_loops_route_through_the_optimizer_factory(self):
         source = _source()
         assert source.count("optimizer = _build_optimizer(model, lr_start, optimizer_kind)") == 2
+
+
+class TestFp32CpuTrainingLoops:
+    """Small CPU smoke tests for the explicit non-autocast precision path."""
+
+    @staticmethod
+    def _tokenizer_and_model(torch):
+        tokenizer = CharTokenizer()
+        model = TestCompletionOnlyCrossEntropy._tiny_model(torch, vocab=256)
+        return tokenizer, model
+
+    def test_train_sft_stage_accepts_fp32_on_cpu(self):
+        torch = pytest.importorskip("torch")
+        torch.manual_seed(3)
+        tokenizer, model = self._tokenizer_and_model(torch)
+        records = [
+            {"prompt": "p", "completion": "x"},
+            {"prompt": "q", "completion": "y"},
+        ]
+        stats = ct.train_sft_stage(
+            model, tokenizer, records,
+            stage_name="cpu-fp32-smoke",
+            planned_rows=len(records),
+            lr_start=1e-3,
+            lr_end=1e-4,
+            micro_batch=1,
+            grad_accum=1,
+            warmup_ratio=0.0,
+            deadline=1e12,
+            max_seq_len=32,
+            amp_mode="fp32",
+        )
+        assert stats["rows_seen"] == len(records)
+        assert stats["steps"] == len(records)
+        assert stats["final_loss"] == pytest.approx(stats["final_loss"])
+
+    def test_train_simpo_stage_accepts_fp32_on_cpu(self):
+        torch = pytest.importorskip("torch")
+        torch.manual_seed(4)
+        tokenizer, model = self._tokenizer_and_model(torch)
+        pairs = [{"prompt": "p", "chosen": "x", "rejected": "y"}]
+        replay = [{"prompt": "r", "completion": "z"}]
+        stats = ct.train_simpo_stage(
+            model, tokenizer, pairs, replay,
+            planned_rows=2,
+            lr_start=1e-3,
+            lr_end=1e-4,
+            micro_batch=1,
+            grad_accum=1,
+            warmup_ratio=0.0,
+            deadline=1e12,
+            beta=10.0,
+            gamma=0.5,
+            sft_anchor=0.1,
+            max_seq_len=32,
+            amp_mode="fp32",
+        )
+        assert stats["pairs_scored"] == 1
+        assert stats["replay_rows_scored"] == 1
+        assert stats["steps"] == 2
+        assert stats["final_loss"] == pytest.approx(stats["final_loss"])
 
 
 # --------------------------------------------------------------------------

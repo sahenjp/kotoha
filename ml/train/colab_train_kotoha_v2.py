@@ -59,6 +59,7 @@ not upload anything.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gzip
 import hashlib
 import itertools
@@ -1572,6 +1573,7 @@ def evaluate_dev(
     max_new_tokens: int = 64,
     batch_size: int = 16,
     log: Callable[[str], None] | None = None,
+    amp_mode: str = "bf16",
 ) -> dict[str, Any]:
     """Greedy-decode every dev prompt and report Acc@1 plus CER.
 
@@ -1604,14 +1606,20 @@ def evaluate_dev(
                         return_tensors="pt", padding=True, add_special_tokens=True,
                     )
                 encoded = {key: value.to(device) for key, value in encoded.items()}
-                generated = model.generate(
-                    **encoded,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                    num_beams=1,
-                    eos_token_id=eos_token_id,
-                    pad_token_id=pad_id,
+                autocast_context = (
+                    torch.amp.autocast("cuda", dtype=torch.float16)
+                    if amp_mode == "fp16" and getattr(device, "type", None) == "cuda"
+                    else contextlib.nullcontext()
                 )
+                with autocast_context:
+                    generated = model.generate(
+                        **encoded,
+                        max_new_tokens=max_new_tokens,
+                        do_sample=False,
+                        num_beams=1,
+                        eos_token_id=eos_token_id,
+                        pad_token_id=pad_id,
+                    )
                 new_tokens = generated[:, encoded["input_ids"].shape[1]:]
                 with _TOKENIZER_LOCK:
                     texts = tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
@@ -1661,6 +1669,21 @@ def select_best_checkpoint(metrics: dict[str, dict[str, Any]]) -> str:
 # --------------------------------------------------------------------------
 # Training loops
 # --------------------------------------------------------------------------
+
+
+def _make_grad_scaler(torch: Any) -> Any:
+    """Create a CUDA FP16 GradScaler, with compatibility for older torch releases."""
+    try:
+        return torch.amp.GradScaler("cuda")
+    except (AttributeError, TypeError):
+        return torch.cuda.amp.GradScaler()
+
+
+def _amp_autocast_context(torch: Any, device: Any, amp_mode: str) -> Any:
+    """FP16 autocast on CUDA when requested; otherwise a no-op context."""
+    if amp_mode == "fp16" and getattr(device, "type", None) == "cuda":
+        return torch.amp.autocast("cuda", dtype=torch.float16)
+    return contextlib.nullcontext()
 
 
 def _LOGGER(message: str) -> None:  # noqa: N802 - module-level sink, patchable
@@ -1754,6 +1777,7 @@ def train_sft_stage(
     eval_every_rows: int | None = None,
     eval_fn: Callable[[str, int], dict[str, Any]] | None = None,
     evals: list[dict[str, Any]] | None = None,
+    amp_mode: str = "bf16",
 ) -> dict[str, Any]:
     """Completion-only SFT over a streamed corpus with cosine LR.
 
@@ -1778,6 +1802,7 @@ def train_sft_stage(
     if pad_id is None:
         pad_id = resolve_eos_token_id(tokenizer)
     device = next(model.parameters()).device
+    scaler = _make_grad_scaler(torch) if amp_mode == "fp16" else None
     started = time.time()
     step = 0
     micros = 0
@@ -1796,8 +1821,14 @@ def train_sft_stage(
         nonlocal step, loss_total, window_loss, window_micros
         if window_micros == 0:
             return
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
         step += 1
@@ -1814,8 +1845,12 @@ def train_sft_stage(
                 stopped_early = True
                 break
             batch = collate_sft(micro, pad_id, torch, device)
-            loss = completion_only_ce_loss(model, **batch)
-            (loss / grad_accum).backward()
+            with _amp_autocast_context(torch, device, amp_mode):
+                loss = completion_only_ce_loss(model, **batch)
+            if scaler is not None:
+                scaler.scale(loss / grad_accum).backward()
+            else:
+                (loss / grad_accum).backward()
             window_loss += float(loss.detach())
             window_micros += 1
             micros += 1
@@ -1902,6 +1937,7 @@ def train_simpo_stage(
     max_seq_len: int = MAX_SEQ_LEN,
     use_grad_checkpointing: bool = False,
     optimizer_kind: str = "adamw",
+    amp_mode: str = "bf16",
 ) -> dict[str, Any]:
     """SimPO on hard negatives, alternating 1:1 with general replay SFT.
 
@@ -1927,6 +1963,7 @@ def train_simpo_stage(
     if pad_id is None:
         pad_id = resolve_eos_token_id(tokenizer)
     device = next(model.parameters()).device
+    scaler = _make_grad_scaler(torch) if amp_mode == "fp16" else None
     started = time.time()
     step = 0
     micros = 0
@@ -1950,8 +1987,14 @@ def train_simpo_stage(
         nonlocal step, loss_total, window_loss, window_micros
         if window_micros == 0:
             return
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
         step += 1
@@ -1968,21 +2011,25 @@ def train_simpo_stage(
             if time.time() >= deadline:
                 stopped_early = True
                 break
-            if kind == "primary":
-                chosen_lp = _mean_completion_logprobs(
-                    model, [item["chosen"] for item in payload], pad_id, torch, device,
-                )
-                rejected_lp = _mean_completion_logprobs(
-                    model, [item["rejected"] for item in payload], pad_id, torch, device,
-                )
-                preference = -F.logsigmoid(beta * (chosen_lp - rejected_lp) - gamma)
-                loss = (preference - sft_anchor * chosen_lp).sum()
-                pairs_scored += len(payload)
+            with _amp_autocast_context(torch, device, amp_mode):
+                if kind == "primary":
+                    chosen_lp = _mean_completion_logprobs(
+                        model, [item["chosen"] for item in payload], pad_id, torch, device,
+                    )
+                    rejected_lp = _mean_completion_logprobs(
+                        model, [item["rejected"] for item in payload], pad_id, torch, device,
+                    )
+                    preference = -F.logsigmoid(beta * (chosen_lp - rejected_lp) - gamma)
+                    loss = (preference - sft_anchor * chosen_lp).sum()
+                    pairs_scored += len(payload)
+                else:
+                    batch = collate_sft(payload, pad_id, torch, device)
+                    loss = completion_only_ce_loss(model, **batch) * len(payload)
+                    replay_scored += len(payload)
+            if scaler is not None:
+                scaler.scale(loss / grad_accum).backward()
             else:
-                batch = collate_sft(payload, pad_id, torch, device)
-                loss = completion_only_ce_loss(model, **batch) * len(payload)
-                replay_scored += len(payload)
-            (loss / grad_accum).backward()
+                (loss / grad_accum).backward()
             window_loss += float(loss.detach()) / max(1, len(payload))
             window_micros += 1
             micros += 1
@@ -2453,6 +2500,36 @@ def _setup_runtime(seed: int) -> Any:
     return torch
 
 
+def _detect_amp_mode(torch: Any) -> str:
+    """Choose the automatic mixed-precision mode for the visible device.
+
+    Ampere-and-newer CUDA GPUs keep the existing native BF16 path. Older CUDA
+    GPUs such as the Tesla T4 use FP16 autocast with FP32 master weights, while
+    CPU-only dry runs stay in FP32.
+    """
+    try:
+        if not torch.cuda.is_available():
+            return "fp32"
+    except Exception:  # noqa: BLE001 - broken CUDA probes must not block CPU dry-runs
+        return "fp32"
+    try:
+        return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
+    except Exception:  # noqa: BLE001 - old torch builds predate the BF16 probe
+        return "fp16"
+
+
+def _from_pretrained_with_dtype(auto_model_cls: Any, base: str, dtype: Any) -> Any:
+    """Load a transformers model with ``dtype=``, falling back on old releases."""
+    try:
+        return auto_model_cls.from_pretrained(base, dtype=dtype)
+    except TypeError as exc:
+        message = str(exc)
+        if "dtype" not in message or "unexpected" not in message:
+            raise
+        legacy_kwargs = {"torch_dtype": dtype}
+        return auto_model_cls.from_pretrained(base, **legacy_kwargs)
+
+
 def _cuda_total_vram_gb(torch: Any) -> float | None:
     """Total VRAM in decimal GB, or ``None`` when CUDA is unavailable."""
     try:
@@ -2471,6 +2548,7 @@ def _resolve_gpu_runtime_config(
     optimizer: str = "auto",
     force_grad_checkpointing: bool = False,
     disable_grad_checkpointing: bool = False,
+    amp_mode: str = "bf16",
 ) -> dict[str, Any]:
     """Resolve batch shape, checkpointing, and optimizer for the visible GPU.
 
@@ -2494,6 +2572,10 @@ def _resolve_gpu_runtime_config(
     if total_gb is not None and total_gb < LARGE_GPU_VRAM_GB:
         tiny_gpu = total_gb < TINY_GPU_VRAM_GB
         cap = TINY_GPU_MICRO_BATCH if tiny_gpu else SMALL_GPU_MICRO_BATCH
+        if amp_mode == "fp16" and total_gb < 18.0:
+            # FP32 master weights plus FP16 activations are tightest on the
+            # 15.36 GB Tesla T4; bs=16 leaves safe headroom at seq=192.
+            cap = min(cap, TINY_GPU_MICRO_BATCH)
         if not explicit_micro and micro_batch > cap:
             _LOGGER(
                 f"vram {total_gb:.0f} GB < {LARGE_GPU_VRAM_GB:.0f} GB: "
@@ -2522,6 +2604,7 @@ def _resolve_gpu_runtime_config(
         "use_grad_checkpointing": use_grad_checkpointing,
         "optimizer": optimizer_kind,
         "vram_gb": total_gb,
+        "amp_mode": amp_mode,
     }
 
 
@@ -2555,6 +2638,8 @@ def train_and_export(
     preset = validate_preset(preset_name)
     base = base_model or str(preset["base_model"])
     torch = _setup_runtime(int(preset["seed"]))
+    amp_mode = _detect_amp_mode(torch)
+    log(f"precision: amp_mode={amp_mode}")
     budget = Budget(max_minutes)
     max_seq_len = int(preset["max_seq_len"])
     runtime_config = _resolve_gpu_runtime_config(
@@ -2562,6 +2647,7 @@ def train_and_export(
         optimizer=optimizer,
         force_grad_checkpointing=force_grad_checkpointing,
         disable_grad_checkpointing=disable_grad_checkpointing,
+        amp_mode=amp_mode,
     )
     plan_micro = int(runtime_config["micro_batch"])
     grad_accum = int(runtime_config["grad_accum"])
@@ -2579,7 +2665,9 @@ def train_and_export(
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     log(f"eos_token_id={resolve_eos_token_id(tokenizer)} bos={tokenizer.bos_token_id}")
-    model = AutoModelForCausalLM.from_pretrained(base, torch_dtype=torch.bfloat16).to("cuda")
+    model_dtype = torch.bfloat16 if amp_mode == "bf16" else torch.float32
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = _from_pretrained_with_dtype(AutoModelForCausalLM, base, model_dtype).to(device)
     if torch_compile:
         log("torch.compile enabled")
         model = torch.compile(model)
@@ -2597,6 +2685,7 @@ def train_and_export(
         "grad_accum": grad_accum,
         "effective_batch": plan_micro * grad_accum,
         "optimizer": optimizer_kind,
+        "amp_mode": amp_mode,
         "stage1_streamed": stage1_streamed,
         "max_minutes": max_minutes,
         "banned_strings": len(banned),
@@ -2620,7 +2709,7 @@ def train_and_export(
         "no_ctx": sum(1 for item in dev_items if not item["with_ctx"]),
         **dev_stats.as_dict(),
     }
-    metrics["dev"]["base"] = evaluate_dev(model, tokenizer, dev_items, log=log)
+    metrics["dev"]["base"] = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
 
     stage2_dev, stage2_dev_keys = reserve_stage2_dev(
         int(preset["stage2_dev_per_family"]), seed=int(preset["seed"]), banned=banned,
@@ -2635,7 +2724,7 @@ def train_and_export(
     def stage1_eval(stage: str, rows: int) -> dict[str, Any]:
         """Mid-Stage-1 checkpoint + dev evaluation every N rows."""
         checkpoint = save_checkpoint(model, tokenizer, work_path / "ckpt_stage1")
-        result = evaluate_dev(model, tokenizer, dev_items, log=log)
+        result = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
         return {
             "stage": stage,
             "rows": rows,
@@ -2668,13 +2757,14 @@ def train_and_export(
         max_seq_len=max_seq_len,
         use_grad_checkpointing=use_grad_checkpointing,
         optimizer_kind=optimizer_kind,
+        amp_mode=amp_mode,
         eval_every_rows=stage1_eval_every_rows,
         eval_fn=stage1_eval,
         evals=metrics["stage1_progress"],
     )
     metrics["stages"]["stage1"]["stream"] = stage1_stats.as_dict()
     save_checkpoint(model, tokenizer, work_path / "ckpt_stage1")
-    metrics["dev"]["after_stage1"] = evaluate_dev(model, tokenizer, dev_items, log=log)
+    metrics["dev"]["after_stage1"] = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
 
     # -- Stage 2: 80% real replay + 20% rich synthetic ---------------------
     if budget.expired():
@@ -2705,12 +2795,13 @@ def train_and_export(
             max_seq_len=max_seq_len,
             use_grad_checkpointing=use_grad_checkpointing,
             optimizer_kind=optimizer_kind,
+            amp_mode=amp_mode,
         )
         metrics["stages"]["stage2"]["stream"] = stage2_stats.as_dict()
         save_checkpoint(model, tokenizer, work_path / "ckpt_stage2")
-        dev500 = evaluate_dev(model, tokenizer, dev_items, log=log)
+        dev500 = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
         stage2_dev_result = (
-            evaluate_dev(model, tokenizer, stage2_dev, log=log)
+            evaluate_dev(model, tokenizer, stage2_dev, log=log, amp_mode=amp_mode)
             if stage2_dev else {"items": 0, "acc1": 0.0, "cer": 0.0}
         )
         checkpoint_metrics["ckpt_stage2"] = {
@@ -2756,9 +2847,10 @@ def train_and_export(
             max_seq_len=max_seq_len,
             use_grad_checkpointing=use_grad_checkpointing,
             optimizer_kind=optimizer_kind,
+            amp_mode=amp_mode,
         )
         save_checkpoint(model, tokenizer, work_path / "ckpt_stage3")
-        dev500 = evaluate_dev(model, tokenizer, dev_items, log=log)
+        dev500 = evaluate_dev(model, tokenizer, dev_items, log=log, amp_mode=amp_mode)
         checkpoint_metrics["ckpt_stage3"] = {
             "dev500": dev500,
             "acc1": dev500["acc1"],
