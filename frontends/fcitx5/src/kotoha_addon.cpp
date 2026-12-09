@@ -96,6 +96,19 @@ size_t utf8Step(unsigned char lead) {
     return 1;
 }
 
+size_t utf8ByteOffsetForChars(const std::string &text, int charOffset) {
+    if (charOffset < 0) {
+        return text.size();
+    }
+    size_t byte = 0;
+    int characters = 0;
+    while (byte < text.size() && characters < charOffset) {
+        byte += utf8Step(static_cast<unsigned char>(text[byte]));
+        ++characters;
+    }
+    return std::min(byte, text.size());
+}
+
 std::string surroundingLeft(fcitx::InputContext *ic) {
     if (!ic || !ic->capabilityFlags().test(fcitx::CapabilityFlag::SurroundingText) ||
         !ic->surroundingText().isValid()) {
@@ -186,6 +199,9 @@ uint32_t mozcCtrlShortcut(const fcitx::Key &key) {
     case 'p':
     case 'f':
     case 'b':
+    case 'a':
+    case 'e':
+    case 'd':
     case 'h':
     case 'g':
     case 'm':
@@ -411,6 +427,7 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
     }
 
     fcitx::Text preedit;
+    std::string preeditStr;
     bool anySegment = false;
     for (size_t index = 0; index < view.segments.size(); ++index) {
         const auto &segment = view.segments[index];
@@ -422,13 +439,18 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
             flags |= fcitx::TextFormatFlag::HighLight;
         }
         preedit.append(segment.surface, flags);
+        preeditStr += segment.surface;
         anySegment = true;
     }
     if (!view.pendingRomaji.empty() || !anySegment) {
-        preedit.append(view.pendingRomaji.empty() ? view.displayText : view.pendingRomaji,
-                       fcitx::TextFormatFlags(fcitx::TextFormatFlag::Underline));
+        const std::string &tail = view.pendingRomaji.empty() ? view.displayText : view.pendingRomaji;
+        preedit.append(tail, fcitx::TextFormatFlags(fcitx::TextFormatFlag::Underline));
+        preeditStr += tail;
     }
-    preedit.setCursor(static_cast<int>(preedit.textLength()));
+    const size_t cursor = view.cursorChar >= 0
+                              ? utf8ByteOffsetForChars(preeditStr, view.cursorChar)
+                              : preeditStr.size();
+    preedit.setCursor(static_cast<int>(cursor));
     panel.setPreedit(preedit);
     panel.setClientPreedit(preedit);
 
@@ -662,6 +684,28 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
                                            : kotoha_session_prev_segment(session),
                                &kotoha_string_free);
                 finishView(this, state, keyEvent, ic, std::move(json));
+            } else {
+                FfiString json(kotoha_session_move_cursor(session, ctrl == 'f' ? 1 : -1),
+                               &kotoha_string_free);
+                finishView(this, state, keyEvent, ic, std::move(json));
+            }
+            return;
+        case 'a':
+        case 'e':
+            if (!state->selecting()) {
+                FfiString json(ctrl == 'a' ? kotoha_session_cursor_home(session)
+                                           : kotoha_session_cursor_end(session),
+                               &kotoha_string_free);
+                finishView(this, state, keyEvent, ic, std::move(json));
+                return;
+            }
+            break;
+        case 'd':
+            if (!state->selecting()) {
+                FfiString json(kotoha_session_delete(session), &kotoha_string_free);
+                if (finishView(this, state, keyEvent, ic, std::move(json))) {
+                    dispatchNeural(ic);
+                }
                 return;
             }
             break;
@@ -708,6 +752,36 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             dispatchNeural(ic);
         }
         return;
+    }
+
+    if (!composing && !blockingModifier(key) && shift && sym == FcitxKey_space) {
+        ic->commitString("\xE3\x80\x80");
+        keyEvent.filterAndAccept();
+        return;
+    }
+
+    if (composing && !state->selecting()) {
+        if (!blockingModifier(key) && !shift &&
+            (sym == FcitxKey_Left || sym == FcitxKey_Right)) {
+            FfiString json(kotoha_session_move_cursor(session, sym == FcitxKey_Right ? 1 : -1),
+                           &kotoha_string_free);
+            finishView(this, state, keyEvent, ic, std::move(json));
+            return;
+        }
+        if (!blockingModifier(key) && (sym == FcitxKey_Home || sym == FcitxKey_End)) {
+            FfiString json(sym == FcitxKey_Home ? kotoha_session_cursor_home(session)
+                                                : kotoha_session_cursor_end(session),
+                           &kotoha_string_free);
+            finishView(this, state, keyEvent, ic, std::move(json));
+            return;
+        }
+        if (!blockingModifier(key) && sym == FcitxKey_Delete) {
+            FfiString json(kotoha_session_delete(session), &kotoha_string_free);
+            if (finishView(this, state, keyEvent, ic, std::move(json))) {
+                dispatchNeural(ic);
+            }
+            return;
+        }
     }
 
     uint8_t ascii = 0;

@@ -2,9 +2,10 @@
 
 mod config;
 
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_int, c_long};
 use std::fs::File;
 use std::io::Read;
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -16,9 +17,9 @@ use kotoha_context::{
     AppDomain, ContextManager, ContextSnapshot, WlPasteProvider, domain_dynamic_entries,
 };
 use kotoha_core::{
-    CommitResult, ConvertOptions, HistoryBoosts, Lattice, Lexicon, LiveSession, SessionMode,
-    SessionView, align_surface_segments, hira_to_kata, kata_to_hira, romaji_to_hiragana,
-    to_fullwidth, to_halfwidth,
+    CommitResult, ConvertOptions, DynamicEntry, HistoryBoosts, Lattice, Lexicon, LiveSession,
+    SessionMode, SessionView, align_surface_segments, hira_to_kata, kata_to_hira,
+    romaji_to_hiragana, to_fullwidth, to_halfwidth,
 };
 use kotoha_dict::{CompiledDict, DictError};
 use kotoha_neural::{
@@ -241,10 +242,7 @@ impl KotohaSession {
             return;
         }
         let snapshot = self.last_snapshot.clone().unwrap_or_default();
-        let lexicon = ContextLexicon {
-            dict: self.dict.as_ref(),
-            snapshot: &snapshot,
-        };
+        let lexicon = ContextLexicon::new(self.dict.as_ref(), &snapshot);
         let mut live = LiveSession::new();
         for character in raw.chars() {
             if character.is_ascii() {
@@ -342,10 +340,7 @@ impl KotohaSession {
         self.selected_prediction_reading = None;
         let snapshot = Arc::new(self.snapshot_for(reading));
         let dict = Arc::clone(&self.dict);
-        let lexicon = ContextLexicon {
-            dict: dict.as_ref(),
-            snapshot: &snapshot,
-        };
+        let lexicon = ContextLexicon::new(dict.as_ref(), &snapshot);
         operation(&mut self.live, &lexicon);
         self.last_snapshot = Some(Arc::clone(&snapshot));
         self.refresh_whole_candidates();
@@ -364,10 +359,7 @@ impl KotohaSession {
                 &default_snapshot
             }
         };
-        let lexicon = ContextLexicon {
-            dict: self.dict.as_ref(),
-            snapshot,
-        };
+        let lexicon = ContextLexicon::new(self.dict.as_ref(), snapshot);
         let mut candidates = Vec::new();
         for path in Lattice::new().convert_nbest(&lexicon, reading, 8, ConvertOptions::default()) {
             push_unique(&mut candidates, path.surface);
@@ -405,10 +397,7 @@ impl KotohaSession {
             return;
         }
         let dict = Arc::clone(&self.dict);
-        let lexicon = ContextLexicon {
-            dict: dict.as_ref(),
-            snapshot,
-        };
+        let lexicon = ContextLexicon::new(dict.as_ref(), snapshot);
         let mut guard = match neural.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -482,10 +471,7 @@ impl KotohaSession {
                         &default_snapshot
                     }
                 };
-                let lexicon = ContextLexicon {
-                    dict: self.dict.as_ref(),
-                    snapshot,
-                };
+                let lexicon = ContextLexicon::new(self.dict.as_ref(), snapshot);
                 align_surface_segments(
                     &lexicon,
                     &view.reading,
@@ -683,6 +669,17 @@ impl KotohaSession {
                 }
             }
         }
+        if let Some((year, month, day, hour, minute)) = local_date_time(0) {
+            for surface in date_time_candidates_for(&reading, year, month, day, hour, minute) {
+                if suggestions.iter().any(|(existing, _)| existing == &surface) {
+                    continue;
+                }
+                suggestions.push((surface, reading.clone()));
+                if suggestions.len() >= 9 {
+                    break;
+                }
+            }
+        }
         for surface in &self.whole_candidates {
             if suggestions.iter().any(|(existing, _)| existing == surface) {
                 continue;
@@ -710,18 +707,28 @@ impl KotohaSession {
 
     fn decorated_view(&self) -> SessionView {
         let mut view = self.live.view();
+        let source_cursor = view.cursor_char;
+        let cursor_at_end = source_cursor >= view.display_text.chars().count();
         if let Some(presentation) = self.active_presentation(view.revision) {
             apply_neural_presentation(&mut view, presentation, &self.whole_candidates);
+            retarget_cursor_after_rewrite(&mut view, cursor_at_end, source_cursor);
         }
         if view.mode == SessionMode::LiveComposing {
             match self.composition_style {
                 CompositionStyle::Mozc => {
+                    let mapped_cursor = reading_cursor_for_surface_cursor(&view);
                     let candidates = self
                         .build_live_suggestions(&view)
                         .into_iter()
                         .map(|(surface, _)| surface)
                         .collect();
                     apply_mozc_live_view(&mut view, candidates);
+                    let display_chars = view.display_text.chars().count();
+                    view.cursor_char = if cursor_at_end {
+                        display_chars
+                    } else {
+                        mapped_cursor.min(display_chars)
+                    };
                     if !view.pending_romaji.is_empty() {
                         view.candidates.clear();
                     }
@@ -742,8 +749,11 @@ impl KotohaSession {
             .script_override
             .filter(|script| script.revision == view.revision)
         {
+            let rewritten_cursor = view.cursor_char;
             apply_script_override(&mut view, script);
+            retarget_cursor_after_rewrite(&mut view, cursor_at_end, rewritten_cursor);
         }
+        view.cursor_char = view.cursor_char.min(view.display_text.chars().count());
         view
     }
 
@@ -756,11 +766,189 @@ impl KotohaSession {
     }
 }
 
+const DATE_TIME_ENTRY_COST: i16 = 7_000;
+const DATE_TIME_READINGS: [&str; 7] = [
+    "きょう",
+    "あした",
+    "きのう",
+    "いま",
+    "ことし",
+    "らいねん",
+    "きょねん",
+];
+
+#[cfg(unix)]
+#[repr(C)]
+struct CTm {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: c_long,
+    tm_zone: *const c_char,
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn time(timep: *mut c_long) -> c_long;
+    fn localtime_r(timep: *const c_long, result: *mut CTm) -> *mut CTm;
+}
+
+#[cfg(unix)]
+fn local_date_time(offset_seconds: i64) -> Option<(i32, u32, u32, u32, u32)> {
+    let now = unsafe { time(ptr::null_mut()) }.checked_add(offset_seconds)?;
+    let mut tm = MaybeUninit::<CTm>::zeroed();
+    if unsafe { localtime_r(&now, tm.as_mut_ptr()) }.is_null() {
+        return None;
+    }
+    let tm = unsafe { tm.assume_init() };
+    Some((
+        tm.tm_year + 1900,
+        u32::try_from(tm.tm_mon + 1).ok()?,
+        u32::try_from(tm.tm_mday).ok()?,
+        u32::try_from(tm.tm_hour).ok()?,
+        u32::try_from(tm.tm_min).ok()?,
+    ))
+}
+
+#[cfg(not(unix))]
+fn local_date_time(_offset_seconds: i64) -> Option<(i32, u32, u32, u32, u32)> {
+    None
+}
+
+fn leap_year(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap_year(year) => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn next_day(year: i32, month: u32, day: u32) -> (i32, u32, u32) {
+    if day < days_in_month(year, month) {
+        (year, month, day + 1)
+    } else if month < 12 {
+        (year, month + 1, 1)
+    } else {
+        (year + 1, 1, 1)
+    }
+}
+
+fn previous_day(year: i32, month: u32, day: u32) -> (i32, u32, u32) {
+    if day > 1 {
+        (year, month, day - 1)
+    } else if month > 1 {
+        let month = month - 1;
+        (year, month, days_in_month(year, month))
+    } else {
+        (year - 1, 12, 31)
+    }
+}
+
+fn reiwa_year(year: i32) -> Option<String> {
+    if year < 2019 {
+        return None;
+    }
+    let reiwa = year - 2018;
+    Some(if reiwa == 1 {
+        "元年".to_owned()
+    } else {
+        format!("{reiwa}年")
+    })
+}
+
+fn date_candidates(candidates: &mut Vec<String>, year: i32, month: u32, day: u32, era: bool) {
+    push_unique(candidates, format!("{year:04}/{month:02}/{day:02}"));
+    push_unique(candidates, format!("{year}年{month}月{day}日"));
+    if era && let Some(reiwa) = reiwa_year(year) {
+        push_unique(candidates, format!("令和{reiwa}{month}月{day}日"));
+    }
+}
+
+fn year_candidates(candidates: &mut Vec<String>, year: i32) {
+    push_unique(candidates, format!("{year}年"));
+    if let Some(reiwa) = reiwa_year(year) {
+        push_unique(candidates, format!("令和{reiwa}"));
+    }
+}
+
+fn date_time_candidates_for(
+    reading: &str,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    match reading {
+        "きょう" => date_candidates(&mut candidates, year, month, day, true),
+        "あした" => {
+            let (year, month, day) = next_day(year, month, day);
+            date_candidates(&mut candidates, year, month, day, false);
+        }
+        "きのう" => {
+            let (year, month, day) = previous_day(year, month, day);
+            date_candidates(&mut candidates, year, month, day, false);
+        }
+        "いま" => {
+            push_unique(&mut candidates, format!("{hour:02}:{minute:02}"));
+            push_unique(&mut candidates, format!("{hour}時{minute:02}分"));
+        }
+        "ことし" => year_candidates(&mut candidates, year),
+        "らいねん" => year_candidates(&mut candidates, year + 1),
+        "きょねん" => year_candidates(&mut candidates, year - 1),
+        _ => {}
+    }
+    candidates
+}
+
+fn date_time_dynamic_entries() -> Vec<DynamicEntry> {
+    let Some((year, month, day, hour, minute)) = local_date_time(0) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for reading in DATE_TIME_READINGS {
+        for surface in date_time_candidates_for(reading, year, month, day, hour, minute) {
+            entries.push(DynamicEntry {
+                reading: reading.to_owned(),
+                surface,
+                lid: 0,
+                rid: 0,
+                cost: DATE_TIME_ENTRY_COST,
+            });
+        }
+    }
+    entries
+}
+
 /// The compiled dictionary merged with the runtime context tiers, so the
 /// lattice sees domain vocabulary and learned history without a rebuild.
 struct ContextLexicon<'a> {
     dict: &'a CompiledDict,
     snapshot: &'a ContextSnapshot,
+    date_entries: Vec<DynamicEntry>,
+}
+
+impl<'a> ContextLexicon<'a> {
+    fn new(dict: &'a CompiledDict, snapshot: &'a ContextSnapshot) -> Self {
+        Self {
+            dict,
+            snapshot,
+            date_entries: date_time_dynamic_entries(),
+        }
+    }
 }
 
 impl Lexicon for ContextLexicon<'_> {
@@ -784,7 +972,12 @@ impl Lexicon for ContextLexicon<'_> {
                 },
             );
         });
-        for entry in &self.snapshot.dynamic_entries {
+        for entry in self
+            .snapshot
+            .dynamic_entries
+            .iter()
+            .chain(self.date_entries.iter())
+        {
             if !entry.reading.is_empty() && reading.starts_with(entry.reading.as_str()) {
                 f(
                     entry.reading.len(),
@@ -1003,6 +1196,33 @@ fn sanitize_neural_surface(reading: &str, lattice_draft: &str, candidate: &str) 
     }
 
     let reading_chars = reading.chars().count();
+    let reading_is_pure_kana = !reading.is_empty()
+        && reading.chars().all(|ch| {
+            ('\u{3041}'..='\u{309f}').contains(&ch)
+                || ('\u{30a1}'..='\u{30ff}').contains(&ch)
+                || ch == 'ー'
+        });
+    if reading_is_pure_kana
+        && reading_chars == 1
+        && surface.chars().any(|ch| ch.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    if reading_is_pure_kana
+        && reading_chars <= 3
+        && !lattice_draft.chars().any(|ch| ch.is_ascii_alphabetic())
+        && surface
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch.is_ascii_whitespace())
+    {
+        return None;
+    }
+    if reading.ends_with("えん")
+        && reading.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        && surface.to_ascii_lowercase().ends_with("yen")
+    {
+        return None;
+    }
     if reading_chars >= 3 && predominantly_japanese(reading) {
         let surface_chars = surface.chars().count();
         let lattice_chars = lattice_draft.chars().count();
@@ -1042,6 +1262,40 @@ fn whole_presentation_candidates(
     }
     candidates.truncate(9);
     candidates
+}
+
+fn retarget_cursor_after_rewrite(view: &mut SessionView, at_end: bool, cursor: usize) {
+    let display_chars = view.display_text.chars().count();
+    view.cursor_char = if at_end {
+        display_chars
+    } else {
+        cursor.min(display_chars)
+    };
+}
+
+fn reading_cursor_for_surface_cursor(view: &SessionView) -> usize {
+    let target_chars = view.reading.chars().count() + view.pending_romaji.chars().count();
+    if view.cursor_char >= view.display_text.chars().count() {
+        return target_chars;
+    }
+    let mut surface_cursor = 0;
+    let mut reading_cursor = 0;
+    for segment in &view.segments {
+        let surface_chars = segment.surface.chars().count();
+        let reading_chars = segment.reading.chars().count();
+        let next_surface = surface_cursor + surface_chars;
+        if view.cursor_char <= next_surface {
+            let within = view.cursor_char.saturating_sub(surface_cursor);
+            let mapped_within = within
+                .saturating_mul(reading_chars)
+                .checked_div(surface_chars)
+                .unwrap_or(0);
+            return (reading_cursor + mapped_within).min(target_chars);
+        }
+        surface_cursor = next_surface;
+        reading_cursor += reading_chars;
+    }
+    (reading_cursor + view.pending_romaji.chars().count()).min(target_chars)
 }
 
 fn apply_mozc_live_view(view: &mut SessionView, candidates: Vec<String>) {
@@ -1377,6 +1631,65 @@ pub unsafe extern "C" fn kotoha_session_backspace(session: *mut KotohaSession) -
             let reading = session.predicted_reading("");
             session.apply_edit(&reading, |live, lexicon| {
                 live.backspace(lexicon);
+            });
+        })
+    })
+}
+
+fn apply_cursor_edit(
+    session: &mut KotohaSession,
+    operation: impl FnOnce(&mut LiveSession, &dyn Lexicon),
+) {
+    session.script_override = None;
+    session.neural_presentation = None;
+    session.pending_request_id = None;
+    session.clear_selection_tracking();
+    let reading = session.predicted_reading("");
+    session.apply_edit(&reading, operation);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_session_move_cursor(
+    session: *mut KotohaSession,
+    delta_chars: i32,
+) -> *mut c_char {
+    guard_ptr(|| {
+        session_view_response(session, |session| {
+            apply_cursor_edit(session, |live, lexicon| {
+                live.move_cursor(delta_chars as isize, lexicon);
+            });
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_session_cursor_home(session: *mut KotohaSession) -> *mut c_char {
+    guard_ptr(|| {
+        session_view_response(session, |session| {
+            apply_cursor_edit(session, |live, lexicon| {
+                live.cursor_home(lexicon);
+            });
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_session_cursor_end(session: *mut KotohaSession) -> *mut c_char {
+    guard_ptr(|| {
+        session_view_response(session, |session| {
+            apply_cursor_edit(session, |live, lexicon| {
+                live.cursor_end(lexicon);
+            });
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_session_delete(session: *mut KotohaSession) -> *mut c_char {
+    guard_ptr(|| {
+        session_view_response(session, |session| {
+            apply_cursor_edit(session, |live, lexicon| {
+                live.delete_forward(lexicon);
             });
         })
     })
@@ -1791,10 +2104,7 @@ pub unsafe extern "C" fn kotoha_engine_infer_neural(
             dynamic_entries: domain_dynamic_entries(domain),
             ..ContextSnapshot::default()
         };
-        let lexicon = ContextLexicon {
-            dict: engine.dict.as_ref(),
-            snapshot: &snapshot,
-        };
+        let lexicon = ContextLexicon::new(engine.dict.as_ref(), &snapshot);
         let mut guard = match neural.lock() {
             Ok(guard) => guard,
             Err(_) => return ptr::null_mut(),
@@ -2035,6 +2345,74 @@ mod tests {
         assert_eq!(commit["reading"], "きょう");
         assert!(!unsafe { kotoha_session_is_composing(session) });
 
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn date_time_candidate_strings_cover_calendar_and_era_edges() {
+        assert_eq!(
+            date_time_candidates_for("きょう", 2026, 12, 9, 7, 5),
+            vec![
+                "2026/12/09".to_owned(),
+                "2026年12月9日".to_owned(),
+                "令和8年12月9日".to_owned()
+            ]
+        );
+        assert_eq!(
+            date_time_candidates_for("あした", 2024, 2, 28, 0, 0)[0],
+            "2024/02/29"
+        );
+        assert_eq!(
+            date_time_candidates_for("あした", 2024, 12, 31, 0, 0)[0],
+            "2025/01/01"
+        );
+        assert_eq!(
+            date_time_candidates_for("きのう", 2024, 3, 1, 0, 0)[0],
+            "2024/02/29"
+        );
+        assert_eq!(
+            date_time_candidates_for("いま", 2026, 12, 9, 7, 5),
+            vec!["07:05".to_owned(), "7時05分".to_owned()]
+        );
+        assert_eq!(
+            date_time_candidates_for("ことし", 2019, 5, 1, 0, 0),
+            vec!["2019年".to_owned(), "令和元年".to_owned()]
+        );
+        assert!(date_time_candidates_for("きょねん", 2020, 1, 1, 0, 0)[0].starts_with("2019"));
+    }
+
+    #[test]
+    fn date_candidates_follow_the_dictionary_top_and_remain_selectable() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        let typed = unsafe { type_text(session, "kyou") };
+        assert_eq!(typed["candidates"][0], "今日");
+        let Some((year, month, day, hour, minute)) = local_date_time(0) else {
+            panic!("local time is available on unix test hosts");
+        };
+        let dates = date_time_candidates_for("きょう", year, month, day, hour, minute);
+        let mut previous = 0;
+        for surface in &dates {
+            let position = candidate_position(&typed, surface).unwrap_or_else(|| {
+                panic!("{surface} is a live candidate: {}", typed["candidates"])
+            });
+            assert!(position > previous, "{surface} follows the top conversion");
+            previous = position;
+        }
+
+        let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+        assert_eq!(converted["display_text"], "今日");
+        let slash = candidate_position(&converted, &dates[0])
+            .unwrap_or_else(|| panic!("{} is selectable: {}", dates[0], converted["candidates"]));
+        let selected = unsafe { take_json(kotoha_session_select_candidate(session, slash)) };
+        assert_eq!(selected["display_text"], dates[0]);
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], dates[0]);
         unsafe {
             kotoha_session_free(session);
             kotoha_engine_free(engine);
@@ -2733,10 +3111,7 @@ mod tests {
                 .collect(),
             ..ContextSnapshot::default()
         };
-        let lexicon = ContextLexicon {
-            dict: &dict,
-            snapshot: &snapshot,
-        };
+        let lexicon = ContextLexicon::new(&dict, &snapshot);
 
         let mut kyou_costs = Vec::new();
         lexicon.for_each_prefix_match("きょう", |len, entry| {
@@ -3064,6 +3439,15 @@ mod tests {
             sanitize_neural_surface("へいせいさんじゅういちねん", "平成31年", "H31"),
             Some("H31".to_owned())
         );
+        for (reading, draft, surface) in [
+            ("ゃ", "ゃ", "U2"),
+            ("める", "める", "mel"),
+            ("くら", "くら", "cura"),
+            ("とぅ", "とぅ", "to"),
+            ("100えん", "100円", "100yen"),
+        ] {
+            assert_eq!(sanitize_neural_surface(reading, draft, surface), None);
+        }
     }
 
     #[test]

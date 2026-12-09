@@ -312,6 +312,7 @@ struct SessionViewData {
     bool composing = false;
     bool isPassword = false;
     int candidateIndex = -1;
+    int cursorChar = -1;
     size_t focusedSegment = 0;
     std::string mode;
     std::string rawAscii;
@@ -345,6 +346,9 @@ inline SessionViewData parseSessionView(std::string_view json) {
     }
     if (const auto *value = root.get("candidate_index")) {
         out.candidateIndex = static_cast<int>(value->number(-1));
+    }
+    if (const auto *value = root.get("cursor_char")) {
+        out.cursorChar = static_cast<int>(value->number(-1));
     }
     if (const auto *value = root.get("focused_segment")) {
         out.focusedSegment = static_cast<size_t>(value->number(0));

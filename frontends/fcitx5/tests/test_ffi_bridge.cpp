@@ -82,7 +82,20 @@ int main(int argc, char **argv) {
     ok &= view.displayText == "きょう" || fail("Mozc live preedit is not きょう: " + view.displayText);
     ok &= std::find(view.candidates.begin(), view.candidates.end(), "今日") != view.candidates.end() ||
           fail("Mozc live suggestions do not contain 今日");
+    ok &= view.cursorChar == 3 || fail("initial cursor is not at the end");
 
+    view = viewFrom(kotoha_session_move_cursor(session, -1));
+    ok &= view.cursorChar == 2 || fail("move_cursor(-1) did not move the caret left");
+    view = viewFrom(kotoha_session_delete(session));
+    ok &= view.reading == "きょ" || fail("delete_forward did not delete う: " + view.reading);
+    ok &= view.cursorChar == 2 || fail("delete_forward moved the caret unexpectedly");
+    view = viewFrom(kotoha_session_cursor_home(session));
+    ok &= view.cursorChar == 0 || fail("cursor_home did not move the caret to 0");
+    view = viewFrom(kotoha_session_cursor_end(session));
+    ok &= view.cursorChar == 2 || fail("cursor_end did not move the caret to the end");
+
+    view = viewFrom(kotoha_session_reset(session));
+    view = typeAscii(session, "kyou");
     view = viewFrom(kotoha_session_convert(session));
     ok &= view.mode == "Selecting" || fail("convert did not enter Selecting");
     view = viewFrom(kotoha_session_next_candidate(session));

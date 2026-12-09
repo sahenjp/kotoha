@@ -231,17 +231,26 @@ Kotoha is local-only: no network calls, no telemetry, no cloud model.
 | No neural preview | check that `enable_neural` is true and `model_path` points to a readable, supported GGUF file |
 
 Keyboard behaviour while composing: `Space`/`Henkan` convert and then cycle to
-the next candidate, `Shift+Space` cycles backward, `Tab` converts or selects the
-top suggestion and `Shift+Tab` cycles backward, `Down` starts selection from the
-preedit, `Up`/`Down` cycle candidates in selection, `PageDown`/`PageUp` jump nine
-candidates, `1`-`9` pick a candidate on the current page (clicking works too),
-`Left`/`Right` or `Ctrl+B`/`Ctrl+F` move between segments,
+the next candidate, `Shift+Space` cycles backward in selection, `Tab` converts or
+selects the top suggestion and `Shift+Tab` cycles backward, `Down` starts
+selection from the preedit, `Up`/`Down` cycle candidates in selection,
+`PageDown`/`PageUp` jump nine candidates, `1`-`9` pick a candidate on the current
+page (clicking works too), `Left`/`Right` or `Ctrl+B`/`Ctrl+F` move the caret in
+the live preedit and move between segments in selection, `Home`/`End` or
+`Ctrl+A`/`Ctrl+E` move the caret to either end of the live preedit,
+`Delete`/`Ctrl+D` deletes the character after the caret,
 `Shift+Left`/`Shift+Right` or `Ctrl+I`/`Ctrl+O` resize a segment,
 `Ctrl+N`/`Ctrl+P` cycle candidates, `Muhenkan` toggles hiragana/katakana,
 `F6`-`F10` set the script (`Ctrl+U` = hiragana, `Ctrl+K` = katakana),
 `Backspace`/`Ctrl+H` reverts selection to the hiragana preedit or deletes while
 typing, `Escape`/`Ctrl+G` returns to the preedit and clears it on the second
-press, and `Enter`/`Ctrl+M`/`Ctrl+J` commits.
+press, and `Enter`/`Ctrl+M`/`Ctrl+J` commits. With no active composition,
+`Shift+Space` types a fullwidth space (`　`).
+
+Typing `きょう`, `あした`, `きのう`, `いま`, `ことし`, `らいねん`, or `きょねん`
+offers local date, time, and Japanese era forms after the ordinary dictionary
+candidates. These values are computed locally at input time; no network or model
+is involved.
 
 Picking a live suggestion commits it immediately. During segment selection,
 picking a candidate moves focus to the next segment when there is one, and

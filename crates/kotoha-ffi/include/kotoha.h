@@ -76,6 +76,10 @@ void kotoha_session_set_context(KotohaSession *session,
 /* All session view functions return newly allocated JSON, or NULL on error. */
 char *kotoha_session_key_ascii(KotohaSession *session, uint8_t ch);
 char *kotoha_session_backspace(KotohaSession *session);
+char *kotoha_session_move_cursor(KotohaSession *session, int32_t delta_chars);
+char *kotoha_session_cursor_home(KotohaSession *session);
+char *kotoha_session_cursor_end(KotohaSession *session);
+char *kotoha_session_delete(KotohaSession *session);
 char *kotoha_session_convert(KotohaSession *session);
 /*
  * Conversion without the blocking neural verifier. Call it from the UI thread,
