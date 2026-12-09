@@ -241,7 +241,14 @@ candidates, `1`-`9` pick a candidate on the current page (clicking works too),
 `F6`-`F10` set the script (`Ctrl+U` = hiragana, `Ctrl+K` = katakana),
 `Backspace`/`Ctrl+H` reverts selection to the hiragana preedit or deletes while
 typing, `Escape`/`Ctrl+G` returns to the preedit and clears it on the second
-press, `Enter`/`Ctrl+M`/`Ctrl+J` commits, and typing printable text while a
-conversion is selected commits that conversion and starts a fresh composition.
-`Zenkaku_Hankaku` is left to Fcitx5's global trigger binding; while composing it
-is consumed so the composition survives.
+press, and `Enter`/`Ctrl+M`/`Ctrl+J` commits.
+
+Picking a live suggestion commits it immediately. During segment selection,
+picking a candidate moves focus to the next segment when there is one, and
+commits automatically after the final segment. Typing printable text while a
+conversion is selected still commits that conversion and starts a fresh
+composition; in live composition, typing the next printable character after a
+sentence-ending `。`, `！`, or `？` does the same unless the key is closing or
+continuation punctuation. Turning Kotoha off, switching input methods, or moving
+focus away commits the current composition instead of discarding it.
+`Zenkaku_Hankaku` is left to Fcitx5's global trigger binding.

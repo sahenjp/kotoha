@@ -98,6 +98,7 @@ public:
 
     std::vector<fcitx::InputMethodEntry> listInputMethods() override;
     void keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent &keyEvent) override;
+    void deactivate(const fcitx::InputMethodEntry &entry, fcitx::InputContextEvent &event) override;
     void reset(const fcitx::InputMethodEntry &entry, fcitx::InputContextEvent &event) override;
     void updateUI(fcitx::InputContext *ic, const kotoha::SessionViewData &view);
 
@@ -108,6 +109,9 @@ public:
 
 private:
     void clearUI(fcitx::InputContext *ic);
+    bool commitSession(fcitx::InputContext *ic, KotohaState *state);
+    bool applyCandidateSelection(fcitx::InputContext *ic, KotohaState *state, size_t index,
+                                 bool wasSelecting);
     /// Hands the current composition to the background verifier, if enabled.
     void dispatchNeural(fcitx::InputContext *ic);
     /// Explains a missing dictionary once per focus instead of failing silently.

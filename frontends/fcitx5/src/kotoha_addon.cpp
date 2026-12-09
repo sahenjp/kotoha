@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <fcitx-utils/capabilityflags.h>
@@ -50,6 +51,10 @@ public:
         lastCandidateCount_ = count;
     }
 
+    const std::string &lastDisplayText() const { return lastDisplayText_; }
+    void setLastDisplayText(std::string text) { lastDisplayText_ = std::move(text); }
+    void clearLastDisplay() { lastDisplayText_.clear(); }
+
     /// The missing-dictionary notice is shown once per focus.
     bool notified() const { return notified_; }
     void markNotified() { notified_ = true; }
@@ -58,6 +63,7 @@ private:
     using SessionPtr = std::unique_ptr<::KotohaSession, decltype(&kotoha_session_free)>;
     SessionPtr session_;
     std::string mode_ = "Direct";
+    std::string lastDisplayText_;
     bool katakana_ = false;
     bool notified_ = false;
     int lastCandidateIndex_ = -1;
@@ -121,6 +127,32 @@ bool plainPrintableAscii(const fcitx::Key &key, uint8_t *ch) {
     }
     *ch = static_cast<uint8_t>(sym);
     return true;
+}
+
+bool endsWithSentenceTerminal(std::string_view text) {
+    static constexpr std::string_view terminals[] = {"。", "！", "？"};
+    for (const auto terminal : terminals) {
+        if (text.ends_with(terminal)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool sentenceContinuationAscii(uint8_t ascii) {
+    switch (ascii) {
+    case '.':
+    case '!':
+    case '?':
+    case ',':
+    case ']':
+    case ')':
+    case '"':
+    case '\'':
+        return true;
+    default:
+        return false;
+    }
 }
 
 /// Returns the Mozc control-key letter, or 0 when this is not one of the small
@@ -358,6 +390,9 @@ std::vector<fcitx::InputMethodEntry> KotohaAddon::listInputMethods() {
 }
 
 void KotohaAddon::clearUI(fcitx::InputContext *ic) {
+    if (auto *state = ic->propertyFor(&stateFactory_)) {
+        state->clearLastDisplay();
+    }
     ic->inputPanel().reset();
     ic->updatePreedit();
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
@@ -366,6 +401,7 @@ void KotohaAddon::clearUI(fcitx::InputContext *ic) {
 void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewData &view) {
     if (auto *state = ic->propertyFor(&stateFactory_)) {
         state->setLastCandidates(view.candidateIndex, view.candidates.size());
+        state->setLastDisplayText(view.displayText);
     }
     auto &panel = ic->inputPanel();
     panel.reset();
@@ -478,6 +514,58 @@ void KotohaAddon::applyNeural(fcitx::InputContext *ic, uint64_t revision, std::s
     updateUI(ic, view);
 }
 
+bool KotohaAddon::commitSession(fcitx::InputContext *ic, KotohaState *state) {
+    if (!ic || !state || !state->session()) {
+        return false;
+    }
+    FfiString json(kotoha_session_commit(state->session()), &kotoha_string_free);
+    if (!json) {
+        return false;
+    }
+    const std::string text = commitText(json.get());
+    if (!text.empty()) {
+        ic->commitString(text);
+    }
+    state->setMode("Direct");
+    state->resetScript();
+    state->clearLastDisplay();
+    clearUI(ic);
+    return true;
+}
+
+bool KotohaAddon::applyCandidateSelection(fcitx::InputContext *ic, KotohaState *state,
+                                          size_t index, bool wasSelecting) {
+    if (!ic || !state || !state->session()) {
+        return false;
+    }
+    auto *session = state->session();
+    FfiString json(kotoha_session_select_candidate(session, index), &kotoha_string_free);
+    if (!json) {
+        return false;
+    }
+    const auto view = kotoha::parseSessionView(json.get());
+    if (!view.valid) {
+        return false;
+    }
+
+    if (!wasSelecting || view.segments.size() <= 1 ||
+        view.focusedSegment + 1 >= view.segments.size()) {
+        return commitSession(ic, state);
+    }
+
+    FfiString advanced(kotoha_session_next_segment(session), &kotoha_string_free);
+    if (!advanced) {
+        return false;
+    }
+    const auto nextView = kotoha::parseSessionView(advanced.get());
+    if (!nextView.valid) {
+        return false;
+    }
+    state->setMode(nextView.mode);
+    updateUI(ic, nextView);
+    return true;
+}
+
 void KotohaAddon::selectCandidate(fcitx::InputContext *ic, size_t index) {
     if (!ic) {
         return;
@@ -486,16 +574,7 @@ void KotohaAddon::selectCandidate(fcitx::InputContext *ic, size_t index) {
     if (!state || !state->session()) {
         return;
     }
-    FfiString json(kotoha_session_select_candidate(state->session(), index), &kotoha_string_free);
-    if (!json) {
-        return;
-    }
-    const auto view = kotoha::parseSessionView(json.get());
-    if (!view.valid) {
-        return;
-    }
-    state->setMode(view.mode);
-    updateUI(ic, view);
+    applyCandidateSelection(ic, state, index, state->selecting());
 }
 
 void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent &keyEvent) {
@@ -535,16 +614,7 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     const bool shift = key.states().test(fcitx::KeyState::Shift);
 
     auto commitComposition = [&]() {
-        FfiString json(kotoha_session_commit(session), &kotoha_string_free);
-        if (!json) {
-            return;
-        }
-        const std::string text = commitText(json.get());
-        if (!text.empty()) {
-            ic->commitString(text);
-        }
-        state->setMode("Direct");
-        clearUI(ic);
+        commitSession(ic, state);
         keyEvent.filterAndAccept();
     };
 
@@ -646,9 +716,9 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             const int current = state->lastCandidateIndex() >= 0 ? state->lastCandidateIndex() : 0;
             const size_t target = static_cast<size_t>((current / 9) * 9 + (ascii - '1'));
             if (target < state->lastCandidateCount()) {
-                FfiString selected(kotoha_session_select_candidate(session, target),
-                                   &kotoha_string_free);
-                finishView(this, state, keyEvent, ic, std::move(selected));
+                if (applyCandidateSelection(ic, state, target, true)) {
+                    keyEvent.filterAndAccept();
+                }
             } else {
                 keyEvent.filterAndAccept();
             }
@@ -657,15 +727,10 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         if (state->selecting()) {
             // Mozc type-to-commit: the conversion is committed as-is and the
             // printable key starts a fresh composition.
-            FfiString committed(kotoha_session_commit(session), &kotoha_string_free);
-            if (committed) {
-                const std::string text = commitText(committed.get());
-                if (!text.empty()) {
-                    ic->commitString(text);
-                }
-                state->setMode("Direct");
-                clearUI(ic);
-            }
+            commitSession(ic, state);
+        } else if (composing && endsWithSentenceTerminal(state->lastDisplayText()) &&
+                   !sentenceContinuationAscii(ascii)) {
+            commitSession(ic, state);
         }
         FfiString json(kotoha_session_key_ascii(session, ascii), &kotoha_string_free);
         if (finishView(this, state, keyEvent, ic, std::move(json))) {
@@ -799,6 +864,21 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     }
 }
 
+void KotohaAddon::deactivate(const fcitx::InputMethodEntry &entry,
+                             fcitx::InputContextEvent &event) {
+    auto *ic = event.inputContext();
+    if (!ic) {
+        return;
+    }
+    auto *state = ic->propertyFor(&stateFactory_);
+    if (state && state->session() && kotoha_session_is_composing(state->session())) {
+        commitSession(ic, state);
+        clearUI(ic);
+        return;
+    }
+    reset(entry, event);
+}
+
 void KotohaAddon::reset(const fcitx::InputMethodEntry &entry, fcitx::InputContextEvent &event) {
     FCITX_UNUSED(entry);
     auto *ic = event.inputContext();
@@ -806,9 +886,13 @@ void KotohaAddon::reset(const fcitx::InputMethodEntry &entry, fcitx::InputContex
         return;
     }
     if (auto *state = ic->propertyFor(&stateFactory_); state && state->session()) {
+        if (kotoha_session_is_composing(state->session()) && commitSession(ic, state)) {
+            return;
+        }
         FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
         state->setMode("Direct");
         state->resetScript();
+        state->clearLastDisplay();
     }
     clearUI(ic);
 }
