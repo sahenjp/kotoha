@@ -43,7 +43,7 @@ build() {
     # empty so a developer's sccache setup cannot change the artefacts.
     env -u LD_LIBRARY_PATH RUSTC_WRAPPER= \
         cargo build --release --locked \
-        --package kotoha-cli --package kotoha-ffi \
+        --package kotoha-cli --package kotoha-ffi --package kotoha-settings \
         --target-dir "$srcdir/target"
 
     cmake -S "$_srcroot/frontends/fcitx5" -B "$srcdir/fcitx5" -G Ninja \
@@ -67,6 +67,9 @@ package() {
     DESTDIR="$pkgdir" cmake --install .
 
     install -Dm755 "$srcdir/target/release/kotoha-cli" "$pkgdir/usr/bin/kotoha-cli"
+    install -Dm755 "$srcdir/target/release/kotoha-settings" "$pkgdir/usr/bin/kotoha-settings"
+    install -Dm644 "$_srcroot/packaging/kotoha-settings.desktop" \
+        "$pkgdir/usr/share/applications/kotoha-settings.desktop"
     install -Dm644 "$_srcroot/packaging/config.json.example" \
         "$pkgdir/usr/share/kotoha/config.json.example"
     install -Dm644 "$_srcroot/packaging/INSTALL.md" "$pkgdir/usr/share/doc/kotoha/INSTALL.md"

@@ -25,12 +25,14 @@ dist\kotoha-windows-x64\
   kotoha_tsf.dll
   kotoha_ffi.dll
   kotoha-cli.exe
+  kotoha-settings.exe
   install.ps1
   uninstall.ps1
   config.json.example
+  INSTALL_WINDOWS.md
 ```
 
-`kotoha-settings.exe` is a small native configuration helper: it creates `%APPDATA%\kotoha\config.json` when needed and opens it in Notepad. If a future checkout contains the optional Rust `crates/kotoha-settings` crate, that implementation is preferred at build time.
+`kotoha-settings.exe` is the native settings application. It edits `%APPDATA%\kotoha\config.json`, shows whether configured dictionaries and GGUF models were found, includes an interactive romaji conversion sandbox, and can run a headless sanity check with `kotoha-settings.exe --check`. Saving is atomic; the TSF frontend reloads live settings within about half a second, while neural model, GPU layer, and thread settings apply after restarting the IME process or signing in again.
 
 ### Neural verifier build
 
@@ -64,7 +66,13 @@ Kotoha needs a compiled `mozc.kdict`. Compile one with `kotoha-cli.exe` or copy 
 %LOCALAPPDATA%\kotoha\mozc.kdict
 ```
 
-The dictionary path can also be changed in `%APPDATA%\kotoha\config.json`. For neural verification, set `model_path` to a readable GGUF checkpoint and keep `enable_neural` set to `true`. Set `model_path` to `null` or `enable_neural` to `false` for the lightweight lattice-only configuration.
+The dictionary path can also be changed in `%APPDATA%\kotoha\config.json` with `kotoha-settings.exe` or `kotoha-cli.exe config set dict_path <path>`. For neural verification, set `model_path` to a readable GGUF checkpoint and keep `enable_neural` set to `true`. Set `model_path` to `null` or `enable_neural` to `false` for the lightweight lattice-only configuration. Scriptable configuration examples:
+
+```powershell
+.\kotoha-cli.exe config show
+.\kotoha-cli.exe config set enable_neural false
+.\kotoha-cli.exe config set max_candidates 7
+```
 
 ## Use
 

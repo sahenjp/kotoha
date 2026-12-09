@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kotoha Settings
+Name[ja]=こと葉 設定
+Comment=Configure the Kotoha Japanese input method
+Comment[ja]=こと葉日本語入力の設定
+Exec=kotoha-settings
+Icon=input-keyboard
+Terminal=false
+Categories=Settings;
+Keywords=IME;Japanese;Input;Kotoha;

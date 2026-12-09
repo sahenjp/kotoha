@@ -419,7 +419,32 @@ void KotohaTextService::commitOnFocusLoss(bool async) {
     if (!context_ || !session_ || !kotoha_session_is_composing(session_.get())) {
         return;
     }
-    commitSession(context_, async);
+    refreshRuntimePrefs();
+    if (autoCommitOnFocusOut_) {
+        commitSession(context_, async);
+        return;
+    }
+    FfiString reset(kotoha_session_reset(session_.get()), &kotoha_string_free);
+    requestEndComposition(context_, !async);
+    resetSessionState();
+}
+
+void KotohaTextService::refreshRuntimePrefs() {
+    if (!session_) {
+        return;
+    }
+    FfiString json(kotoha_session_reload_config(session_.get()), &kotoha_string_free);
+    if (!json) {
+        return;
+    }
+    const auto view = parseSessionView(json.get());
+    if (!view.valid) {
+        return;
+    }
+    autoCommitOnCandidatePick_ = view.autoCommitOnCandidatePick;
+    autoCommitOnSentenceEnd_ = view.autoCommitOnSentenceEnd;
+    autoCommitOnFocusOut_ = view.autoCommitOnFocusOut;
+    shiftSpaceFullwidth_ = view.shiftSpaceFullwidth;
 }
 
 void KotohaTextService::releaseComposition() {
@@ -432,7 +457,7 @@ ITfContext *KotohaTextService::keyContext(ITfContext *context) {
     }
     if (context_ != context) {
         if (context_ && session_ && kotoha_session_is_composing(session_.get())) {
-            commitSession(context_, false);
+            commitOnFocusLoss(false);
         }
         releaseInterface(context_);
         context_ = context;
@@ -851,6 +876,10 @@ bool KotohaTextService::applyView(ITfContext *context, const std::string &json) 
     lastCandidateIndex_ = view.candidateIndex;
     lastCandidateCount_ = view.candidates.size();
     lastDisplayText_ = view.displayText;
+    autoCommitOnCandidatePick_ = view.autoCommitOnCandidatePick;
+    autoCommitOnSentenceEnd_ = view.autoCommitOnSentenceEnd;
+    autoCommitOnFocusOut_ = view.autoCommitOnFocusOut;
+    shiftSpaceFullwidth_ = view.shiftSpaceFullwidth;
 
     if (view.passthrough) {
         requestEndComposition(context, true);
@@ -933,7 +962,10 @@ bool KotohaTextService::applyCandidateSelection(ITfContext *context, size_t inde
 
     if (!wasSelecting || view.segments.size() <= 1 ||
         view.focusedSegment + 1 >= view.segments.size()) {
-        return commitSession(context, false);
+        if (autoCommitOnCandidatePick_) {
+            return commitSession(context, false);
+        }
+        return finishView(context, std::move(json));
     }
 
     FfiString advanced(kotoha_session_next_segment(session), &kotoha_string_free);
@@ -1275,7 +1307,7 @@ bool KotohaTextService::shouldEatKeyDown(WPARAM wParam, LPARAM lParam) {
     if (asciiFromKey(wParam, lParam, &ascii)) {
         return true;
     }
-    if (!blocked && shift && wParam == VK_SPACE && !composing) {
+    if (!blocked && shift && wParam == VK_SPACE && !composing && shiftSpaceFullwidth_) {
         return true;
     }
     if (!composing) {
@@ -1474,7 +1506,7 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
         return updated;
     }
 
-    if (!composing && !blocked && shift && wParam == VK_SPACE) {
+    if (!composing && !blocked && shift && wParam == VK_SPACE && shiftSpaceFullwidth_) {
         // A direct-mode Shift+Space is the fullwidth ideographic space.
         const std::wstring fullwidthSpace = utf8ToWide("\xE3\x80\x80");
         return requestCommitComposition(context, fullwidthSpace, true);
@@ -1513,7 +1545,8 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
         }
         if (selecting) {
             commitComposition();
-        } else if (composing && endsWithSentenceTerminal(lastDisplayText_) &&
+        } else if (composing && autoCommitOnSentenceEnd_ &&
+                   endsWithSentenceTerminal(lastDisplayText_) &&
                    !sentenceContinuationAscii(ascii)) {
             commitComposition();
         }

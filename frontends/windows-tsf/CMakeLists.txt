@@ -16,15 +16,18 @@ add_library(kotoha_tsf SHARED
   src/kotoha_tsf.def
 )
 
-add_executable(kotoha_settings src/settings_tool.cpp)
-set_target_properties(kotoha_settings PROPERTIES OUTPUT_NAME kotoha-settings)
-target_link_libraries(kotoha_settings PRIVATE shell32)
-target_compile_definitions(kotoha_settings PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
-if(MSVC)
-  target_compile_options(kotoha_settings PRIVATE /std:c++20 /W4 /permissive- /O2 /utf-8)
-else()
-  target_compile_options(kotoha_settings PRIVATE -std=c++20 -Wall -Wextra -Wpedantic -O2)
-  target_link_options(kotoha_settings PRIVATE -Wl,--gc-sections -s)
+option(KOTOHA_BUILD_SETTINGS_FALLBACK "Build minimal C++ settings launcher fallback" OFF)
+if(KOTOHA_BUILD_SETTINGS_FALLBACK)
+  add_executable(kotoha_settings src/settings_tool.cpp)
+  set_target_properties(kotoha_settings PROPERTIES OUTPUT_NAME kotoha-settings)
+  target_link_libraries(kotoha_settings PRIVATE shell32)
+  target_compile_definitions(kotoha_settings PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+  if(MSVC)
+    target_compile_options(kotoha_settings PRIVATE /std:c++20 /W4 /permissive- /O2 /utf-8)
+  else()
+    target_compile_options(kotoha_settings PRIVATE -std=c++20 -Wall -Wextra -Wpedantic -O2)
+    target_link_options(kotoha_settings PRIVATE -Wl,--gc-sections -s)
+  endif()
 endif()
 
 target_compile_definitions(kotoha_tsf PRIVATE
@@ -43,8 +46,12 @@ target_include_directories(kotoha_tsf PRIVATE
 )
 
 if(MSVC)
-  set_target_properties(kotoha_tsf kotoha_settings PROPERTIES
+  set_target_properties(kotoha_tsf PROPERTIES
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  if(KOTOHA_BUILD_SETTINGS_FALLBACK)
+    set_target_properties(kotoha_settings PROPERTIES
+      MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
   target_compile_options(kotoha_tsf PRIVATE /std:c++20 /W4 /permissive- /O2 /GL /utf-8)
   target_link_options(kotoha_tsf PRIVATE /LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO)
 else()

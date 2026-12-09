@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kotoha-config",
+    "crates/kotoha-settings",
     "crates/kotoha-dict",
     "crates/kotoha-core",
     "crates/kotoha-cli",

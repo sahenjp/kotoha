@@ -44,7 +44,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            packaging/windows/.build/rust-overlay/target
+            target
           key: ${{ runner.os }}-cargo-windows-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-windows-
@@ -54,11 +54,11 @@ jobs:
         run: |
           packaging/windows/build-windows.ps1 -NoNeural
 
-      - name: Run Rust tests in the patched no-neural overlay
+      - name: Run Rust tests without the neural crate
         shell: pwsh
         run: |
           $env:KOTOHA_TEST_GGUF = 'C:\missing\kotoha-test.gguf'
-          cargo test --manifest-path packaging/windows/.build/rust-overlay/Cargo.toml --workspace --no-default-features
+          cargo test --workspace --exclude kotoha-neural --no-default-features
 
       - name: Verify expected binaries
         shell: pwsh
@@ -70,7 +70,8 @@ jobs:
             'dist/kotoha-windows-x64/kotoha-settings.exe',
             'dist/kotoha-windows-x64/install.ps1',
             'dist/kotoha-windows-x64/uninstall.ps1',
-            'dist/kotoha-windows-x64/config.json.example'
+            'dist/kotoha-windows-x64/config.json.example',
+            'dist/kotoha-windows-x64/INSTALL_WINDOWS.md'
           )
           foreach ($path in $required) {
             if (-not (Test-Path $path)) { throw "missing artifact: $path" }

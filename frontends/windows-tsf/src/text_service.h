@@ -126,6 +126,7 @@ private:
     void dispatchNeural();
     void applyNeural(uint64_t revision, const std::string &surface);
     void resetSessionState();
+    void refreshRuntimePrefs();
     std::string commitText(const char *json) const;
 
     // These four methods are the only places that mutate/read TSF text. They
@@ -175,6 +176,10 @@ private:
     bool katakana_ = false;
     int lastCandidateIndex_ = -1;
     size_t lastCandidateCount_ = 0;
+    bool autoCommitOnCandidatePick_ = true;
+    bool autoCommitOnSentenceEnd_ = true;
+    bool autoCommitOnFocusOut_ = true;
+    bool shiftSpaceFullwidth_ = true;
 
     CandidateWindow candidateWindow_;
     HWND messageWindow_ = nullptr;

@@ -55,7 +55,9 @@ The package installs exactly these paths:
 
 | Path | Purpose |
 | --- | --- |
-| `/usr/bin/kotoha-cli` | dictionary compiler and conversion CLI |
+| `/usr/bin/kotoha-cli` | dictionary compiler, conversion CLI, and `config` subcommand |
+| `/usr/bin/kotoha-settings` | native settings application |
+| `/usr/share/applications/kotoha-settings.desktop` | desktop launcher for the settings application |
 | `/usr/lib/libkotoha_ffi.so` | C ABI shared library |
 | `/usr/lib/fcitx5/kotoha.so` | Fcitx5 addon (resolves `libkotoha_ffi.so` through RPATH) |
 | `/usr/share/fcitx5/addon/kotoha.conf` | addon registration |
@@ -127,6 +129,27 @@ The neural verifier is optional. Copy the example and edit `model_path`:
 ```sh
 mkdir -p ~/.config/kotoha
 cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
+```
+
+The native settings application edits the same file:
+
+```sh
+kotoha-settings
+```
+
+It is also available as **Kotoha Settings** in the desktop application menu.
+Changes are saved atomically; input-method frontends reload live settings within
+about half a second, while neural model, GPU layer, and thread settings apply to
+newly restarted IME processes. `kotoha-settings --check` prints a compact JSON
+sanity report without opening a window.
+
+The same keys can be inspected or changed from scripts with the CLI:
+
+```sh
+kotoha-cli config show
+kotoha-cli config get max_candidates
+kotoha-cli config set max_candidates 7
+kotoha-cli config reset
 ```
 
 ```json
