@@ -138,7 +138,8 @@ cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
   "threads": 4,
   "enable_neural": true,
   "enable_clipboard_rag": false,
-  "history_db_path": null
+  "history_db_path": null,
+  "composition_style": "mozc"
 }
 ```
 
@@ -152,6 +153,7 @@ cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
 | `enable_neural` | master switch for the neural stage |
 | `enable_clipboard_rag` | opt-in, RAM-only clipboard vocabulary (needs `wl-clipboard`) |
 | `history_db_path` | history database, `:memory:` to keep it in RAM, `null` = `$XDG_DATA_HOME/kotoha/history.db` |
+| `composition_style` | `mozc` (default) shows a clean hiragana preedit with live whole-sentence suggestions; `live` keeps the lattice conversion visible in the preedit |
 
 A leading `~` is expanded against `$HOME`. Environment variables override the
 file, which is convenient for one-off runs:
@@ -162,7 +164,7 @@ KOTOHA_MODEL_PATH=~/models/kotoha-ultra-310m-v1-s3-Q8_0.gguf fcitx5 -rd
 
 Available overrides: `KOTOHA_CONFIG_PATH`, `KOTOHA_DICT_PATH`,
 `KOTOHA_MODEL_PATH`, `KOTOHA_NGL`, `KOTOHA_THREADS`, `KOTOHA_HISTORY_DB`,
-`KOTOHA_CLIPBOARD_RAG`.
+`KOTOHA_CLIPBOARD_RAG`, `KOTOHA_COMPOSITION_STYLE`.
 
 With `prompt_format` set to `auto`, detection uses the checkpoint filename:
 `kotoha-ultra-*` and `zenz-kotoha*` select `KotohaZenz`, which carries app and
@@ -224,14 +226,22 @@ Kotoha is local-only: no network calls, no telemetry, no cloud model.
 | `[Kotoha: mozc.kdict not found]` in the preedit | no compiled dictionary; see section 5 |
 | `[Kotoha: dictionary failed to load]` | the file exists but is not a valid `.kdict`; recompile it |
 | Kotoha missing from `fcitx5-configtool` | `/usr/lib/fcitx5/kotoha.so` not installed, or Fcitx5 not restarted |
-| No candidate window | only produced in selection mode: press `Space`/`Henkan` after typing |
+| No candidate window | live suggestions appear while typing when candidates exist; press `Space`/`Henkan` for selection mode |
 | Slow addon startup | the addon is loading the GGUF; check the Fcitx5 log |
 | No neural preview | check that `enable_neural` is true and `model_path` points to a readable, supported GGUF file |
 
-Keyboard behaviour while composing: `Space`/`Henkan` convert, `Left`/`Right`
-move between segments, `Shift+Left`/`Shift+Right` resize a segment,
-`Up`/`Down` cycle candidates, `1`-`9` pick a candidate (clicking works too),
-`Muhenkan` toggles hiragana/katakana, `F6`-`F10` set the script, `Escape` returns
-to the preedit and clears it on the second press, and `Enter` commits.
+Keyboard behaviour while composing: `Space`/`Henkan` convert and then cycle to
+the next candidate, `Shift+Space` cycles backward, `Tab` converts or selects the
+top suggestion and `Shift+Tab` cycles backward, `Down` starts selection from the
+preedit, `Up`/`Down` cycle candidates in selection, `PageDown`/`PageUp` jump nine
+candidates, `1`-`9` pick a candidate on the current page (clicking works too),
+`Left`/`Right` or `Ctrl+B`/`Ctrl+F` move between segments,
+`Shift+Left`/`Shift+Right` or `Ctrl+I`/`Ctrl+O` resize a segment,
+`Ctrl+N`/`Ctrl+P` cycle candidates, `Muhenkan` toggles hiragana/katakana,
+`F6`-`F10` set the script (`Ctrl+U` = hiragana, `Ctrl+K` = katakana),
+`Backspace`/`Ctrl+H` reverts selection to the hiragana preedit or deletes while
+typing, `Escape`/`Ctrl+G` returns to the preedit and clears it on the second
+press, `Enter`/`Ctrl+M`/`Ctrl+J` commits, and typing printable text while a
+conversion is selected commits that conversion and starts a fresh composition.
 `Zenkaku_Hankaku` is left to Fcitx5's global trigger binding; while composing it
 is consumed so the composition survives.

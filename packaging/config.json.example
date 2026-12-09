@@ -6,5 +6,6 @@
   "threads": 4,
   "enable_neural": true,
   "enable_clipboard_rag": false,
-  "history_db_path": null
+  "history_db_path": null,
+  "composition_style": "mozc"
 }
