@@ -139,7 +139,7 @@ cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
   "enable_neural": true,
   "enable_clipboard_rag": false,
   "history_db_path": null,
-  "composition_style": "mozc"
+  "composition_style": "live"
 }
 ```
 
@@ -153,7 +153,7 @@ cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
 | `enable_neural` | master switch for the neural stage |
 | `enable_clipboard_rag` | opt-in, RAM-only clipboard vocabulary (needs `wl-clipboard`) |
 | `history_db_path` | history database, `:memory:` to keep it in RAM, `null` = `$XDG_DATA_HOME/kotoha/history.db` |
-| `composition_style` | `mozc` (default) shows a clean hiragana preedit with live whole-sentence suggestions; `live` keeps the lattice conversion visible in the preedit |
+| `composition_style` | `live` (default) shows in-place live auto-conversion with the predictive suggestion popup, the full Mozc keymap, and hiragana-unit Backspace; `mozc` shows a hiragana preedit with the same predictive suggestion popup |
 
 A leading `~` is expanded against `$HOME`. Environment variables override the
 file, which is convenient for one-off runs:

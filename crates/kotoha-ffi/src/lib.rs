@@ -596,12 +596,11 @@ impl KotohaSession {
         self.live.prev_candidate();
     }
 
-    /// Builds the Mozc live popup as `(surface, complete reading)` pairs.
+    /// Builds the live popup as `(surface, complete reading)` pairs.
     /// Candidate 0 is always an exact conversion of the typed reading; the
     /// following predictions are strictly longer zero-hallucination completions.
     fn build_live_suggestions(&self, view: &SessionView) -> Vec<(String, String)> {
-        if self.composition_style != CompositionStyle::Mozc
-            || view.mode != SessionMode::LiveComposing
+        if view.mode != SessionMode::LiveComposing
             || !view.pending_romaji.is_empty()
             || view.reading.is_empty()
         {
@@ -681,7 +680,16 @@ impl KotohaSession {
                         view.candidates.clear();
                     }
                 }
-                CompositionStyle::Live => view.candidates.clear(),
+                CompositionStyle::Live => {
+                    view.candidates = self
+                        .build_live_suggestions(&view)
+                        .into_iter()
+                        .map(|(surface, _)| surface)
+                        .collect();
+                    if !view.pending_romaji.is_empty() {
+                        view.candidates.clear();
+                    }
+                }
             }
         }
         if let Some(script) = self
@@ -1101,9 +1109,7 @@ fn view_json(session: &KotohaSession, passthrough: bool) -> serde_json::Result<S
             "is_password_field".to_owned(),
             Value::Bool(session.is_sensitive()),
         );
-        let candidate_index = if session.composition_style == CompositionStyle::Mozc
-            && view.mode == SessionMode::LiveComposing
-        {
+        let candidate_index = if view.mode == SessionMode::LiveComposing {
             None
         } else {
             candidate_index(&view)
@@ -1442,13 +1448,11 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
         session_view_response(session, |session| {
             let view = session.live.view();
 
-            // A click on a Mozc-mode live suggestion adopts that whole sentence
-            // and enters selection in one step. Pending romaji is still uncommitted
-            // input, so no live suggestion is valid while it is present.
+            // A click on a live suggestion adopts that whole sentence and enters
+            // selection in one step. Pending romaji is still uncommitted input,
+            // so no live suggestion is valid while it is present.
             if view.mode == SessionMode::LiveComposing {
-                if !view.pending_romaji.is_empty()
-                    || session.composition_style != CompositionStyle::Mozc
-                {
+                if !view.pending_romaji.is_empty() {
                     return;
                 }
                 let suggestions = session.build_live_suggestions(&view);
@@ -1600,9 +1604,7 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
 
         let mut text = active;
         text.push_str(&romaji_to_hiragana(&pending));
-        let was_corrected = if view.mode == SessionMode::LiveComposing
-            && session.composition_style == CompositionStyle::Mozc
-        {
+        let was_corrected = if view.mode == SessionMode::LiveComposing {
             false
         } else if view.mode == SessionMode::Selecting && !scripted {
             initial_selection_surface
@@ -2276,6 +2278,104 @@ mod tests {
     }
 
     #[test]
+    fn live_prediction_selection_learns_the_complete_reading() {
+        let dict = fixture_path();
+        let history = temp_path("live-prediction", "db");
+        let engine = engine_for_style(&dict, Some(history.clone()), CompositionStyle::Live);
+        let session = session_for(engine);
+
+        let live = unsafe { type_text(session, "yoroshi") };
+        assert_eq!(live["mode"], "LiveComposing");
+        let prediction_index = candidate_position(&live, "よろしくお願いします")
+            .expect("builtin sentence prediction is visible in live mode");
+        assert!(prediction_index > 0);
+
+        let selected =
+            unsafe { take_json(kotoha_session_select_candidate(session, prediction_index)) };
+        assert_eq!(selected["mode"], "Selecting");
+        assert_eq!(selected["display_text"], "よろしくお願いします");
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "よろしくお願いします");
+        assert_eq!(commit["reading"], "よろしくおねがいします");
+        assert_eq!(commit["was_corrected"], false);
+        unsafe { kotoha_session_free(session) };
+
+        let db = HistoryDb::open(&history).expect("history opens");
+        let full_hits = db
+            .query_for_reading("よろしくおねがいします", "", AppDomain::General, 4)
+            .expect("full history query");
+        assert!(
+            full_hits
+                .matches
+                .iter()
+                .any(|hit| hit.surface == "よろしくお願いします"),
+            "the complete prediction reading was learned"
+        );
+        let prefix_hits = db
+            .query_for_reading("よろし", "", AppDomain::General, 4)
+            .expect("prefix history query");
+        assert!(
+            prefix_hits.matches.is_empty(),
+            "the truncated typed prefix did not pollute history"
+        );
+
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(dict);
+        let _ = fs::remove_file(history);
+    }
+
+    #[test]
+    fn live_neural_preview_updates_preedit_popup_and_direct_commit() {
+        let path = fixture_path();
+        let engine = engine_for_style(&path, None, CompositionStyle::Live);
+        let session = unsafe { neural_session(engine) };
+        let typed = unsafe { type_text(session, "kyou") };
+        assert_eq!(typed["display_text"], "今日");
+        assert_eq!(typed["candidates"][0], "今日");
+
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        let id = request["revision"].as_u64().unwrap();
+        let surface = CString::new("今日は").unwrap();
+        let previewed =
+            unsafe { take_json(kotoha_session_apply_neural(session, id, surface.as_ptr())) };
+        assert_eq!(previewed["mode"], "LiveComposing");
+        assert_eq!(previewed["display_text"], "今日は");
+        assert_eq!(previewed["segments"][0]["surface"], "今日は");
+        assert_eq!(previewed["candidates"][0], "今日は");
+        assert_eq!(previewed["candidate_index"], Value::Null);
+
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "今日は");
+        assert_eq!(commit["reading"], "きょう");
+        assert_eq!(commit["was_corrected"], false);
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn live_auto_converted_commit_is_not_a_correction() {
+        let path = fixture_path();
+        let engine = engine_for_style(&path, None, CompositionStyle::Live);
+        let session = session_for(engine);
+        unsafe { type_text(session, "kyou") };
+
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "今日");
+        assert_eq!(commit["reading"], "きょう");
+        assert_eq!(commit["was_corrected"], false);
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn neural_initial_selection_is_the_correction_baseline() {
         let path = fixture_path();
         let engine = engine_for(&path, None);
@@ -2862,6 +2962,32 @@ mod tests {
     }
 
     #[test]
+    fn live_pending_romaji_hides_suggestions_and_click_is_a_noop() {
+        let path = fixture_path();
+        let engine = engine_for_style(&path, None, CompositionStyle::Live);
+        let session = session_for(engine);
+        let typed = unsafe { type_text(session, "kyoun") };
+        assert_eq!(typed["pending_romaji"], "n");
+        assert_eq!(typed["display_text"], "今日n");
+        assert_eq!(typed["candidates"].as_array().expect("candidates").len(), 0);
+
+        let clicked = unsafe { take_json(kotoha_session_select_candidate(session, 0)) };
+        assert_eq!(clicked["revision"], typed["revision"]);
+        assert_eq!(clicked["pending_romaji"], "n");
+        assert_eq!(clicked["display_text"], "今日n");
+        assert_eq!(
+            clicked["candidates"].as_array().expect("candidates").len(),
+            0
+        );
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn invalid_live_candidate_click_keeps_script_and_neural_request_state() {
         let path = fixture_path();
         let engine = engine_for_style(&path, None, CompositionStyle::Mozc);
@@ -2925,19 +3051,18 @@ mod tests {
     }
 
     #[test]
-    fn live_style_live_composing_hides_the_candidate_popup() {
+    fn live_style_live_composing_shows_auto_conversion_and_predictive_popup() {
         let path = fixture_path();
         let engine = engine_for_style(&path, None, CompositionStyle::Live);
         let session = session_for(engine);
         let typed = unsafe { type_text(session, "kyou") };
         assert_eq!(typed["mode"], "LiveComposing");
         assert_eq!(typed["display_text"], "今日");
-        assert!(
-            typed["candidates"]
-                .as_array()
-                .expect("candidates")
-                .is_empty()
-        );
+        assert_eq!(typed["candidate_index"], Value::Null);
+        assert_eq!(typed["candidates"][0], "今日");
+        assert!(candidate_position(&typed, "京").is_some());
+        assert!(candidate_position(&typed, "キョウ").is_some());
+
         let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
         assert_eq!(converted["mode"], "Selecting");
         assert!(
@@ -2945,6 +3070,15 @@ mod tests {
                 .as_array()
                 .expect("candidates")
                 .is_empty()
+        );
+        unsafe { take_json(kotoha_session_reset(session)) };
+
+        let predictive = unsafe { type_text(session, "yoroshi") };
+        assert_eq!(predictive["mode"], "LiveComposing");
+        assert!(
+            candidate_position(&predictive, "よろしくお願いします").is_some(),
+            "the live popup carries sentence completions: {}",
+            predictive["candidates"]
         );
         unsafe {
             kotoha_session_free(session);

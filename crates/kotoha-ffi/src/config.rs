@@ -79,17 +79,17 @@ impl PromptFormatSetting {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum CompositionStyle {
     /// Mozc-style hiragana preedit with whole-sentence live suggestions.
-    #[default]
     Mozc,
     /// Keep the lattice conversion visible in the preedit while typing.
+    #[default]
     Live,
 }
 
 impl CompositionStyle {
     fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "mozc" => Some(Self::Mozc),
-            "live" => Some(Self::Live),
+            "mozc" | "hiragana" => Some(Self::Mozc),
+            "live" | "auto" => Some(Self::Live),
             _ => None,
         }
     }
@@ -129,7 +129,7 @@ impl Default for KotohaConfig {
             enable_neural: true,
             enable_clipboard_rag: false,
             history_db_path: None,
-            composition_style: CompositionStyle::Mozc,
+            composition_style: CompositionStyle::Live,
         }
     }
 }
@@ -406,7 +406,15 @@ mod tests {
         assert!(config.enable_neural);
         assert!(!config.enable_clipboard_rag);
         assert_eq!(config.prompt_format, PromptFormatSetting::Auto);
-        assert_eq!(config.composition_style, CompositionStyle::Mozc);
+        assert_eq!(config.composition_style, CompositionStyle::Live);
+        assert_eq!(
+            CompositionStyle::parse("hiragana"),
+            Some(CompositionStyle::Mozc)
+        );
+        assert_eq!(
+            CompositionStyle::parse("auto"),
+            Some(CompositionStyle::Live)
+        );
     }
 
     #[test]

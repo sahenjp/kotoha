@@ -122,6 +122,51 @@ int main(int argc, char **argv) {
               fail("prediction commit mismatch: " + predictionCommit);
     }
 
+    // Default composition style: the preedit is live auto-converted text, while
+    // the popup still offers exact alternatives and predictive completions.
+    unsetenv("KOTOHA_COMPOSITION_STYLE");
+    KotohaEngine *liveEngine = kotoha_engine_new(path.c_str(), &error);
+    if (!liveEngine) {
+        std::string message = error ? error : "unknown";
+        kotoha_string_free(error);
+        kotoha_session_free(session);
+        kotoha_engine_free(engine);
+        return fail("live kotoha_engine_new: " + message) ? 0 : 1;
+    }
+    KotohaSession *liveSession = kotoha_session_new(liveEngine);
+    if (!liveSession) {
+        kotoha_engine_free(liveEngine);
+        kotoha_session_free(session);
+        kotoha_engine_free(engine);
+        return fail("live kotoha_session_new returned null") ? 0 : 1;
+    }
+    view = typeAscii(liveSession, "kyou");
+    ok &= view.displayText == "今日" ||
+          fail("default live preedit is not 今日: " + view.displayText);
+    ok &= std::find(view.candidates.begin(), view.candidates.end(), "今日") !=
+              view.candidates.end() ||
+          fail("default live suggestions do not contain 今日");
+    view = viewFrom(kotoha_session_reset(liveSession));
+    view = typeAscii(liveSession, "yoroshi");
+    const auto livePrediction = std::find(view.candidates.begin(), view.candidates.end(),
+                                          "よろしくお願いします");
+    ok &= livePrediction != view.candidates.end() ||
+          fail("default live predictive sentence completion is missing");
+    if (livePrediction != view.candidates.end()) {
+        const size_t predictionIndex =
+            static_cast<size_t>(livePrediction - view.candidates.begin());
+        view = viewFrom(kotoha_session_select_candidate(liveSession, predictionIndex));
+        ok &= view.mode == "Selecting" || fail("default live prediction did not enter Selecting");
+        ok &= view.displayText == "よろしくお願いします" ||
+              fail("default live prediction display mismatch: " + view.displayText);
+        const std::string predictionCommit = commitText(kotoha_session_commit(liveSession));
+        ok &= predictionCommit == "よろしくお願いします" ||
+              fail("default live prediction commit mismatch: " + predictionCommit);
+    }
+    kotoha_session_free(liveSession);
+    kotoha_engine_free(liveEngine);
+    setenv("KOTOHA_COMPOSITION_STYLE", "mozc", 1);
+
     // Async neural split: the fixture engine has no model, so the split must
     // report that instead of handing a request to a worker.
     view = viewFrom(kotoha_session_reset(session));
