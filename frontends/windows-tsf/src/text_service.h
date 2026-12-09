@@ -1,0 +1,192 @@
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <inputscope.h>
+#include <msctf.h>
+#include <windows.h>
+
+#include "candidate_window.h"
+#include "kotoha.h"
+
+#ifndef __ITfTextInputProcessorEx_INTERFACE_DEFINED__
+#define KOTOHA_NEEDS_TEXTINPUTPROCESSOREX_DEFINITION 1
+EXTERN_C const GUID IID_ITfTextInputProcessorEx;
+class ITfTextInputProcessorEx : public ITfTextInputProcessor {
+public:
+    virtual HRESULT STDMETHODCALLTYPE ActivateEx(ITfThreadMgr *threadMgr,
+                                                  TfClientId clientId,
+                                                  DWORD flags) = 0;
+};
+#endif
+
+namespace kotoha {
+
+void moduleAddRef();
+void moduleRelease();
+
+struct SessionViewData;
+
+struct ContextProbe {
+    bool sensitive = false;
+    std::string program;
+    std::string surroundingLeft;
+};
+
+struct NeuralResult {
+    uint64_t revision = 0;
+    std::string surface;
+};
+
+class KotohaTextService final : public ITfTextInputProcessorEx,
+                                public ITfThreadMgrEventSink,
+                                public ITfKeyEventSink,
+                                public ITfCompositionSink {
+public:
+    KotohaTextService();
+    KotohaTextService(const KotohaTextService &) = delete;
+    KotohaTextService &operator=(const KotohaTextService &) = delete;
+    ~KotohaTextService();
+
+    // IUnknown
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **object) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
+
+    // ITfTextInputProcessor / ITfTextInputProcessorEx
+    HRESULT STDMETHODCALLTYPE Activate(ITfThreadMgr *threadMgr, TfClientId clientId) override;
+    HRESULT STDMETHODCALLTYPE ActivateEx(ITfThreadMgr *threadMgr, TfClientId clientId,
+                                         DWORD flags) override;
+    HRESULT STDMETHODCALLTYPE Deactivate() override;
+
+    // ITfThreadMgrEventSink
+    HRESULT STDMETHODCALLTYPE OnInitDocumentMgr(ITfDocumentMgr *documentMgr) override;
+    HRESULT STDMETHODCALLTYPE OnUninitDocumentMgr(ITfDocumentMgr *documentMgr) override;
+    HRESULT STDMETHODCALLTYPE OnSetFocus(ITfDocumentMgr *focus,
+                                         ITfDocumentMgr *previousFocus) override;
+    HRESULT STDMETHODCALLTYPE OnPushContext(ITfContext *context) override;
+    HRESULT STDMETHODCALLTYPE OnPopContext(ITfContext *context) override;
+
+    // ITfKeyEventSink
+    HRESULT STDMETHODCALLTYPE OnSetFocus(BOOL foreground) override;
+    HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam,
+                                            BOOL *eaten) override;
+    HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext *context, WPARAM wParam, LPARAM lParam,
+                                          BOOL *eaten) override;
+    HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam,
+                                        BOOL *eaten) override;
+    HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext *context, WPARAM wParam, LPARAM lParam,
+                                      BOOL *eaten) override;
+    HRESULT STDMETHODCALLTYPE OnPreservedKey(ITfContext *context, REFGUID guid,
+                                             BOOL *eaten) override;
+
+    // ITfCompositionSink
+    HRESULT STDMETHODCALLTYPE OnCompositionTerminated(TfEditCookie writeCookie,
+                                                      ITfComposition *composition) override;
+
+    void OnCandidateClicked(size_t index);
+    void OnNeuralResultMessage();
+
+private:
+    using FfiString = std::unique_ptr<char, decltype(&kotoha_string_free)>;
+    using SessionPtr = std::unique_ptr<KotohaSession, decltype(&kotoha_session_free)>;
+
+    HRESULT activateInternal(ITfThreadMgr *threadMgr, TfClientId clientId);
+    bool adviseSinks();
+    void unadviseSinks();
+    void setDocument(ITfDocumentMgr *documentMgr);
+    void clearDocument();
+    void commitOnFocusLoss(bool async);
+
+    bool ensureEngineAndSession();
+    bool sensitiveContext(ITfContext *context);
+    ContextProbe probeContext(ITfContext *context);
+    std::string focusedProgramName(ITfContext *context) const;
+
+    bool shouldEatKeyDown(WPARAM wParam, LPARAM lParam);
+    bool handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam);
+    uint32_t mozcCtrlShortcut(WPARAM wParam, LPARAM lParam) const;
+    bool asciiFromKey(WPARAM wParam, LPARAM lParam, uint8_t *ascii) const;
+    bool modifiers(bool *shift, bool *ctrl, bool *alt) const;
+    bool blockingModifier() const;
+
+    bool finishView(ITfContext *context, FfiString json, bool *passthrough = nullptr);
+    bool applyView(ITfContext *context, const std::string &json);
+    bool commitSession(ITfContext *context, bool async = false);
+    bool applyCandidateSelection(ITfContext *context, size_t index, bool wasSelecting);
+    void dispatchNeural();
+    void applyNeural(uint64_t revision, const std::string &surface);
+    void resetSessionState();
+    std::string commitText(const char *json) const;
+
+    // These four methods are the only places that mutate/read TSF text. They
+    // are invoked through ITfEditSession on the STA UI thread.
+    HRESULT StartOrUpdateCompositionEditSession(TfEditCookie editCookie, ITfContext *context,
+                                                const std::wstring &text, int caretUtf16,
+                                                RECT *anchorRect);
+    HRESULT CommitEditSession(TfEditCookie editCookie, ITfContext *context,
+                              const std::wstring &text);
+    HRESULT EndCompositionEditSession(TfEditCookie editCookie, ITfContext *context);
+    HRESULT GetSurroundingEditSession(TfEditCookie editCookie, ITfContext *context,
+                                      ContextProbe *probe);
+
+    bool requestUpdateComposition(ITfContext *context, const std::wstring &text, int caretUtf16,
+                                  bool sync, RECT *anchorRect);
+    bool requestCommitComposition(ITfContext *context, const std::wstring &text, bool sync);
+    bool requestEndComposition(ITfContext *context, bool sync);
+    bool requestProbeContext(ITfContext *context, ContextProbe *probe);
+
+    void releaseComposition();
+    ITfContext *keyContext(ITfContext *context);
+
+    void startNeuralWorker(HWND notifyWindow);
+    void stopNeuralWorker();
+    void neuralWorkerMain();
+    void submitNeuralRequest(std::string request);
+
+    static LRESULT CALLBACK messageWndProcThunk(HWND hwnd, UINT message, WPARAM wParam,
+                                                LPARAM lParam);
+    LRESULT messageWndProc(UINT message, WPARAM wParam, LPARAM lParam);
+    bool createMessageWindow();
+    void destroyMessageWindow();
+
+    std::atomic<long> refs_{1};
+    ITfThreadMgr *threadMgr_ = nullptr;
+    TfClientId clientId_ = 0;
+    DWORD threadMgrCookie_ = TF_INVALID_COOKIE;
+    bool keySinkAdvised_ = false;
+    ITfDocumentMgr *documentMgr_ = nullptr;
+    ITfContext *context_ = nullptr;
+    ITfComposition *composition_ = nullptr;
+
+    KotohaEngine *engine_ = nullptr;
+    SessionPtr session_{nullptr, &kotoha_session_free};
+    std::string mode_ = "Direct";
+    std::string lastDisplayText_;
+    bool katakana_ = false;
+    int lastCandidateIndex_ = -1;
+    size_t lastCandidateCount_ = 0;
+
+    CandidateWindow candidateWindow_;
+    HWND messageWindow_ = nullptr;
+    HINSTANCE moduleInstance_ = nullptr;
+
+    std::thread neuralThread_;
+    mutable std::mutex neuralMutex_;
+    std::condition_variable neuralWake_;
+    bool neuralStopping_ = false;
+    std::optional<std::string> neuralPending_;
+    std::deque<NeuralResult> neuralResults_;
+    HWND neuralNotifyWindow_ = nullptr;
+};
+
+} // namespace kotoha

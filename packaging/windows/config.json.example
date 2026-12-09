@@ -1,0 +1,11 @@
+{
+  "dict_path": "~/kotoha/mozc.kdict",
+  "model_path": null,
+  "prompt_format": "auto",
+  "ngl": 99,
+  "threads": 4,
+  "enable_neural": false,
+  "enable_clipboard_rag": false,
+  "history_db_path": null,
+  "composition_style": "live"
+}

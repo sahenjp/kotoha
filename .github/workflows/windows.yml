@@ -1,0 +1,90 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'crates/**'
+      - 'frontends/windows-tsf/**'
+      - 'frontends/fcitx5/src/json.h'
+      - 'packaging/windows/**'
+      - 'packaging/config.json.example'
+      - '.github/workflows/windows.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'frontends/windows-tsf/**'
+      - 'frontends/fcitx5/src/json.h'
+      - 'packaging/windows/**'
+      - 'packaging/config.json.example'
+      - '.github/workflows/windows.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  msvc:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            packaging/windows/.build/rust-overlay/target
+          key: ${{ runner.os }}-cargo-windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-windows-
+
+      - name: Build Rust FFI, CLI, and TSF DLL
+        shell: pwsh
+        run: |
+          packaging/windows/build-windows.ps1 -NoNeural
+
+      - name: Run Rust tests in the patched no-neural overlay
+        shell: pwsh
+        run: |
+          $env:KOTOHA_TEST_GGUF = 'C:\missing\kotoha-test.gguf'
+          cargo test --manifest-path packaging/windows/.build/rust-overlay/Cargo.toml --workspace --no-default-features
+
+      - name: Verify expected binaries
+        shell: pwsh
+        run: |
+          $required = @(
+            'dist/kotoha-windows-x64/kotoha_tsf.dll',
+            'dist/kotoha-windows-x64/kotoha_ffi.dll',
+            'dist/kotoha-windows-x64/kotoha-cli.exe',
+            'dist/kotoha-windows-x64/kotoha-settings.exe',
+            'dist/kotoha-windows-x64/install.ps1',
+            'dist/kotoha-windows-x64/uninstall.ps1',
+            'dist/kotoha-windows-x64/config.json.example'
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) { throw "missing artifact: $path" }
+          }
+          Get-Item $required | Select-Object Name, Length
+
+      - name: Create portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/kotoha-windows-x64/* -DestinationPath dist/kotoha-windows-x64.zip -Force
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotoha-windows-x64
+          path: dist/kotoha-windows-x64.zip
+          retention-days: 14

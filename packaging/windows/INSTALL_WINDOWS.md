@@ -1,0 +1,104 @@
+# Kotoha for Windows
+
+Kotoha for Windows is a native Text Services Framework (TSF) Japanese input method. The frontend is a small Win32/C++ DLL that uses the Kotoha Rust engine through `kotoha_ffi.dll`; it does not use Electron, WebView2, or a .NET runtime.
+
+## Requirements
+
+- Windows 10 or Windows 11, 64-bit
+- Visual Studio 2022 Build Tools with the C++ workload and Windows SDK
+- Rust stable with the `x86_64-pc-windows-msvc` target
+- CMake 3.24 or newer
+- Administrator rights for installation, because TSF registration is system-wide
+
+## Build
+
+The default build is the lightweight pure Rust-Mozc configuration. It does not need llama.cpp and cannot load a neural model:
+
+```powershell
+pwsh packaging\windows\build-windows.ps1 -NoNeural
+```
+
+The script creates:
+
+```text
+dist\kotoha-windows-x64\
+  kotoha_tsf.dll
+  kotoha_ffi.dll
+  kotoha-cli.exe
+  install.ps1
+  uninstall.ps1
+  config.json.example
+```
+
+`kotoha-settings.exe` is a small native configuration helper: it creates `%APPDATA%\kotoha\config.json` when needed and opens it in Notepad. If a future checkout contains the optional Rust `crates/kotoha-settings` crate, that implementation is preferred at build time.
+
+### Neural verifier build
+
+Build or obtain llama.cpp for Windows first. Then pass its include and library directories:
+
+```powershell
+$env:LLAMA_INCLUDE_DIR = 'C:\path\to\llama.cpp\include'
+$env:LLAMA_LIB_DIR = 'C:\path\to\llama.cpp\build\bin\Release'
+pwsh packaging\windows\build-windows.ps1 -WithNeural
+```
+
+The library directory must contain the Windows `llama`, `ggml`, and `ggml-base` link libraries. Any runtime DLLs required by those libraries must be copied next to `kotoha_ffi.dll` in the final install directory.
+
+## Install
+
+Open an elevated PowerShell prompt in the portable folder and run:
+
+```powershell
+.\install.ps1
+```
+
+The installer copies the DLLs and CLI to `%LOCALAPPDATA%\kotoha`, creates `%APPDATA%\kotoha\config.json` when it does not exist, registers `kotoha_tsf.dll` with `regsvr32`, and sets the per-user `KOTOHA_CONFIG_PATH` and `KOTOHA_DICT_PATH` variables used by the current FFI. Sign out and sign in again, or restart the applications in which you want to use Kotoha.
+
+Then open Windows Settings → Time & language → Language & region → Japanese → Keyboards and add **Kotoha**. Depending on the Windows version, newly registered TSF profiles can also appear automatically after sign-in.
+
+## Dictionary and model
+
+Kotoha needs a compiled `mozc.kdict`. Compile one with `kotoha-cli.exe` or copy an existing dictionary to:
+
+```text
+%LOCALAPPDATA%\kotoha\mozc.kdict
+```
+
+The dictionary path can also be changed in `%APPDATA%\kotoha\config.json`. For neural verification, set `model_path` to a readable GGUF checkpoint and keep `enable_neural` set to `true`. Set `model_path` to `null` or `enable_neural` to `false` for the lightweight lattice-only configuration.
+
+## Use
+
+Kotoha follows the Mozc-style keymap:
+
+- printable keys compose Japanese text
+- `Space` or `Henkan` converts and cycles candidates
+- `Shift+Space` cycles backward while selecting and types a fullwidth space in direct mode
+- `1`–`9` select candidates on the current page; clicking a candidate works too
+- `Up`/`Down` cycle candidates; `PageUp`/`PageDown` move by pages
+- `Left`/`Right` move the preedit caret while typing and move segments while selecting
+- `Shift+Left`/`Shift+Right` resize segments
+- `F6`–`F10` select hiragana, katakana, half-width kana, full-width alphanumeric, and half-width alphanumeric forms
+- `Enter` commits, `Escape` reverts or clears, and `Backspace` edits the live preedit
+- while composing, the usual Mozc `Ctrl+N/P/F/B/A/E/D/H/G/M/J/U/K/I/O` shortcuts are available
+
+## Uninstall
+
+From an elevated PowerShell prompt in the portable folder or the installed copy:
+
+```powershell
+.\uninstall.ps1
+```
+
+Configuration and history are preserved by default. To remove `%APPDATA%\kotoha` as well, use `.\uninstall.ps1 -RemoveUserData`.
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Kotoha does not appear in Windows Settings | confirm `regsvr32` completed successfully, then sign out and sign in again |
+| The IME types romaji without conversion | `%LOCALAPPDATA%\kotoha\mozc.kdict` is missing or invalid |
+| No neural preview | confirm that the build was made with `-WithNeural`, the llama runtime DLLs are next to `kotoha_ffi.dll`, and `model_path` is valid |
+| Candidate window does not follow the caret | the application may not implement the optional TSF caret rectangle interface; input still works |
+| Password fields behave normally | this is intentional: Kotoha disables composition and does not inspect surrounding text in password or PIN fields |
+
+For registration diagnostics, run `regsvr32` without `/s` against `%LOCALAPPDATA%\kotoha\kotoha_tsf.dll` and read the displayed error.
