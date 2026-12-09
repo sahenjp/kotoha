@@ -284,9 +284,15 @@ impl KotohaSession {
         }
     }
 
-    /// True when nothing about this focus may touch composition, history or
-    /// clipboard: an explicit password field, a password manager window, or
-    /// surrounding text that looks like a credential.
+    /// True when the focus itself must bypass the IME entirely: an explicit
+    /// password field or a password manager window.
+    fn is_passthrough_focus(&self) -> bool {
+        self.is_password || kotoha_context::PrivacyGuard::is_password_manager(&self.app_program)
+    }
+
+    /// True when privacy suppression is required. Sensitive surrounding text
+    /// blocks history, clipboard ingestion and context hints, but unlike a
+    /// password focus it must not disable Japanese composition.
     fn is_sensitive(&self) -> bool {
         self.is_password
             || self
@@ -391,7 +397,7 @@ impl KotohaSession {
         let Some(neural) = self.neural.clone() else {
             return;
         };
-        if snapshot.is_sensitive || self.is_sensitive() {
+        if self.is_passthrough_focus() {
             return;
         }
         let view = self.live.view();
@@ -1147,7 +1153,7 @@ fn view_json(session: &KotohaSession, passthrough: bool) -> serde_json::Result<S
         );
         object.insert(
             "is_password_field".to_owned(),
-            Value::Bool(session.is_sensitive()),
+            Value::Bool(session.is_passthrough_focus()),
         );
         let candidate_index = if view.mode == SessionMode::LiveComposing {
             None
@@ -1330,7 +1336,7 @@ pub unsafe extern "C" fn kotoha_session_set_context(
                 session.last_clipboard_ingest = Some(Instant::now());
             }
         }
-        if session.is_sensitive() {
+        if session.is_passthrough_focus() {
             session.reset_live();
         }
     });
@@ -1345,7 +1351,7 @@ pub unsafe extern "C" fn kotoha_session_key_ascii(
         if session.is_null() {
             return ptr::null_mut();
         }
-        if unsafe { &*session }.is_sensitive() {
+        if unsafe { &*session }.is_passthrough_focus() {
             return passthrough_response(unsafe { &mut *session });
         }
         session_view_response(session, |session| {
@@ -1686,7 +1692,7 @@ pub unsafe extern "C" fn kotoha_session_is_composing(session: *const KotohaSessi
     guard_bool(|| {
         !session.is_null()
             && unsafe { &*session }.live.view().mode != SessionMode::Direct
-            && !unsafe { &*session }.is_sensitive()
+            && !unsafe { &*session }.is_passthrough_focus()
     })
 }
 
@@ -1705,7 +1711,7 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
             return ptr::null_mut();
         }
         let session = unsafe { &mut *session };
-        if !session.neural_available || session.is_sensitive() {
+        if !session.neural_available || session.is_passthrough_focus() {
             return ptr::null_mut();
         }
         let view = session.live.view();
@@ -1724,7 +1730,10 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
         let Some(next_id) = id.checked_add(1) else {
             return ptr::null_mut();
         };
-        let snapshot = session.last_snapshot.as_deref();
+        let snapshot = session
+            .last_snapshot
+            .as_deref()
+            .filter(|_| !session.is_sensitive());
         let domain = snapshot.map_or(AppDomain::General, |snapshot| snapshot.app_domain);
         let app_domain = neural_app_domain(session.prompt_format, domain);
         let request = NeuralRequest {
@@ -2611,6 +2620,67 @@ mod tests {
             0,
             "a password field stored nothing"
         );
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(dict);
+        let _ = fs::remove_file(&history);
+    }
+
+    #[test]
+    fn url_surrounding_text_does_not_force_passthrough() {
+        let dict = fixture_path();
+        let engine = engine_for(&dict, None);
+        let session = session_for(engine);
+
+        let app = CString::new("discord").unwrap();
+        let left = CString::new("see https://x.com/user/status/1847293847293847293").unwrap();
+        unsafe {
+            kotoha_session_set_context(session, app.as_ptr(), left.as_ptr(), false);
+        }
+        let typed = unsafe { type_text(session, "kyou") };
+        assert_eq!(typed["passthrough"], false);
+        assert_eq!(typed["is_password_field"], false);
+        assert_eq!(typed["display_text"], "今日");
+        assert!(unsafe { kotoha_session_is_composing(session) });
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(dict);
+    }
+
+    #[test]
+    fn sensitive_surrounding_text_still_composes_japanese_without_leaking_context() {
+        let dict = fixture_path();
+        let history = temp_path("sensitive-surrounding", "db");
+        let engine = engine_for(&dict, Some(history.clone()));
+        let session = unsafe { neural_session(engine) };
+
+        let app = CString::new("discord").unwrap();
+        let left = CString::new("token: sk-proj-abcdefghijklmnopqrstuvwxyz").unwrap();
+        unsafe {
+            kotoha_session_set_context(session, app.as_ptr(), left.as_ptr(), false);
+        }
+        let typed = unsafe { type_text(session, "kyou") };
+        assert_eq!(typed["passthrough"], false);
+        assert_eq!(typed["is_password_field"], false);
+        assert_eq!(typed["display_text"], "今日");
+        assert!(unsafe { kotoha_session_is_composing(session) });
+
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        assert_eq!(request["context"], "");
+        assert_eq!(request["rag"], "");
+
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "今日");
+        assert_eq!(commit["reading"], "きょう");
+        unsafe { kotoha_session_free(session) };
+        assert_eq!(
+            history_entries(&history),
+            0,
+            "sensitive surrounding text stored nothing"
+        );
+
         unsafe { kotoha_engine_free(engine) };
         let _ = fs::remove_file(dict);
         let _ = fs::remove_file(&history);

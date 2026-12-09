@@ -84,7 +84,7 @@ impl PrivacyGuard {
         if text.contains("-----BEGIN") {
             return true;
         }
-        if has_jwt(text) || has_card_number(text) {
+        if has_jwt(text) || has_card_number_outside_urls(text) {
             return true;
         }
         text.split_whitespace().any(token_is_secret) || text.split(['=', '&']).any(token_is_secret)
@@ -144,16 +144,69 @@ fn has_card_number(text: &str) -> bool {
     active && (13..=19).contains(&digits)
 }
 
+/// True when `raw` is a normal HTTP(S) URL token rather than a bare secret.
+fn is_url_token(raw: &str) -> bool {
+    let token = raw.trim_matches(TOKEN_DELIMITERS).trim();
+    token
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        || token
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn starts_with_secret_prefix(token: &str) -> bool {
+    let lowered = token
+        .trim_matches(TOKEN_DELIMITERS)
+        .trim()
+        .to_ascii_lowercase();
+    SECRET_PREFIXES
+        .iter()
+        .any(|prefix| lowered.starts_with(prefix))
+}
+
+/// Masks URL tokens before scanning digit runs. URL path IDs (for example
+/// snowflake IDs) are not credit cards, while digit groups outside URLs keep
+/// their original whitespace separators.
+fn has_card_number_outside_urls(text: &str) -> bool {
+    let mut scrubbed = String::with_capacity(text.len());
+    let mut token_start = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = token_start.take() {
+                push_token_unless_url(&text[start..index], &mut scrubbed);
+            }
+            scrubbed.push(ch);
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    if let Some(start) = token_start {
+        push_token_unless_url(&text[start..], &mut scrubbed);
+    }
+    has_card_number(&scrubbed)
+}
+
+fn push_token_unless_url(token: &str, out: &mut String) {
+    if is_url_token(token) {
+        out.push('/');
+    } else {
+        out.push_str(token);
+    }
+}
+
 fn token_is_secret(raw: &str) -> bool {
     let token = raw.trim_matches(TOKEN_DELIMITERS);
     if token.is_empty() {
         return false;
     }
-    let lowered = token.to_ascii_lowercase();
-    SECRET_PREFIXES
-        .iter()
-        .any(|prefix| lowered.starts_with(prefix))
-        || is_high_entropy_token(token)
+    if starts_with_secret_prefix(token) {
+        return true;
+    }
+    if is_url_token(token) {
+        return token.split(['=', '&', '/']).any(starts_with_secret_prefix);
+    }
+    is_high_entropy_token(token)
 }
 
 fn is_high_entropy_token(token: &str) -> bool {
@@ -547,6 +600,34 @@ mod tests {
         ));
         assert!(!PrivacyGuard::text_is_sensitive(
             "会議は15時からです。資料は共有フォルダに置きました"
+        ));
+    }
+
+    #[test]
+    fn normal_urls_are_not_secrets_or_card_numbers() {
+        for text in [
+            "https://github.com/sahenjp/kototok/commit/a1cb63af3e52cd0450768af8d15875efc618b0a4",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://x.com/user/status/1847293847293847293",
+            "HTTP://example.com/a/b/c/2026-12-09-post?foo=bar",
+        ] {
+            assert!(
+                !PrivacyGuard::text_is_sensitive(text),
+                "{text} is a normal URL"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_credentials_inside_urls_still_block() {
+        assert!(PrivacyGuard::text_is_sensitive(
+            "https://example.com/callback?token=sk-1234567890abcdef1234567890"
+        ));
+        assert!(PrivacyGuard::text_is_sensitive(
+            "https://example.com/ghp_0123456789abcdefghij"
+        ));
+        assert!(PrivacyGuard::text_is_sensitive(
+            "https://example.com/callback?jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl"
         ));
     }
 
