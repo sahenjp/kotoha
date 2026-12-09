@@ -6,7 +6,8 @@
  *
  * All returned char* values are owned by the caller and must be released with
  * kotoha_string_free(). Session JSON views extend kotoha-core's SessionView
- * with passthrough, composing, is_password_field, and candidate_index fields.
+ * with passthrough, composing, is_password_field, candidate_index, and
+ * runtime_prefs fields.
  *
  * Threading contract
  * ------------------
@@ -42,10 +43,9 @@ uint32_t kotoha_abi_version(void);
 
 /*
  * Resolves the compiled dictionary for the frontends: KOTOHA_DICT_PATH, then
- * dict_path from $XDG_CONFIG_HOME/kotoha/config.json, then
- * ~/.local/share/kotoha/mozc.kdict, then /usr/share/kotoha/mozc.kdict.
- * The returned path may not exist; the caller checks. Release it with
- * kotoha_string_free().
+ * dict_path from the platform configuration file, then the per-user data
+ * directory, then the platform installation location. The returned path may
+ * not exist; the caller checks. Release it with kotoha_string_free().
  */
 char *kotoha_default_dict_path(void);
 
@@ -53,16 +53,21 @@ char *kotoha_default_dict_path(void);
  * Opens a compiled .kdict. On failure returns NULL and, when out_err is
  * non-NULL, stores a newly allocated error string in *out_err.
  *
- * The optional neural rescorer is configured by
- * $XDG_CONFIG_HOME/kotoha/config.json and the explicit KOTOHA_* environment
- * variables (see packaging/INSTALL.md); a missing or unusable model degrades to
- * pure Rust-Mozc conversion.
+ * The optional neural rescorer is configured by the platform configuration
+ * file and the explicit KOTOHA_* environment variables; a missing or unusable
+ * model degrades to pure Rust-Mozc conversion.
  */
 KotohaEngine *kotoha_engine_new(const char *kdict_path, char **out_err);
 void kotoha_engine_free(KotohaEngine *engine);
 
 /* True when a GGUF model is loaded and the async split can be used. */
 bool kotoha_engine_has_neural(const KotohaEngine *engine);
+
+/*
+ * Resolves the live configuration file: KOTOHA_CONFIG_PATH, then the
+ * platform-specific user config location. Release with kotoha_string_free().
+ */
+char *kotoha_default_config_path(void);
 
 KotohaSession *kotoha_session_new(const KotohaEngine *engine);
 void kotoha_session_free(KotohaSession *session);
@@ -108,6 +113,13 @@ char *kotoha_session_convert_script(KotohaSession *session, uint8_t script_kind)
 char *kotoha_session_commit(KotohaSession *session);
 char *kotoha_session_reset(KotohaSession *session);
 bool kotoha_session_is_composing(const KotohaSession *session);
+
+/*
+ * Forces the session's config.json reload and returns the updated session
+ * view JSON. Mutating session calls also reload automatically at most once
+ * every 500 ms when the file's mtime changes.
+ */
+char *kotoha_session_reload_config(KotohaSession *session);
 
 /*
  * Async neural split.

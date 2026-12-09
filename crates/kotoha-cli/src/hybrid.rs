@@ -40,8 +40,10 @@ pub struct ContextHints {
     /// Word-cost adjustments for dictionary entries that already exist.
     pub history_boosts: HistoryBoosts,
     /// Accepted history spans, sorted by position and non-overlapping.
+    #[cfg_attr(not(feature = "neural"), allow(dead_code))]
     pub spans: Vec<VerifiedSpan>,
     /// Ranked history pairs for the KotohaV1 prompt.
+    #[cfg_attr(not(feature = "neural"), allow(dead_code))]
     pub rag_context: String,
 }
 

@@ -18,7 +18,9 @@ use kotoha_core::{DynamicEntry, HistoryBoosts};
 use crate::ContextError;
 use crate::app_domain::{AppDomain, AppDomainDetector, domain_dynamic_entries};
 use crate::clipboard::{ClipboardContext, ClipboardProvider, PrivacyGuard};
-use crate::history::{HistoryDb, PredictionCandidate, RagHint, normalize_reading};
+use crate::history::{
+    HistoryDb, HistoryQueryResult, PredictionCandidate, RagHint, normalize_reading,
+};
 
 /// Rolling context window kept for affinity scoring and `<ctx_rag>` hints.
 pub const DEFAULT_MAX_CONTEXT_CHARS: usize = 512;
@@ -85,6 +87,7 @@ impl ContextSnapshot {
 /// Orchestrates every context tier for one input session.
 pub struct ContextManager {
     history: HistoryDb,
+    history_enabled: bool,
     clipboard: ClipboardContext,
     left_context: String,
     max_context_chars: usize,
@@ -160,6 +163,7 @@ impl ContextManager {
     pub fn new(history: HistoryDb) -> Self {
         Self {
             history,
+            history_enabled: true,
             clipboard: ClipboardContext::new(),
             left_context: String::new(),
             max_context_chars: DEFAULT_MAX_CONTEXT_CHARS,
@@ -228,12 +232,16 @@ impl ContextManager {
             });
         }
         let left_context = self.combined_context();
-        let hits = self.history.query_for_reading(
-            reading,
-            &left_context,
-            self.app_domain,
-            DEFAULT_HINT_LIMIT,
-        )?;
+        let hits = if self.history_enabled {
+            self.history.query_for_reading(
+                reading,
+                &left_context,
+                self.app_domain,
+                DEFAULT_HINT_LIMIT,
+            )?
+        } else {
+            HistoryQueryResult::default()
+        };
         let mut dynamic_entries = domain_dynamic_entries(self.app_domain);
         for entry in hits.dynamic_entries {
             match dynamic_entries.iter_mut().find(|existing| {
@@ -268,12 +276,14 @@ impl ContextManager {
             return Vec::new();
         }
         let mut predictions = Vec::new();
-        if let Ok(mut learned) = self.history.predict_prefix(
-            &normalized,
-            &self.combined_context(),
-            self.app_domain,
-            limit,
-        ) {
+        if self.history_enabled
+            && let Ok(mut learned) = self.history.predict_prefix(
+                &normalized,
+                &self.combined_context(),
+                self.app_domain,
+                limit,
+            )
+        {
             for prediction in &mut learned {
                 prediction.score += 1_000;
             }
@@ -344,17 +354,29 @@ impl ContextManager {
             return Ok(());
         }
         let context_before = self.combined_context();
-        self.history.record_commit(
-            reading,
-            surface,
-            self.app_domain,
-            &context_before,
-            was_corrected,
-        )?;
+        if self.history_enabled {
+            self.history.record_commit(
+                reading,
+                surface,
+                self.app_domain,
+                &context_before,
+                was_corrected,
+            )?;
+        }
         if !self.program.is_empty() {
             self.append_context(surface);
         }
         Ok(())
+    }
+
+    /// Enables or disables personal history lookup and persistence.
+    pub fn set_history_enabled(&mut self, enabled: bool) {
+        self.history_enabled = enabled;
+    }
+
+    /// Whether personal history lookup and persistence are enabled.
+    pub fn history_enabled(&self) -> bool {
+        self.history_enabled
     }
 
     /// History database.
@@ -613,6 +635,33 @@ mod tests {
             predictions
                 .iter()
                 .all(|prediction| prediction.reading != "よろし")
+        );
+    }
+
+    #[test]
+    fn history_toggle_disables_learning_and_prediction_but_keeps_builtin_phrases() {
+        let mut manager = ContextManager::in_memory().expect("memory manager");
+        manager.set_focus("thunderbird", Some("mail"), Some(""), false);
+        manager.set_history_enabled(false);
+        manager
+            .record_commit("がくしゅうご", "学習語", false)
+            .expect("record while disabled");
+        assert!(
+            manager
+                .predict_prefix("がくし", 8)
+                .iter()
+                .all(|prediction| prediction.surface != "学習語")
+        );
+
+        manager.set_history_enabled(true);
+        manager
+            .record_commit("がくしゅうご", "学習語", false)
+            .expect("record while enabled");
+        assert!(
+            manager
+                .predict_prefix("がくし", 8)
+                .iter()
+                .any(|prediction| prediction.surface == "学習語")
         );
     }
 

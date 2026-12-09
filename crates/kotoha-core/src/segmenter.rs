@@ -31,7 +31,7 @@ pub fn segment_path(
     path: &LatticePath,
     forced_boundaries: &[usize],
 ) -> Vec<Segment> {
-    groups(lexicon, &path.nodes, forced_boundaries, true)
+    groups(lexicon, &path.nodes, forced_boundaries, true, true)
         .map(|range| make_segment(reading, &path.nodes[range]))
         .collect()
 }
@@ -52,7 +52,10 @@ pub fn segment_candidates(
         path,
         options.clone(),
         options.forced_boundaries,
-        true,
+        BoundaryInference {
+            infer_boundaries: true,
+            use_kototok: true,
+        },
         raw_for,
     )
 }
@@ -108,13 +111,19 @@ pub fn kototok_bunsetsu_splits(nodes: &[LatticeNode]) -> Vec<bool> {
     splits
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BoundaryInference {
+    pub(crate) infer_boundaries: bool,
+    pub(crate) use_kototok: bool,
+}
+
 pub(crate) fn collect_candidates(
     lexicon: &dyn Lexicon,
     reading: &str,
     path: &LatticePath,
     options: ConvertOptions<'_>,
     cuts: &[usize],
-    infer_boundaries: bool,
+    boundaries: BoundaryInference,
     raw_for: impl Fn(Range<usize>) -> Option<String>,
 ) -> Vec<SegmentCandidates> {
     let limit = if options.max_nbest == usize::MAX {
@@ -122,55 +131,61 @@ pub(crate) fn collect_candidates(
     } else {
         options.max_nbest
     };
-    groups(lexicon, &path.nodes, cuts, infer_boundaries)
-        .map(|range| {
-            let segment = make_segment(reading, &path.nodes[range.clone()]);
-            let context = Context {
-                left_rid: range
-                    .start
-                    .checked_sub(1)
-                    .map(|index| path.nodes[index].rid),
-                right_lid: path.nodes.get(range.end).map(|node| node.lid),
-            };
-            let inner_cuts: Vec<_> = options
-                .forced_boundaries
-                .iter()
-                .copied()
-                .filter(|&cut| segment.start < cut && cut < segment.end)
-                .map(|cut| cut - segment.start)
-                .collect();
-            let alternatives = Lattice.convert_with_context(
-                lexicon,
-                &segment.reading,
-                limit,
-                ConvertOptions {
-                    prefix_constraint: if segment.start == 0 {
-                        options.prefix_constraint
-                    } else {
-                        None
-                    },
-                    forced_boundaries: &inner_cuts,
-                    ..options.clone()
+    groups(
+        lexicon,
+        &path.nodes,
+        cuts,
+        boundaries.infer_boundaries,
+        boundaries.use_kototok,
+    )
+    .map(|range| {
+        let segment = make_segment(reading, &path.nodes[range.clone()]);
+        let context = Context {
+            left_rid: range
+                .start
+                .checked_sub(1)
+                .map(|index| path.nodes[index].rid),
+            right_lid: path.nodes.get(range.end).map(|node| node.lid),
+        };
+        let inner_cuts: Vec<_> = options
+            .forced_boundaries
+            .iter()
+            .copied()
+            .filter(|&cut| segment.start < cut && cut < segment.end)
+            .map(|cut| cut - segment.start)
+            .collect();
+        let alternatives = Lattice.convert_with_context(
+            lexicon,
+            &segment.reading,
+            limit,
+            ConvertOptions {
+                prefix_constraint: if segment.start == 0 {
+                    options.prefix_constraint
+                } else {
+                    None
                 },
-                context,
-            );
-            let mut candidates = vec![segment.surface.clone()];
-            let hira = kata_to_hira(&segment.reading);
-            let kata = hira_to_kata(&hira);
-            for surface in alternatives
-                .into_iter()
-                .map(|path| path.surface)
-                .chain([hira, kata])
-                .chain(raw_for(segment.start..segment.end))
-            {
-                push_unique_candidate(&mut candidates, surface);
-            }
-            SegmentCandidates {
-                segment,
-                candidates,
-            }
-        })
-        .collect()
+                forced_boundaries: &inner_cuts,
+                ..options.clone()
+            },
+            context,
+        );
+        let mut candidates = vec![segment.surface.clone()];
+        let hira = kata_to_hira(&segment.reading);
+        let kata = hira_to_kata(&hira);
+        for surface in alternatives
+            .into_iter()
+            .map(|path| path.surface)
+            .chain([hira, kata])
+            .chain(raw_for(segment.start..segment.end))
+        {
+            push_unique_candidate(&mut candidates, surface);
+        }
+        SegmentCandidates {
+            segment,
+            candidates,
+        }
+    })
+    .collect()
 }
 
 /// Aligns a neural whole-composition surface onto reading-byte segment ranges.
@@ -206,7 +221,10 @@ pub fn align_surface_segments(
             path,
             options.clone(),
             options.forced_boundaries,
-            true,
+            BoundaryInference {
+                infer_boundaries: true,
+                use_kototok: true,
+            },
             raw_for,
         ));
     }
@@ -296,8 +314,13 @@ fn groups<'a>(
     nodes: &'a [LatticeNode],
     cuts: &'a [usize],
     infer_boundaries: bool,
+    use_kototok: bool,
 ) -> impl Iterator<Item = Range<usize>> + 'a {
-    let kototok_splits = kototok_bunsetsu_splits(nodes);
+    let kototok_splits = if use_kototok {
+        kototok_bunsetsu_splits(nodes)
+    } else {
+        vec![false; nodes.len()]
+    };
     let mut start = 0;
     nodes
         .windows(2)

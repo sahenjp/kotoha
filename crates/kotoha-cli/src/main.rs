@@ -7,16 +7,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use hybrid::{ContextHints, HistoryPair, VerifiedSpan};
+#[cfg(feature = "neural")]
+use hybrid::VerifiedSpan;
+use hybrid::{ContextHints, HistoryPair};
+use kotoha_config::KotohaConfig;
 use kotoha_core::{
     ConvertOptions, HistoryBoosts, Lattice, LatticePath, Lexicon, LiveSession, kata_to_hira,
     segment_path,
 };
 use kotoha_dict::{CompiledDict, compile_mozc_dir};
+#[cfg(feature = "neural")]
 use kotoha_neural::{
     HybridConverter as NeuralHybridConverter, LatticeRescorer, LlamaEngine, LlamaEngineConfig,
     PromptFormat, PromptInput, SpeculativeConverter,
 };
+
 use serde::{Deserialize, Serialize};
 
 struct DictLexicon<'a>(&'a CompiledDict);
@@ -95,6 +100,7 @@ enum PromptFormatArg {
 }
 
 impl PromptFormatArg {
+    #[cfg(feature = "neural")]
     fn resolve(self, model: Option<&Path>) -> PromptFormat {
         match self {
             Self::Auto => model.map_or(PromptFormat::default(), PromptFormat::detect_from_path),
@@ -106,7 +112,26 @@ impl PromptFormatArg {
 }
 
 #[derive(Debug, Subcommand)]
+enum ConfigCommands {
+    /// Print the resolved config.json path.
+    Path,
+    /// Print the effective configuration as pretty JSON.
+    Show,
+    /// Print one configuration key.
+    Get { key: String },
+    /// Set one configuration key and save config.json.
+    Set { key: String, value: String },
+    /// Reset config.json to the complete documented defaults.
+    Reset,
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
+    /// Inspect or edit the shared Kotoha configuration.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommands,
+    },
     /// Compile a Mozc OSS dictionary directory into a zero-copy .kdict file.
     Compile {
         #[arg(long)]
@@ -221,17 +246,24 @@ struct ConversionRequest<'a> {
 #[derive(Debug, Clone)]
 struct PipelineOptions {
     mode: ConvertMode,
+    #[cfg(feature = "neural")]
     prompt_format: PromptFormat,
     nbest: usize,
     prefix: Option<String>,
     use_history: bool,
     history_boost: i32,
     use_context: bool,
+    #[cfg(feature = "neural")]
     ngl: i32,
+    #[cfg(feature = "neural")]
     threads: i32,
+    #[cfg(feature = "neural")]
     max_rounds: usize,
+    #[cfg(feature = "neural")]
     top_k: usize,
+    #[cfg(feature = "neural")]
     lattice_weight: f32,
+    #[cfg(feature = "neural")]
     model: Option<PathBuf>,
 }
 
@@ -239,11 +271,13 @@ struct PipelineOptions {
 struct Pipeline<'a> {
     lexicon: &'a dyn Lexicon,
     options: PipelineOptions,
+    #[cfg(feature = "neural")]
     engine: Option<LlamaEngine>,
 }
 
 impl<'a> Pipeline<'a> {
     fn new(lexicon: &'a dyn Lexicon, options: PipelineOptions) -> Result<Self, Box<dyn Error>> {
+        #[cfg(feature = "neural")]
         let engine = if options.mode.is_neural() {
             let model = options
                 .model
@@ -260,9 +294,14 @@ impl<'a> Pipeline<'a> {
         } else {
             None
         };
+        #[cfg(not(feature = "neural"))]
+        if options.mode.is_neural() {
+            return Err("kotoha-cli was built without the neural feature".into());
+        }
         Ok(Self {
             lexicon,
             options,
+            #[cfg(feature = "neural")]
             engine,
         })
     }
@@ -355,86 +394,91 @@ impl<'a> Pipeline<'a> {
                 .map_or_else(String::new, |path| path.surface));
         }
 
-        let hints = self.hints(request)?;
-        let format = self.options.prompt_format;
-        // Merge `--use-history` exact-match boosts with the context-tier boosts
-        // for every prompt format, so ZenzV3/KotohaZenz lattice drafts observe
-        // the same history as KotohaV1 instead of a default-constructed lattice.
-        let boosts = self.boosts(request, hints.as_ref());
-        let options = ConvertOptions {
-            prefix_constraint: self.options.prefix.as_deref(),
-            history_boosts: boosts.as_ref(),
-            dynamic_entries: hints
-                .as_ref()
-                .map_or_else(Vec::new, |hints| hints.dynamic_entries.clone()),
-            ..ConvertOptions::default()
-        };
-        let lexicon = self.lexicon;
-        let engine = self
-            .engine
-            .as_mut()
-            .ok_or("speculative/rescore/hybrid mode requires --model")?;
-        match self.options.mode {
-            ConvertMode::Lattice => unreachable!("lattice mode already converted"),
-            ConvertMode::Speculative => {
-                let mut converter = SpeculativeConverter::new(engine, lexicon, format)
-                    .with_max_rounds(self.options.max_rounds);
-                convert_neural(
-                    format,
-                    &normalized,
-                    request,
-                    hints.as_ref(),
-                    &options,
-                    |input, options| {
-                        Ok(converter
-                            .convert_with_metadata(input, format, options)?
-                            .surface)
-                    },
-                )
-            }
-            ConvertMode::Rescore => {
-                let mut rescorer = LatticeRescorer::new(engine, lexicon, format)
-                    .with_lattice_weight(self.options.lattice_weight);
-                convert_neural(
-                    format,
-                    &normalized,
-                    request,
-                    hints.as_ref(),
-                    &options,
-                    |input, options| {
-                        let result = rescorer.rescore_with_metadata(
-                            input,
-                            format,
-                            self.options.top_k,
-                            options,
-                        )?;
-                        Ok(result
-                            .candidates
-                            .into_iter()
-                            .next()
-                            .map_or_else(String::new, |candidate| candidate.surface))
-                    },
-                )
-            }
-            ConvertMode::Hybrid => {
-                let mut converter = NeuralHybridConverter::new(engine, lexicon, format)
-                    .with_lattice_weight(self.options.lattice_weight);
-                convert_neural(
-                    format,
-                    &normalized,
-                    request,
-                    hints.as_ref(),
-                    &options,
-                    |input, options| {
-                        Ok(converter
-                            .convert_with_metadata(input, format, self.options.top_k, options)?
-                            .surface)
-                    },
-                )
+        #[cfg(not(feature = "neural"))]
+        return Err("kotoha-cli was built without the neural feature".into());
+
+        #[cfg(feature = "neural")]
+        {
+            let hints = self.hints(request)?;
+            let format = self.options.prompt_format;
+            // Merge `--use-history` exact-match boosts with the context-tier boosts
+            // for every prompt format, so ZenzV3/KotohaZenz lattice drafts observe
+            // the same history as KotohaV1 instead of a default-constructed lattice.
+            let boosts = self.boosts(request, hints.as_ref());
+            let options = ConvertOptions {
+                prefix_constraint: self.options.prefix.as_deref(),
+                history_boosts: boosts.as_ref(),
+                dynamic_entries: hints
+                    .as_ref()
+                    .map_or_else(Vec::new, |hints| hints.dynamic_entries.clone()),
+                ..ConvertOptions::default()
+            };
+            let lexicon = self.lexicon;
+            let engine = self
+                .engine
+                .as_mut()
+                .ok_or("speculative/rescore/hybrid mode requires --model")?;
+            match self.options.mode {
+                ConvertMode::Lattice => unreachable!("lattice mode already converted"),
+                ConvertMode::Speculative => {
+                    let mut converter = SpeculativeConverter::new(engine, lexicon, format)
+                        .with_max_rounds(self.options.max_rounds);
+                    convert_neural(
+                        format,
+                        &normalized,
+                        request,
+                        hints.as_ref(),
+                        &options,
+                        |input, options| {
+                            Ok(converter
+                                .convert_with_metadata(input, format, options)?
+                                .surface)
+                        },
+                    )
+                }
+                ConvertMode::Rescore => {
+                    let mut rescorer = LatticeRescorer::new(engine, lexicon, format)
+                        .with_lattice_weight(self.options.lattice_weight);
+                    convert_neural(
+                        format,
+                        &normalized,
+                        request,
+                        hints.as_ref(),
+                        &options,
+                        |input, options| {
+                            let result = rescorer.rescore_with_metadata(
+                                input,
+                                format,
+                                self.options.top_k,
+                                options,
+                            )?;
+                            Ok(result
+                                .candidates
+                                .into_iter()
+                                .next()
+                                .map_or_else(String::new, |candidate| candidate.surface))
+                        },
+                    )
+                }
+                ConvertMode::Hybrid => {
+                    let mut converter = NeuralHybridConverter::new(engine, lexicon, format)
+                        .with_lattice_weight(self.options.lattice_weight);
+                    convert_neural(
+                        format,
+                        &normalized,
+                        request,
+                        hints.as_ref(),
+                        &options,
+                        |input, options| {
+                            Ok(converter
+                                .convert_with_metadata(input, format, self.options.top_k, options)?
+                                .surface)
+                        },
+                    )
+                }
             }
         }
     }
-
     fn convert_jsonl_request(
         &mut self,
         request: &ConversionRequest<'_>,
@@ -461,6 +505,7 @@ impl<'a> Pipeline<'a> {
     }
 }
 
+#[cfg(feature = "neural")]
 fn convert_neural(
     format: PromptFormat,
     reading: &str,
@@ -492,6 +537,7 @@ fn convert_neural(
 
 /// Uses the committed surfaces verbatim and sends the intervening segments to
 /// the model with the caller's context and the conversion emitted so far.
+#[cfg(feature = "neural")]
 fn convert_with_spans(
     reading: &str,
     context: &str,
@@ -521,6 +567,7 @@ fn convert_with_spans(
 }
 
 /// Left context for a segment: the caller's text plus what was just produced.
+#[cfg(feature = "neural")]
 fn composed_left_context(context: &str, emitted: &str) -> String {
     if emitted.is_empty() {
         context.to_owned()
@@ -538,6 +585,7 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
+        Commands::Config { command } => config_command(command),
         Commands::Compile {
             mozc_dir,
             out,
@@ -562,30 +610,42 @@ fn run() -> Result<(), Box<dyn Error>> {
             use_context,
             reading,
         } => {
+            #[cfg(not(feature = "neural"))]
+            let _ = prompt_format;
             let mode = mode.unwrap_or(if model.is_some() {
                 ConvertMode::Speculative
             } else {
                 ConvertMode::Lattice
             });
+            #[cfg(feature = "neural")]
             let lattice_weight = lattice_weight.unwrap_or(match mode {
                 ConvertMode::Hybrid => 0.35,
                 _ => 0.0,
             });
+            #[cfg(not(feature = "neural"))]
+            let _ = (ngl, threads, max_rounds, top_k, lattice_weight);
             convert_command(
                 &dict,
                 PipelineOptions {
                     mode,
+                    #[cfg(feature = "neural")]
                     prompt_format: prompt_format.resolve(model.as_deref()),
                     nbest,
                     prefix,
                     use_history,
                     history_boost,
                     use_context,
+                    #[cfg(feature = "neural")]
                     ngl,
+                    #[cfg(feature = "neural")]
                     threads,
+                    #[cfg(feature = "neural")]
                     max_rounds,
+                    #[cfg(feature = "neural")]
                     top_k,
+                    #[cfg(feature = "neural")]
                     lattice_weight,
+                    #[cfg(feature = "neural")]
                     model,
                 },
                 jsonl,
@@ -601,6 +661,60 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         Commands::Live { dict, romaji } => live_command(&dict, &romaji),
     }
+}
+
+fn load_config_file_for_edit() -> Result<KotohaConfig, Box<dyn Error>> {
+    let path = kotoha_config::config_path().ok_or("no platform configuration path is available")?;
+    match std::fs::read_to_string(&path) {
+        Ok(contents) => Ok(KotohaConfig::from_json(&contents)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(KotohaConfig::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn config_command(command: ConfigCommands) -> Result<(), Box<dyn Error>> {
+    match command {
+        ConfigCommands::Path => {
+            let path = kotoha_config::config_path()
+                .ok_or("no platform configuration path is available")?;
+            println!("{}", path.display());
+        }
+        ConfigCommands::Show => {
+            println!("{}", KotohaConfig::load().to_pretty_json());
+        }
+        ConfigCommands::Get { key } => {
+            if !KotohaConfig::all_keys().contains(&key.as_str()) {
+                return Err(format!(
+                    "unknown config key {key:?}; expected one of: {}",
+                    KotohaConfig::all_keys().join(", ")
+                )
+                .into());
+            }
+            println!(
+                "{}",
+                KotohaConfig::load()
+                    .get_field(&key)
+                    .unwrap_or_else(|| "null".to_owned())
+            );
+        }
+        ConfigCommands::Set { key, value } => {
+            let mut config = load_config_file_for_edit()?;
+            config.set_field(&key, &value)?;
+            config.save()?;
+            println!(
+                "{key}={}",
+                config.get_field(&key).unwrap_or_else(|| "null".to_owned())
+            );
+        }
+        ConfigCommands::Reset => {
+            let config = KotohaConfig::default();
+            config.save()?;
+            let path = kotoha_config::config_path()
+                .ok_or("no platform configuration path is available")?;
+            println!("reset {}", path.display());
+        }
+    }
+    Ok(())
 }
 
 fn compile_command(
@@ -799,6 +913,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "neural")]
     #[test]
     fn composed_left_context_appends_emitted_text_only_when_present() {
         assert_eq!(
@@ -812,6 +927,7 @@ mod tests {
         assert_eq!(composed_left_context("", "佳苗"), "佳苗");
     }
 
+    #[cfg(feature = "neural")]
     #[test]
     fn neural_conversion_preserves_every_accepted_history_occurrence() {
         let reading = "かなえさん、かなえさん";
@@ -862,6 +978,7 @@ mod tests {
         assert!(ConvertMode::Rescore.is_neural());
     }
 
+    #[cfg(feature = "neural")]
     #[test]
     fn automatic_prompt_format_uses_model_name_and_explicit_format_overrides_it() {
         let kotoha = Some(Path::new("Kotoha-LFM2-350M.gguf"));
@@ -890,6 +1007,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "neural")]
     #[test]
     fn kotoha_zenz_carries_metadata_through_span_conversion() {
         let history = [HistoryPair {
@@ -931,6 +1049,7 @@ mod tests {
         assert_eq!(output, "佳苗です");
     }
 
+    #[cfg(feature = "neural")]
     #[test]
     fn zenz_formats_forward_history_options_instead_of_defaults() {
         for format in [PromptFormat::ZenzV3, PromptFormat::KotohaZenz] {
@@ -967,8 +1086,7 @@ mod tests {
                 |_, draft_options| {
                     calls += 1;
                     assert_eq!(
-                        draft_options.history_boosts,
-                        options.history_boosts,
+                        draft_options.history_boosts, options.history_boosts,
                         "{format:?} must forward history boosts to the lattice"
                     );
                     assert_eq!(
@@ -984,6 +1102,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "neural")]
     #[test]
     fn zenz_formats_forward_use_history_boosts_without_context_tiers() {
         for format in [PromptFormat::ZenzV3, PromptFormat::KotohaZenz] {
@@ -1003,22 +1122,30 @@ mod tests {
                 ..ConvertOptions::default()
             };
             let mut calls = 0;
-            convert_neural(format, request.reading, &request, None, &options, |_, draft_options| {
-                calls += 1;
-                assert_eq!(
-                    draft_options
-                        .history_boosts
-                        .and_then(|boosts| boosts.get(&("きょう".to_owned(), "今日".to_owned()))),
-                    Some(&-500),
-                    "{format:?} must forward --use-history boosts to the lattice"
-                );
-                Ok("model output".to_owned())
-            })
+            convert_neural(
+                format,
+                request.reading,
+                &request,
+                None,
+                &options,
+                |_, draft_options| {
+                    calls += 1;
+                    assert_eq!(
+                        draft_options.history_boosts.and_then(
+                            |boosts| boosts.get(&("きょう".to_owned(), "今日".to_owned()))
+                        ),
+                        Some(&-500),
+                        "{format:?} must forward --use-history boosts to the lattice"
+                    );
+                    Ok("model output".to_owned())
+                },
+            )
             .expect("convert");
             assert_eq!(calls, 1);
         }
     }
 
+    #[cfg(feature = "neural")]
     #[test]
     fn kotoha_receives_the_whole_reading_with_guarded_history_and_domain() {
         let history = [

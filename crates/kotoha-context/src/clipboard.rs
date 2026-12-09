@@ -273,6 +273,106 @@ impl ClipboardProvider for WlPasteProvider {
     }
 }
 
+/// Best-effort clipboard reader for the host desktop platform.
+///
+/// Windows uses the Win32 clipboard API directly; macOS uses `pbpaste`; Unix
+/// desktops try Wayland and X11 command-line providers in order. Every backend
+/// is optional and failure degrades to `None`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClipboardProvider;
+
+impl ClipboardProvider for SystemClipboardProvider {
+    fn read_text(&self) -> Option<String> {
+        platform_clipboard_text().filter(|text| !text.trim().is_empty())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn platform_clipboard_text() -> Option<String> {
+    windows_clipboard::read_text()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_clipboard_text() -> Option<String> {
+    run_capture("pbpaste", &[], Duration::from_millis(250))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn platform_clipboard_text() -> Option<String> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Some(text) = run_capture("wl-paste", &["--no-newline"], Duration::from_millis(250))
+    {
+        return Some(text);
+    }
+    run_capture(
+        "xclip",
+        &["-o", "-selection", "clipboard"],
+        Duration::from_millis(250),
+    )
+    .or_else(|| run_capture("xsel", &["-ob"], Duration::from_millis(250)))
+}
+
+#[cfg(not(any(windows, target_os = "macos", all(unix, not(target_os = "macos")))))]
+fn platform_clipboard_text() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod windows_clipboard {
+    use std::ffi::c_void;
+
+    type Bool = i32;
+    type Uint = u32;
+    type Handle = *mut c_void;
+    const CF_UNICODETEXT: Uint = 13;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: Handle) -> Bool;
+        fn CloseClipboard() -> Bool;
+        fn GetClipboardData(format: Uint) -> Handle;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(mem: Handle) -> *mut c_void;
+        fn GlobalUnlock(mem: Handle) -> Bool;
+        fn GlobalSize(mem: Handle) -> usize;
+    }
+
+    pub(super) fn read_text() -> Option<String> {
+        // SAFETY: all handles are checked before use, the clipboard is opened
+        // and closed on every path, and the UTF-16 slice is read only while the
+        // global object is locked.
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let result = (|| {
+                let handle = GetClipboardData(CF_UNICODETEXT);
+                if handle.is_null() {
+                    return None;
+                }
+                let data = GlobalLock(handle).cast::<u16>();
+                if data.is_null() {
+                    return None;
+                }
+                let max_len = GlobalSize(handle) / std::mem::size_of::<u16>();
+                let mut len = 0usize;
+                while len < max_len && *data.add(len) != 0 {
+                    len += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(data, len));
+                let _ = GlobalUnlock(handle);
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+}
+
 /// RAM-only ring buffer of filtered clipboard terms.
 #[derive(Debug)]
 pub struct ClipboardContext {

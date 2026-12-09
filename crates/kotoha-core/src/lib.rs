@@ -6,9 +6,10 @@ pub mod segmenter;
 
 pub use lattice::{ConvertOptions, DynamicEntry, HistoryBoosts, Lattice, LatticeNode, LatticePath};
 pub use lexicon::{EntryRef, Lexicon, MemoryLexicon};
-pub use live::{CommitResult, LiveSession, SessionMode, SessionView};
+pub use live::{CommitResult, LiveSession, SessionMode, SessionOptions, SessionView};
 pub use romaji::{
-    EnglishDetector, hira_to_kata, kata_to_hira, romaji_to_hiragana, to_fullwidth, to_halfwidth,
+    EnglishDetector, RomajiOptions, hira_to_kata, kata_to_hira, romaji_to_hiragana,
+    romaji_to_hiragana_with_options, to_fullwidth, to_halfwidth,
 };
 
 pub use segmenter::{

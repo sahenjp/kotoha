@@ -2,8 +2,10 @@
 
 use crate::lattice::{ConvertOptions, Lattice};
 use crate::lexicon::Lexicon;
-use crate::romaji::{Composition, romaji_to_hiragana};
-use crate::segmenter::{DEFAULT_ALTERNATIVES, Segment, SegmentCandidates, collect_candidates};
+use crate::romaji::{Composition, RomajiOptions, romaji_to_hiragana_with_options};
+use crate::segmenter::{
+    BoundaryInference, DEFAULT_ALTERNATIVES, Segment, SegmentCandidates, collect_candidates,
+};
 use serde::Serialize;
 use std::ops::Range;
 
@@ -34,6 +36,26 @@ pub struct CommitResult {
     pub text: String,
     pub reading: String,
     pub was_corrected: bool,
+}
+
+/// Fine-grained input behavior toggles applied to live composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionOptions {
+    pub romaji: RomajiOptions,
+    /// Backspace deletes one committed hiragana unit instead of only one raw letter.
+    pub hiragana_backspace: bool,
+    /// Use kototok-informed bunsetsu boundaries in addition to dictionary POS rules.
+    pub enable_kototok_segmentation: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            romaji: RomajiOptions::default(),
+            hiragana_backspace: true,
+            enable_kototok_segmentation: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +173,7 @@ fn extend_input_runs(input: &mut Vec<InputRun>, runs: Vec<InputRun>) {
     }
 }
 
-fn compose_runs(input: &[InputRun], flush: bool) -> Composition {
+fn compose_runs(input: &[InputRun], flush: bool, options: RomajiOptions) -> Composition {
     let mut composition = Composition::default();
     for (index, run) in input.iter().enumerate() {
         if run.ascii {
@@ -163,7 +185,12 @@ fn compose_runs(input: &[InputRun], flush: bool) -> Composition {
                     .english_ranges
                     .push(start..composition.reading.len());
             } else {
-                composition.push_ascii(&run.text, index + 1 == input.len(), flush);
+                composition.push_ascii_with_options(
+                    &run.text,
+                    index + 1 == input.len(),
+                    flush,
+                    options,
+                );
             }
         } else {
             if let Some(raw) = &run.raw {
@@ -179,6 +206,7 @@ fn build_segments(
     lexicon: &dyn Lexicon,
     composition: &Composition,
     manual_cuts: Option<&[usize]>,
+    use_kototok: bool,
 ) -> Vec<Choice> {
     let mut cuts: Vec<_> = composition
         .english_ranges
@@ -205,7 +233,10 @@ fn build_segments(
                     path,
                     options.clone(),
                     manual_cuts.unwrap_or(&cuts),
-                    manual_cuts.is_none(),
+                    BoundaryInference {
+                        infer_boundaries: manual_cuts.is_none(),
+                        use_kototok,
+                    },
                     |range| composition.raw_for(range),
                 )
                 .into_iter()
@@ -218,6 +249,7 @@ fn build_segments(
 
 #[derive(Debug, Default)]
 pub struct LiveSession {
+    options: SessionOptions,
     revision: u64,
     mode: SessionMode,
     input: Vec<InputRun>,
@@ -235,6 +267,24 @@ pub struct LiveSession {
 impl LiveSession {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a session with explicit input behavior toggles.
+    pub fn with_options(options: SessionOptions) -> Self {
+        Self {
+            options,
+            ..Self::default()
+        }
+    }
+
+    /// Active input behavior toggles.
+    pub fn options(&self) -> SessionOptions {
+        self.options
+    }
+
+    /// Replaces input behavior toggles. The new rules apply to the next edit.
+    pub fn set_options(&mut self, options: SessionOptions) {
+        self.options = options;
     }
 
     pub fn view(&self) -> SessionView {
@@ -331,6 +381,19 @@ impl LiveSession {
     }
 
     pub fn backspace(&mut self, lexicon: &dyn Lexicon) -> SessionView {
+        if !self.options.hiragana_backspace {
+            let input = &mut self.input;
+            if let Some(last) = input.last_mut() {
+                last.text.pop();
+                if last.text.is_empty() {
+                    input.pop();
+                }
+            } else {
+                return self.view();
+            }
+            self.edit(lexicon);
+            return self.view();
+        }
         if !self.composition.pending_romaji.is_empty() {
             if let Some(last) = self.input.last_mut() {
                 last.text.pop();
@@ -537,7 +600,8 @@ impl LiveSession {
     }
 
     pub fn commit(&mut self) -> CommitResult {
-        let pending = romaji_to_hiragana(&self.composition.pending_romaji);
+        let pending =
+            romaji_to_hiragana_with_options(&self.composition.pending_romaji, self.options.romaji);
         let editing_mid_preedit = !self.tail_input.is_empty();
         let mut text = if editing_mid_preedit {
             self.unified_surface.clone()
@@ -559,7 +623,7 @@ impl LiveSession {
         self.advance_revision();
         *self = Self {
             revision: self.revision,
-            ..Self::default()
+            ..Self::with_options(self.options)
         };
         CommitResult {
             text,
@@ -646,8 +710,8 @@ impl LiveSession {
     }
 
     fn refresh_draft(&mut self, lexicon: &dyn Lexicon, flush: bool) {
-        self.composition = compose_runs(&self.input, flush);
-        self.tail_composition = compose_runs(&self.tail_input, true);
+        self.composition = compose_runs(&self.input, flush, self.options.romaji);
+        self.tail_composition = compose_runs(&self.tail_input, true, self.options.romaji);
         self.neural_surface = None;
         self.rebuild_segments(lexicon, None);
         self.rebuild_tail_segments(lexicon);
@@ -657,21 +721,36 @@ impl LiveSession {
         } else {
             let mut merged = self.input.clone();
             extend_input_runs(&mut merged, self.tail_input.clone());
-            let composition = compose_runs(&merged, false);
-            build_segments(lexicon, &composition, None)
-                .iter()
-                .map(Choice::surface)
-                .collect()
+            let composition = compose_runs(&merged, false, self.options.romaji);
+            build_segments(
+                lexicon,
+                &composition,
+                None,
+                self.options.enable_kototok_segmentation,
+            )
+            .iter()
+            .map(Choice::surface)
+            .collect()
         };
     }
 
     fn rebuild_segments(&mut self, lexicon: &dyn Lexicon, manual_cuts: Option<&[usize]>) {
-        self.segments = build_segments(lexicon, &self.composition, manual_cuts);
+        self.segments = build_segments(
+            lexicon,
+            &self.composition,
+            manual_cuts,
+            self.options.enable_kototok_segmentation,
+        );
         self.focus = self.focus.min(self.segments.len().saturating_sub(1));
     }
 
     fn rebuild_tail_segments(&mut self, lexicon: &dyn Lexicon) {
-        self.tail_segments = build_segments(lexicon, &self.tail_composition, None);
+        self.tail_segments = build_segments(
+            lexicon,
+            &self.tail_composition,
+            None,
+            self.options.enable_kototok_segmentation,
+        );
     }
 
     fn move_candidate(&mut self, forward: bool) {

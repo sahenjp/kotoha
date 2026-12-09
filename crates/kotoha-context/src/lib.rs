@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Kotoha's multi-tier local context engine.
 //!
 //! The engine fuses four independent sources of context into a single snapshot
@@ -28,7 +28,8 @@ pub use app_domain::{
     AppDomain, AppDomainDetector, detect_hyprland_active_window, domain_dynamic_entries,
 };
 pub use clipboard::{
-    ClipboardContext, ClipboardItem, ClipboardProvider, PrivacyGuard, WlPasteProvider,
+    ClipboardContext, ClipboardItem, ClipboardProvider, PrivacyGuard, SystemClipboardProvider,
+    WlPasteProvider,
 };
 pub use history::{HistoryDb, HistoryMatch, HistoryQueryResult, MatchKind, RagHint};
 pub use manager::{ContextManager, ContextSnapshot};

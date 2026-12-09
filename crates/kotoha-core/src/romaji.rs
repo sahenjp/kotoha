@@ -129,6 +129,29 @@ const JAPANESE_FOLLOWERS: &[&str] = &[
     "shi",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RomajiOptions {
+    /// Keep `.` and `,` literal between digits (`3.14`, `1,000`).
+    pub numeric_punctuation: bool,
+    /// Keep laughter-style `ww`/`www` runs literal instead of interpreting them.
+    pub www_literal: bool,
+    /// Treat `m` before `b`/`p` as ん (`namba`, `sempai`).
+    pub mb_mp_n: bool,
+    /// Preserve detected English/code spans inside mixed input.
+    pub auto_english_mix: bool,
+}
+
+impl Default for RomajiOptions {
+    fn default() -> Self {
+        Self {
+            numeric_punctuation: true,
+            www_literal: true,
+            mb_mp_n: true,
+            auto_english_mix: true,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EnglishDetector;
 
@@ -444,12 +467,23 @@ pub(crate) struct Composition {
 }
 
 impl Composition {
-    pub(crate) fn push_ascii(&mut self, raw: &str, final_run: bool, flush: bool) {
+    pub(crate) fn push_ascii_with_options(
+        &mut self,
+        raw: &str,
+        final_run: bool,
+        flush: bool,
+        options: RomajiOptions,
+    ) {
         let base = self.raw_ascii.len();
         self.raw_ascii.push_str(raw);
         let mut cursor = 0;
-        for english in EnglishDetector.spans(raw) {
-            self.push_romaji(&raw[cursor..english.start], base + cursor, true);
+        let spans = if options.auto_english_mix {
+            EnglishDetector.spans(raw)
+        } else {
+            Vec::new()
+        };
+        for english in spans {
+            self.push_romaji(&raw[cursor..english.start], base + cursor, true, options);
             let start = self.reading.len();
             self.emit(
                 &raw[english.clone()],
@@ -458,11 +492,11 @@ impl Composition {
             self.english_ranges.push(start..self.reading.len());
             cursor = english.end;
         }
-        self.push_romaji(&raw[cursor..], base + cursor, flush || !final_run);
+        self.push_romaji(&raw[cursor..], base + cursor, flush || !final_run, options);
     }
 
-    fn push_romaji(&mut self, raw: &str, base: usize, flush: bool) {
-        let pending = romanize(raw, flush, |range, kana| {
+    fn push_romaji(&mut self, raw: &str, base: usize, flush: bool, options: RomajiOptions) {
+        let pending = romanize_with_options(raw, flush, options, |range, kana| {
             self.emit(kana, Some(base + range.start..base + range.end));
         });
         self.pending_romaji.push_str(pending);
@@ -506,23 +540,40 @@ impl Composition {
 /// Converts a complete romaji string, flushing a trailing `n`.
 /// Use `LiveSession` for incremental input and English detection.
 pub fn romaji_to_hiragana(raw: &str) -> String {
+    romaji_to_hiragana_with_options(raw, RomajiOptions::default())
+}
+
+/// Converts a complete romaji string with explicit input behavior options.
+pub fn romaji_to_hiragana_with_options(raw: &str, options: RomajiOptions) -> String {
     let mut result = String::with_capacity(raw.len());
-    romanize(raw, true, |_, kana| result.push_str(kana));
+    romanize_with_options(raw, true, options, |_, kana| result.push_str(kana));
     result
 }
 
-fn romanize(raw: &str, flush: bool, mut emit: impl FnMut(Range<usize>, &str)) -> &str {
+fn romanize_with_options(
+    raw: &str,
+    flush: bool,
+    options: RomajiOptions,
+    mut emit: impl FnMut(Range<usize>, &str),
+) -> &str {
     let lower = raw.to_ascii_lowercase();
     let mut offset = 0;
     while offset < raw.len() {
         let tail = &lower.as_bytes()[offset..];
-        if matches!(tail[0], b'.' | b',')
+        if options.numeric_punctuation
+            && matches!(tail[0], b'.' | b',')
             && offset > 0
             && raw.as_bytes()[offset - 1].is_ascii_digit()
             && tail.get(1).is_some_and(u8::is_ascii_digit)
         {
             emit(offset..offset + 1, &raw[offset..offset + 1]);
             offset += 1;
+            continue;
+        }
+        if options.www_literal && tail.len() >= 2 && tail[0] == b'w' && tail[1] == b'w' {
+            let len = tail.iter().take_while(|&&byte| byte == b'w').count();
+            emit(offset..offset + len, &raw[offset..offset + len]);
+            offset += len;
             continue;
         }
         let matched = (1..=tail.len().min(4))
@@ -532,7 +583,9 @@ fn romanize(raw: &str, flush: bool, mut emit: impl FnMut(Range<usize>, &str)) ->
             Some(unit)
         } else if let [b'n', next, ..] = tail {
             (!matches!(next, b'a' | b'i' | b'u' | b'e' | b'o' | b'y')).then_some((1, "ん"))
-        } else if let [b'm', b'b' | b'p', ..] = tail {
+        } else if options.mb_mp_n
+            && let [b'm', b'b' | b'p', ..] = tail
+        {
             Some((1, "ん"))
         } else if let [first, second, ..] = tail {
             let doubled = first == second

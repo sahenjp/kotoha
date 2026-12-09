@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -83,6 +85,10 @@ int main(int argc, char **argv) {
     ok &= std::find(view.candidates.begin(), view.candidates.end(), "今日") != view.candidates.end() ||
           fail("Mozc live suggestions do not contain 今日");
     ok &= view.cursorChar == 3 || fail("initial cursor is not at the end");
+    ok &= view.autoCommitOnCandidatePick && view.autoCommitOnSentenceEnd &&
+              view.autoCommitOnFocusOut && view.shiftSpaceFullwidth ||
+          fail("runtime preferences do not default to true");
+    ok &= view.maxCandidates == 9 || fail("runtime candidate page size does not default to 9");
 
     view = viewFrom(kotoha_session_move_cursor(session, -1));
     ok &= view.cursorChar == 2 || fail("move_cursor(-1) did not move the caret left");
@@ -227,6 +233,40 @@ int main(int argc, char **argv) {
                                resolved.compare(resolved.size() - 10, 10, "mozc.kdict") == 0;
             ok &= (absolute && named) ||
                   fail("default dictionary is not an absolute mozc.kdict path: " + resolved);
+        }
+    }
+
+    // Additive live-reload ABI: a forced reload adopts runtime preferences
+    // from config.json and the frontend parser preserves their safe defaults.
+    {
+        FfiString configPath(kotoha_default_config_path(), &kotoha_string_free);
+        ok &= static_cast<bool>(configPath) || fail("kotoha_default_config_path returned null");
+        if (configPath) {
+            ok &= std::string(configPath.get()) == "/tmp/kotoha-ffi-bridge-no-config.json" ||
+                  fail("unexpected default config path: " + std::string(configPath.get()));
+            {
+                std::ofstream out(configPath.get());
+                out << R"({
+                    "auto_commit_on_candidate_pick": false,
+                    "auto_commit_on_sentence_end": false,
+                    "auto_commit_on_focus_out": false,
+                    "shift_space_fullwidth": false,
+                    "max_candidates": 3
+                })";
+            }
+            view = viewFrom(kotoha_session_reload_config(session));
+            ok &= view.valid || fail("reload_config did not return a valid session view");
+            ok &= !view.autoCommitOnCandidatePick ||
+                  fail("reload_config did not adopt auto_commit_on_candidate_pick=false");
+            ok &= !view.autoCommitOnSentenceEnd ||
+                  fail("reload_config did not adopt auto_commit_on_sentence_end=false");
+            ok &= !view.autoCommitOnFocusOut ||
+                  fail("reload_config did not adopt auto_commit_on_focus_out=false");
+            ok &= !view.shiftSpaceFullwidth ||
+                  fail("reload_config did not adopt shift_space_fullwidth=false");
+            ok &= view.maxCandidates == 3 ||
+                  fail("reload_config did not adopt max_candidates=3");
+            std::remove(configPath.get());
         }
     }
 

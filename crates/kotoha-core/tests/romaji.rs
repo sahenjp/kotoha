@@ -1,6 +1,6 @@
 use kotoha_core::{
-    EnglishDetector, LiveSession, MemoryLexicon, hira_to_kata, kata_to_hira, romaji_to_hiragana,
-    to_fullwidth, to_halfwidth,
+    EnglishDetector, LiveSession, MemoryLexicon, RomajiOptions, hira_to_kata, kata_to_hira,
+    romaji_to_hiragana, romaji_to_hiragana_with_options, to_fullwidth, to_halfwidth,
 };
 
 #[test]
@@ -389,4 +389,36 @@ fn mixed_detection_prefers_complete_structured_identifiers_over_partial_particle
             "{word}"
         );
     }
+}
+
+#[test]
+fn romaji_options_disable_numeric_punctuation_mb_mp_n_and_english_spans() {
+    let options = RomajiOptions {
+        numeric_punctuation: false,
+        mb_mp_n: false,
+        ..RomajiOptions::default()
+    };
+    assert_eq!(romaji_to_hiragana_with_options("3.14", options), "3。14");
+    assert_eq!(romaji_to_hiragana_with_options("1,000", options), "1、000");
+    assert_eq!(romaji_to_hiragana_with_options("namba", options), "なmば");
+
+    let no_english = RomajiOptions {
+        auto_english_mix: false,
+        ..RomajiOptions::default()
+    };
+    assert!(!romaji_to_hiragana_with_options("GitHubで", no_english).contains("GitHub"));
+}
+
+#[test]
+fn www_literal_controls_w_runs_before_vowels() {
+    let literal = romaji_to_hiragana_with_options("wwwa", RomajiOptions::default());
+    assert_eq!(literal, "wwwあ");
+    let interpreted = romaji_to_hiragana_with_options(
+        "wwwa",
+        RomajiOptions {
+            www_literal: false,
+            ..RomajiOptions::default()
+        },
+    );
+    assert_ne!(interpreted, literal);
 }
