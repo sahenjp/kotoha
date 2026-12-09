@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -49,6 +50,10 @@ std::string commitText(char *json) {
 } // namespace
 
 int main(int argc, char **argv) {
+    setenv("KOTOHA_CONFIG_PATH", "/tmp/kotoha-ffi-bridge-no-config.json", 1);
+    setenv("KOTOHA_HISTORY_DB", ":memory:", 1);
+    setenv("KOTOHA_COMPOSITION_STYLE", "mozc", 1);
+    unsetenv("KOTOHA_MODEL_PATH");
     if (kotoha_abi_version() != KOTOHA_FFI_ABI_VERSION) {
         return fail("ABI version mismatch") ? 0 : 1;
     }
@@ -74,7 +79,9 @@ int main(int argc, char **argv) {
     bool ok = true;
     auto view = typeAscii(session, "kyou");
     ok &= view.valid || fail("typing did not produce valid JSON");
-    ok &= view.displayText == "今日" || fail("live conversion display is not 今日: " + view.displayText);
+    ok &= view.displayText == "きょう" || fail("Mozc live preedit is not きょう: " + view.displayText);
+    ok &= std::find(view.candidates.begin(), view.candidates.end(), "今日") != view.candidates.end() ||
+          fail("Mozc live suggestions do not contain 今日");
 
     view = viewFrom(kotoha_session_convert(session));
     ok &= view.mode == "Selecting" || fail("convert did not enter Selecting");
@@ -119,7 +126,7 @@ int main(int argc, char **argv) {
     // Mozc-style Escape: back to the preedit first, clear only on the second.
     view = viewFrom(kotoha_session_escape(session));
     ok &= view.mode == "LiveComposing" || fail("Escape left selection to " + view.mode);
-    ok &= view.displayText == "今日" || fail("Escape dropped the typed text: " + view.displayText);
+    ok &= view.displayText == "きょう" || fail("Escape dropped the typed text: " + view.displayText);
     view = viewFrom(kotoha_session_escape(session));
     ok &= view.mode == "Direct" || fail("the second Escape did not clear the composition");
     {

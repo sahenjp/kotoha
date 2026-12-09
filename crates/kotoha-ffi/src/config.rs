@@ -28,6 +28,8 @@ pub(crate) const CLIPBOARD_ENV: &str = "KOTOHA_CLIPBOARD_RAG";
 pub(crate) const NGL_ENV: &str = "KOTOHA_NGL";
 /// Threads handed to llama.cpp.
 pub(crate) const THREADS_ENV: &str = "KOTOHA_THREADS";
+/// Chooses the composition presentation style.
+pub(crate) const COMPOSITION_STYLE_ENV: &str = "KOTOHA_COMPOSITION_STYLE";
 
 /// Sentinel that keeps the history in RAM.
 pub(crate) const IN_MEMORY_HISTORY: &str = ":memory:";
@@ -73,6 +75,26 @@ impl PromptFormatSetting {
     }
 }
 
+/// How a composition is presented while typing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CompositionStyle {
+    /// Mozc-style hiragana preedit with whole-sentence live suggestions.
+    #[default]
+    Mozc,
+    /// Keep the lattice conversion visible in the preedit while typing.
+    Live,
+}
+
+impl CompositionStyle {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mozc" => Some(Self::Mozc),
+            "live" => Some(Self::Live),
+            _ => None,
+        }
+    }
+}
+
 /// The resolved runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KotohaConfig {
@@ -92,6 +114,8 @@ pub(crate) struct KotohaConfig {
     pub(crate) enable_clipboard_rag: bool,
     /// History database path, or `:memory:` to disable persistence.
     pub(crate) history_db_path: Option<String>,
+    /// Composition presentation style.
+    pub(crate) composition_style: CompositionStyle,
 }
 
 impl Default for KotohaConfig {
@@ -105,6 +129,7 @@ impl Default for KotohaConfig {
             enable_neural: true,
             enable_clipboard_rag: false,
             history_db_path: None,
+            composition_style: CompositionStyle::Mozc,
         }
     }
 }
@@ -121,6 +146,7 @@ struct RawConfig {
     enable_neural: Option<bool>,
     enable_clipboard_rag: Option<bool>,
     history_db_path: Option<String>,
+    composition_style: Option<String>,
 }
 
 impl KotohaConfig {
@@ -152,6 +178,15 @@ impl KotohaConfig {
                 .history_db_path
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty()),
+            composition_style: match raw.composition_style.as_deref() {
+                Some(value) => CompositionStyle::parse(value).unwrap_or_else(|| {
+                    crate::warn(format_args!(
+                        "unknown composition_style \"{value}\" in config; using mozc"
+                    ));
+                    CompositionStyle::Mozc
+                }),
+                None => defaults.composition_style,
+            },
         }
     }
 
@@ -170,10 +205,7 @@ impl KotohaConfig {
     }
 
     /// Applies the explicit environment overrides on top of the file values.
-    pub(crate) fn with_env_overrides(
-        mut self,
-        lookup: impl Fn(&str) -> Option<String>,
-    ) -> Self {
+    pub(crate) fn with_env_overrides(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
         if let Some(path) = lookup(DICT_PATH_ENV).and_then(trimmed_path) {
             self.dict_path = Some(path);
         }
@@ -192,14 +224,24 @@ impl KotohaConfig {
         if let Some(clipboard) = lookup(CLIPBOARD_ENV).and_then(trimmed_string) {
             self.enable_clipboard_rag = truthy(&clipboard);
         }
+        if let Some(style) = lookup(COMPOSITION_STYLE_ENV).and_then(trimmed_string) {
+            if let Some(style) = CompositionStyle::parse(&style) {
+                self.composition_style = style;
+            } else {
+                crate::warn(format_args!(
+                    "unknown KOTOHA_COMPOSITION_STYLE \"{style}\"; keeping the configured style"
+                ));
+            }
+        }
         self
     }
 
     /// Loads the configuration file, then applies environment overrides.
     pub(crate) fn load() -> Self {
-        Self::load_with(|key| std::env::var(key).ok(), |path| {
-            std::fs::read_to_string(path).ok()
-        })
+        Self::load_with(
+            |key| std::env::var(key).ok(),
+            |path| std::fs::read_to_string(path).ok(),
+        )
     }
 
     /// Testable variant of [`KotohaConfig::load`]: `read` returns the contents
@@ -256,10 +298,7 @@ impl KotohaConfig {
 
     /// Dictionary candidates in priority order: explicit paths first, then the
     /// per-user data directory, then the packaged system location.
-    pub(crate) fn dict_candidates(
-        &self,
-        lookup: impl Fn(&str) -> Option<String>,
-    ) -> Vec<PathBuf> {
+    pub(crate) fn dict_candidates(&self, lookup: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
         let mut candidates = Vec::with_capacity(3);
         if let Some(path) = self.dict_path.clone() {
             candidates.push(path);
@@ -310,11 +349,7 @@ fn trimmed_path(value: String) -> Option<PathBuf> {
 }
 
 fn parse_non_negative(value: String) -> Option<i32> {
-    value
-        .trim()
-        .parse::<i32>()
-        .ok()
-        .filter(|value| *value >= 0)
+    value.trim().parse::<i32>().ok().filter(|value| *value >= 0)
 }
 
 fn truthy(value: &str) -> bool {
@@ -328,19 +363,21 @@ fn config_path(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     }
     let base = lookup("XDG_CONFIG_HOME")
         .and_then(trimmed_path)
-        .or_else(|| lookup("HOME").and_then(trimmed_path).map(|home| home.join(".config")))?;
+        .or_else(|| {
+            lookup("HOME")
+                .and_then(trimmed_path)
+                .map(|home| home.join(".config"))
+        })?;
     Some(base.join("kotoha").join("config.json"))
 }
 
 /// `$XDG_DATA_HOME`, else `~/.local/share`.
 fn data_home(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    lookup("XDG_DATA_HOME")
-        .and_then(trimmed_path)
-        .or_else(|| {
-            lookup("HOME")
-                .and_then(trimmed_path)
-                .map(|home| home.join(".local/share"))
-        })
+    lookup("XDG_DATA_HOME").and_then(trimmed_path).or_else(|| {
+        lookup("HOME")
+            .and_then(trimmed_path)
+            .map(|home| home.join(".local/share"))
+    })
 }
 
 #[cfg(test)]
@@ -369,6 +406,7 @@ mod tests {
         assert!(config.enable_neural);
         assert!(!config.enable_clipboard_rag);
         assert_eq!(config.prompt_format, PromptFormatSetting::Auto);
+        assert_eq!(config.composition_style, CompositionStyle::Mozc);
     }
 
     #[test]
@@ -382,7 +420,8 @@ mod tests {
                 "threads": 8,
                 "enable_neural": false,
                 "enable_clipboard_rag": true,
-                "history_db_path": ":memory:"
+                "history_db_path": ":memory:",
+                "composition_style": "live"
             }"#,
         )
         .expect("valid configuration");
@@ -400,6 +439,7 @@ mod tests {
         assert!(!config.enable_neural);
         assert!(config.enable_clipboard_rag);
         assert_eq!(config.history_db_path.as_deref(), Some(IN_MEMORY_HISTORY));
+        assert_eq!(config.composition_style, CompositionStyle::Live);
     }
 
     #[test]
@@ -428,6 +468,7 @@ mod tests {
                 (MODEL_PATH_ENV, " /models/env.gguf "),
                 (CLIPBOARD_ENV, "true"),
                 (HISTORY_DB_ENV, "/tmp/env.db"),
+                (COMPOSITION_STYLE_ENV, "live"),
             ]),
             |_| Some(document.to_owned()),
         );
@@ -439,6 +480,7 @@ mod tests {
         );
         assert!(overridden.enable_clipboard_rag);
         assert_eq!(overridden.history_db_path.as_deref(), Some("/tmp/env.db"));
+        assert_eq!(overridden.composition_style, CompositionStyle::Live);
     }
 
     #[test]
@@ -476,15 +518,13 @@ mod tests {
     #[test]
     fn prompt_format_auto_detects_kotoha_and_lfm2_checkpoints() {
         assert_eq!(
-            PromptFormatSetting::Auto.resolve(Some(Path::new(
-                "/models/kotoha-ultra-310m-v1-Q8_0.gguf"
-            ))),
+            PromptFormatSetting::Auto
+                .resolve(Some(Path::new("/models/kotoha-ultra-310m-v1-Q8_0.gguf"))),
             PromptFormat::KotohaZenz
         );
         assert_eq!(
-            PromptFormatSetting::Auto.resolve(Some(Path::new(
-                "/models/kotoha-lfm2-350m-Q4_K_M.gguf"
-            ))),
+            PromptFormatSetting::Auto
+                .resolve(Some(Path::new("/models/kotoha-lfm2-350m-Q4_K_M.gguf"))),
             PromptFormat::KotohaV1
         );
         assert_eq!(
@@ -495,7 +535,10 @@ mod tests {
             PromptFormatSetting::Auto.resolve(Some(Path::new("/models/zenz-v3.gguf"))),
             PromptFormat::ZenzV3
         );
-        assert_eq!(PromptFormatSetting::Auto.resolve(None), PromptFormat::ZenzV3);
+        assert_eq!(
+            PromptFormatSetting::Auto.resolve(None),
+            PromptFormat::ZenzV3
+        );
         assert_eq!(
             PromptFormatSetting::ZenzV3.resolve(Some(Path::new("kotoha.gguf"))),
             PromptFormat::ZenzV3,
@@ -517,9 +560,7 @@ mod tests {
         let config = KotohaConfig::from_lookup(env(&[("HOME", "/home/tester")]));
         assert_eq!(
             config.history_path(env(&[("HOME", "/home/tester")])),
-            Some(PathBuf::from(
-                "/home/tester/.local/share/kotoha/history.db"
-            ))
+            Some(PathBuf::from("/home/tester/.local/share/kotoha/history.db"))
         );
 
         let memory = KotohaConfig::from_lookup(env(&[(HISTORY_DB_ENV, IN_MEMORY_HISTORY)]));
@@ -573,17 +614,14 @@ mod tests {
 
     #[test]
     fn leading_tilde_is_expanded_against_home() {
-        let config = KotohaConfig::load_with(
-            env(&[("HOME", "/home/tester")]),
-            |_| {
-                Some(
-                    r#"{"model_path": "~/models/kotoha.gguf",
+        let config = KotohaConfig::load_with(env(&[("HOME", "/home/tester")]), |_| {
+            Some(
+                r#"{"model_path": "~/models/kotoha.gguf",
                         "dict_path": "~/kotoha/mozc.kdict",
                         "history_db_path": "~/kotoha/history.db"}"#
-                        .to_owned(),
-                )
-            },
-        );
+                    .to_owned(),
+            )
+        });
         assert_eq!(
             config.model_path,
             Some(PathBuf::from("/home/tester/models/kotoha.gguf"))
@@ -604,7 +642,10 @@ mod tests {
         assert_eq!(memory.history_path(env(&[])), None);
 
         assert_eq!(
-            expand_tilde(PathBuf::from("/absolute/path.gguf"), Path::new("/home/tester")),
+            expand_tilde(
+                PathBuf::from("/absolute/path.gguf"),
+                Path::new("/home/tester")
+            ),
             PathBuf::from("/absolute/path.gguf"),
             "absolute paths are untouched"
         );
@@ -612,13 +653,12 @@ mod tests {
 
     #[test]
     fn invalid_numeric_values_fall_back_to_defaults() {
-        let config = KotohaConfig::from_json(r#"{"ngl": -5, "threads": 0}"#)
-            .expect("valid configuration");
+        let config =
+            KotohaConfig::from_json(r#"{"ngl": -5, "threads": 0}"#).expect("valid configuration");
         assert_eq!(config.ngl, 99);
         assert_eq!(config.threads, 4);
 
-        let env_config =
-            KotohaConfig::from_lookup(env(&[(NGL_ENV, "nope"), (THREADS_ENV, "0")]));
+        let env_config = KotohaConfig::from_lookup(env(&[(NGL_ENV, "nope"), (THREADS_ENV, "0")]));
         assert_eq!(env_config.ngl, 99);
         assert_eq!(env_config.threads, 1, "zero threads is clamped to one");
     }

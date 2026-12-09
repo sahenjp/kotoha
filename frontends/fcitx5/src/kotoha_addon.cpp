@@ -1,5 +1,6 @@
 #include "kotoha_addon.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -41,6 +42,14 @@ public:
     void toggleKatakana() { katakana_ = !katakana_; }
     void resetScript() { katakana_ = false; }
 
+    /// Candidate state used by page-aware number keys and PageUp/PageDown.
+    int lastCandidateIndex() const { return lastCandidateIndex_; }
+    size_t lastCandidateCount() const { return lastCandidateCount_; }
+    void setLastCandidates(int index, size_t count) {
+        lastCandidateIndex_ = index;
+        lastCandidateCount_ = count;
+    }
+
     /// The missing-dictionary notice is shown once per focus.
     bool notified() const { return notified_; }
     void markNotified() { notified_ = true; }
@@ -51,6 +60,8 @@ private:
     std::string mode_ = "Direct";
     bool katakana_ = false;
     bool notified_ = false;
+    int lastCandidateIndex_ = -1;
+    size_t lastCandidateCount_ = 0;
 };
 
 namespace {
@@ -110,6 +121,51 @@ bool plainPrintableAscii(const fcitx::Key &key, uint8_t *ch) {
     }
     *ch = static_cast<uint8_t>(sym);
     return true;
+}
+
+/// Returns the Mozc control-key letter, or 0 when this is not one of the small
+/// set of control shortcuts the IM owns. In particular Ctrl+C/V/Space and any
+/// Ctrl+Shift combination remain application shortcuts.
+uint32_t mozcCtrlShortcut(const fcitx::Key &key) {
+    const auto states = key.states();
+    if (!states.test(fcitx::KeyState::Ctrl) || states.test(fcitx::KeyState::Shift) ||
+        states.test(fcitx::KeyState::Alt) || states.test(fcitx::KeyState::Super) ||
+        states.test(fcitx::KeyState::Super2) || states.test(fcitx::KeyState::Hyper) ||
+        states.test(fcitx::KeyState::Hyper2) || states.test(fcitx::KeyState::Meta)) {
+        return 0;
+    }
+    switch (key.sym()) {
+    case FcitxKey_Tab:
+        return 'i';
+    case FcitxKey_BackSpace:
+        return 'h';
+    case FcitxKey_Return:
+    case FcitxKey_KP_Enter:
+        return 'm';
+    case FcitxKey_Linefeed:
+        return 'j';
+    default:
+        break;
+    }
+    const auto sym = static_cast<uint32_t>(key.sym());
+    const auto lower = sym >= 'A' && sym <= 'Z' ? sym + ('a' - 'A') : sym;
+    switch (lower) {
+    case 'n':
+    case 'p':
+    case 'f':
+    case 'b':
+    case 'h':
+    case 'g':
+    case 'm':
+    case 'j':
+    case 'u':
+    case 'k':
+    case 'i':
+    case 'o':
+        return lower;
+    default:
+        return 0;
+    }
 }
 
 /// A selectable candidate: clicking it applies that rank through the FFI and
@@ -308,6 +364,9 @@ void KotohaAddon::clearUI(fcitx::InputContext *ic) {
 }
 
 void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewData &view) {
+    if (auto *state = ic->propertyFor(&stateFactory_)) {
+        state->setLastCandidates(view.candidateIndex, view.candidates.size());
+    }
     auto &panel = ic->inputPanel();
     panel.reset();
     if (!view.valid || view.displayText.empty() || view.passthrough) {
@@ -337,7 +396,7 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
     panel.setPreedit(preedit);
     panel.setClientPreedit(preedit);
 
-    if (view.mode == "Selecting" && !view.candidates.empty()) {
+    if (!view.candidates.empty()) {
         auto candidates = std::make_unique<fcitx::CommonCandidateList>();
         candidates->setPageSize(9);
         std::vector<std::string> labels;
@@ -348,7 +407,7 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
         for (size_t index = 0; index < view.candidates.size(); ++index) {
             candidates->append<KotohaCandidateWord>(this, index, view.candidates[index]);
         }
-        if (view.candidateIndex >= 0) {
+        if (view.mode == "Selecting" || view.candidateIndex >= 0) {
             candidates->setGlobalCursorIndex(view.candidateIndex);
         }
         panel.setCandidateList(std::move(candidates));
@@ -471,18 +530,90 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     const bool composing = kotoha_session_is_composing(session);
     const bool shift = key.states().test(fcitx::KeyState::Shift);
 
+    auto commitComposition = [&]() {
+        FfiString json(kotoha_session_commit(session), &kotoha_string_free);
+        if (!json) {
+            return;
+        }
+        const std::string text = commitText(json.get());
+        if (!text.empty()) {
+            ic->commitString(text);
+        }
+        state->setMode("Direct");
+        clearUI(ic);
+        keyEvent.filterAndAccept();
+    };
+
+    if (const uint32_t ctrl = mozcCtrlShortcut(key); ctrl && composing) {
+        switch (ctrl) {
+        case 'm':
+        case 'j':
+            commitComposition();
+            return;
+        case 'g':
+            finishView(this, state, keyEvent, ic,
+                       FfiString(kotoha_session_escape(session), &kotoha_string_free));
+            return;
+        case 'h': {
+            FfiString json(state->selecting() ? kotoha_session_escape(session)
+                                              : kotoha_session_backspace(session),
+                           &kotoha_string_free);
+            if (finishView(this, state, keyEvent, ic, std::move(json)) && !state->selecting()) {
+                dispatchNeural(ic);
+            }
+            return;
+        }
+        case 'n': {
+            FfiString json(state->selecting() ? kotoha_session_next_candidate(session)
+                                              : kotoha_session_convert_fast(session),
+                           &kotoha_string_free);
+            const bool wasSelecting = state->selecting();
+            if (finishView(this, state, keyEvent, ic, std::move(json)) && !wasSelecting &&
+                state->selecting()) {
+                dispatchNeural(ic);
+            }
+            return;
+        }
+        case 'p':
+            if (state->selecting()) {
+                finishView(this, state, keyEvent, ic,
+                           FfiString(kotoha_session_prev_candidate(session), &kotoha_string_free));
+                return;
+            }
+            break;
+        case 'f':
+        case 'b':
+            if (state->selecting()) {
+                FfiString json(ctrl == 'f' ? kotoha_session_next_segment(session)
+                                           : kotoha_session_prev_segment(session),
+                               &kotoha_string_free);
+                finishView(this, state, keyEvent, ic, std::move(json));
+                return;
+            }
+            break;
+        case 'i':
+        case 'o':
+            if (state->selecting()) {
+                finishView(this, state, keyEvent, ic,
+                           FfiString(kotoha_session_resize_segment(session, ctrl == 'o' ? 1 : -1),
+                                     &kotoha_string_free));
+                return;
+            }
+            break;
+        case 'u':
+        case 'k':
+            finishView(this, state, keyEvent, ic,
+                       FfiString(kotoha_session_convert_script(session, ctrl == 'k' ? 1 : 0),
+                                 &kotoha_string_free));
+            return;
+        default:
+            break;
+        }
+    }
+
     if ((sym == FcitxKey_Return || sym == FcitxKey_KP_Enter) && composing &&
         !blockingModifier(key)) {
-        FfiString json(kotoha_session_commit(session), &kotoha_string_free);
-        if (json) {
-            const std::string text = commitText(json.get());
-            if (!text.empty()) {
-                ic->commitString(text);
-            }
-            state->setMode("Direct");
-            clearUI(ic);
-            keyEvent.filterAndAccept();
-        }
+        commitComposition();
         return;
     }
 
@@ -495,9 +626,10 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     }
 
     if (sym == FcitxKey_BackSpace && composing && !blockingModifier(key)) {
-        const bool updated = finishView(this, state, keyEvent, ic,
-                                        FfiString(kotoha_session_backspace(session),
-                                                  &kotoha_string_free));
+        FfiString json(state->selecting() ? kotoha_session_escape(session)
+                                          : kotoha_session_backspace(session),
+                       &kotoha_string_free);
+        const bool updated = finishView(this, state, keyEvent, ic, std::move(json));
         if (updated) {
             dispatchNeural(ic);
         }
@@ -507,16 +639,40 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     uint8_t ascii = 0;
     if (plainPrintableAscii(key, &ascii)) {
         if (state->selecting() && ascii >= '1' && ascii <= '9') {
-            FfiString selected(
-                kotoha_session_select_candidate(session, static_cast<size_t>(ascii - '1')),
-                &kotoha_string_free);
-            finishView(this, state, keyEvent, ic, std::move(selected));
+            const int current = state->lastCandidateIndex() >= 0 ? state->lastCandidateIndex() : 0;
+            const size_t target = static_cast<size_t>((current / 9) * 9 + (ascii - '1'));
+            if (target < state->lastCandidateCount()) {
+                FfiString selected(kotoha_session_select_candidate(session, target),
+                                   &kotoha_string_free);
+                finishView(this, state, keyEvent, ic, std::move(selected));
+            } else {
+                keyEvent.filterAndAccept();
+            }
             return;
+        }
+        if (state->selecting()) {
+            // Mozc type-to-commit: the conversion is committed as-is and the
+            // printable key starts a fresh composition.
+            FfiString committed(kotoha_session_commit(session), &kotoha_string_free);
+            if (committed) {
+                const std::string text = commitText(committed.get());
+                if (!text.empty()) {
+                    ic->commitString(text);
+                }
+                state->setMode("Direct");
+                clearUI(ic);
+            }
         }
         FfiString json(kotoha_session_key_ascii(session, ascii), &kotoha_string_free);
         if (finishView(this, state, keyEvent, ic, std::move(json))) {
             dispatchNeural(ic);
         }
+        return;
+    }
+
+    if (sym == FcitxKey_space && shift && state->selecting() && !blockingModifier(key)) {
+        finishView(this, state, keyEvent, ic,
+                   FfiString(kotoha_session_prev_candidate(session), &kotoha_string_free));
         return;
     }
 
@@ -530,6 +686,54 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             !wasSelecting && state->selecting()) {
             dispatchNeural(ic);
         }
+        return;
+    }
+
+    if ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && composing &&
+        !blockingModifier(key)) {
+        if (state->selecting()) {
+            const bool backward = shift || sym == FcitxKey_ISO_Left_Tab;
+            FfiString json(backward ? kotoha_session_prev_candidate(session)
+                                    : kotoha_session_next_candidate(session),
+                           &kotoha_string_free);
+            finishView(this, state, keyEvent, ic, std::move(json));
+        } else if (!shift && sym == FcitxKey_Tab) {
+            const bool wasSelecting = state->selecting();
+            FfiString json(kotoha_session_convert_fast(session), &kotoha_string_free);
+            if (finishView(this, state, keyEvent, ic, std::move(json)) && !wasSelecting &&
+                state->selecting()) {
+                dispatchNeural(ic);
+            }
+        } else {
+            keyEvent.filterAndAccept();
+        }
+        return;
+    }
+
+    if (sym == FcitxKey_Down && composing && !state->selecting() && !blockingModifier(key)) {
+        const bool wasSelecting = state->selecting();
+        FfiString json(kotoha_session_convert_fast(session), &kotoha_string_free);
+        if (finishView(this, state, keyEvent, ic, std::move(json)) && !wasSelecting &&
+            state->selecting()) {
+            dispatchNeural(ic);
+        }
+        return;
+    }
+
+    if (state->selecting() && !blockingModifier(key) &&
+        (sym == FcitxKey_Page_Down || sym == FcitxKey_Page_Up)) {
+        const size_t count = state->lastCandidateCount();
+        if (count == 0) {
+            keyEvent.filterAndAccept();
+            return;
+        }
+        const int current = state->lastCandidateIndex() >= 0 ? state->lastCandidateIndex() : 0;
+        const int delta = sym == FcitxKey_Page_Down ? 9 : -9;
+        const int64_t target64 = static_cast<int64_t>(current) + delta;
+        const size_t target = static_cast<size_t>(
+            std::clamp<int64_t>(target64, 0, static_cast<int64_t>(count - 1)));
+        FfiString json(kotoha_session_select_candidate(session, target), &kotoha_string_free);
+        finishView(this, state, keyEvent, ic, std::move(json));
         return;
     }
 
