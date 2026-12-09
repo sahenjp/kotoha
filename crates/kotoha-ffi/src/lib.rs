@@ -17,7 +17,8 @@ use kotoha_context::{
 };
 use kotoha_core::{
     CommitResult, ConvertOptions, HistoryBoosts, Lattice, Lexicon, LiveSession, SessionMode,
-    SessionView, hira_to_kata, kata_to_hira, romaji_to_hiragana, to_fullwidth, to_halfwidth,
+    SessionView, align_surface_segments, hira_to_kata, kata_to_hira, romaji_to_hiragana,
+    to_fullwidth, to_halfwidth,
 };
 use kotoha_dict::{CompiledDict, DictError};
 use kotoha_neural::{
@@ -451,10 +452,9 @@ impl KotohaSession {
         }
     }
 
-    /// Adopts a whole-composition surface while leaving the lattice intact.
-    /// A surface identical to the lattice draft keeps the normal multi-segment
-    /// presentation; only a genuinely different surface uses the whole-sentence
-    /// neural presentation.
+    /// Adopts a neural surface. Exact-reading surfaces that can be aligned are
+    /// installed as native bunsetsu segments; unalignable surfaces keep the
+    /// whole-sentence neural presentation fallback.
     fn adopt_presented_surface(&mut self, revision: u64, surface: String, cache: bool) -> bool {
         let view = self.live.view();
         let lattice_surface = view
@@ -466,6 +466,46 @@ impl KotohaSession {
         else {
             return false;
         };
+        let aligned =
+            if view.mode == SessionMode::Selecting && self.selected_prediction_reading.is_none() {
+                let default_snapshot;
+                let snapshot = match self.last_snapshot.as_deref() {
+                    Some(snapshot) => snapshot,
+                    None => {
+                        default_snapshot = ContextSnapshot::default();
+                        &default_snapshot
+                    }
+                };
+                let lexicon = ContextLexicon {
+                    dict: self.dict.as_ref(),
+                    snapshot,
+                };
+                align_surface_segments(
+                    &lexicon,
+                    &view.reading,
+                    &surface,
+                    ConvertOptions::default(),
+                    |_| None,
+                )
+            } else {
+                None
+            };
+
+        if let Some(aligned) = aligned {
+            if !self.live.apply_aligned_neural_segments(revision, aligned) {
+                return false;
+            }
+            if cache {
+                self.cached_neural = Some((view.reading.clone(), surface.clone()));
+            }
+            self.neural_presentation = None;
+            self.whole_candidates.clear();
+            if self.initial_selection_surface.is_none() {
+                self.initial_selection_surface = Some(surface);
+            }
+            return true;
+        }
+
         if !self.live.apply_neural_result(revision, surface.clone()) {
             return false;
         }
@@ -2019,10 +2059,12 @@ mod tests {
             preview,
             "the preedit shows the preview"
         );
-        assert_eq!(previewed["segments"].as_array().expect("segments").len(), 1);
-        assert_eq!(previewed["segments"][0]["surface"], preview);
-        assert_eq!(previewed["candidates"][0], preview);
-        assert_eq!(focused_candidate(&previewed), preview);
+        let segments = previewed["segments"].as_array().expect("segments");
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0]["surface"], "今日は");
+        assert_eq!(segments[1]["surface"], "雨が");
+        assert_eq!(previewed["candidates"][0], "今日は");
+        assert_eq!(focused_candidate(&previewed), "今日は");
         let commit = unsafe { take_json(kotoha_session_commit(session)) };
         assert_eq!(commit["text"], preview);
         assert_eq!(commit["reading"], "きょうはあめ");
@@ -2081,19 +2123,72 @@ mod tests {
 
             let selected = unsafe { take_json(kotoha_session_select_candidate(session, index)) };
             assert_eq!(selected["display_text"], expected);
-            if preview == "京" {
-                assert!(
-                    unsafe { &*session }.neural_presentation.is_some(),
-                    "a non-top lattice whole sentence remains a whole-composition choice"
-                );
-            } else {
-                assert!(unsafe { &*session }.neural_presentation.is_none());
-            }
+            assert!(
+                unsafe { &*session }.neural_presentation.is_none(),
+                "alignable exact-reading surfaces are native segments, not whole overrides"
+            );
             let commit = unsafe { take_json(kotoha_session_commit(session)) };
             assert_eq!(commit["text"], expected);
             unsafe { kotoha_session_free(session) };
         }
         unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn neural_exact_surface_aligns_into_native_multisegment_bunsetsu() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        unsafe { type_text(session, "kyouhaame") };
+        let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+        assert_eq!(converted["display_text"], "今日は雨");
+        assert_eq!(converted["mode"], "Selecting");
+
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        let id = request["revision"].as_u64().unwrap();
+        let surface = CString::new("京は飴").unwrap();
+        let aligned =
+            unsafe { take_json(kotoha_session_apply_neural(session, id, surface.as_ptr())) };
+        assert_eq!(aligned["display_text"], "京は飴");
+        let segments = aligned["segments"].as_array().expect("segments");
+        assert!(
+            segments.len() >= 2,
+            "neural surface kept bunsetsu boundaries"
+        );
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment["surface"].as_str().unwrap_or_default())
+                .collect::<String>(),
+            "京は飴"
+        );
+        assert!(unsafe { &*session }.neural_presentation.is_none());
+        assert!(aligned["candidates"].as_array().expect("candidates").len() > 1);
+
+        let focused = unsafe { take_json(kotoha_session_next_segment(session)) };
+        assert_eq!(focused["focused_segment"], 1);
+        assert_eq!(focused["display_text"], "京は飴");
+        assert_eq!(
+            focused["segments"]
+                .as_array()
+                .expect("segments")
+                .iter()
+                .map(|segment| segment["surface"].as_str().unwrap_or_default())
+                .collect::<String>(),
+            "京は飴"
+        );
+        assert!(focused["candidates"].as_array().expect("candidates").len() > 1);
+        let back = unsafe { take_json(kotoha_session_prev_segment(session)) };
+        assert_eq!(back["focused_segment"], 0);
+        assert_eq!(back["display_text"], "京は飴");
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "京は飴");
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
         let _ = fs::remove_file(path);
     }
 

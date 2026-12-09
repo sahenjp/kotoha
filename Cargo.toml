@@ -21,6 +21,7 @@ serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 rusqlite = "0.32"
 cc = "1"
+kototok-core = { git = "https://github.com/sahenjp/kototok.git", rev = "a1cb63a" }
 
 [profile.release]
 lto = "thin"

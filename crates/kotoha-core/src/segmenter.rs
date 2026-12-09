@@ -3,7 +3,9 @@
 use crate::lattice::{Context, ConvertOptions, Lattice, LatticeNode, LatticePath};
 use crate::lexicon::Lexicon;
 use crate::romaji::{hira_to_kata, kata_to_hira};
+use kototok_core::{PreTokenizerConfig, ScriptClass, classify_char, pretokenize};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::ops::Range;
 
 pub(crate) const DEFAULT_ALTERNATIVES: usize = 8;
@@ -53,6 +55,57 @@ pub fn segment_candidates(
         true,
         raw_for,
     )
+}
+
+/// Returns whether a kototok-informed boundary occurs before each node.
+///
+/// The pretokenizer sees the concatenated conversion surface, while this
+/// function projects its token starts back onto lattice-node boundaries. A
+/// hiragana start is deliberately not enough for a split: particles,
+/// auxiliaries, and okurigana then stay attached to their bunsetsu head.
+pub fn kototok_bunsetsu_splits(nodes: &[LatticeNode]) -> Vec<bool> {
+    let mut splits = vec![false; nodes.len()];
+    if nodes.len() < 2 {
+        return splits;
+    }
+
+    let mut full_surface = String::new();
+    let mut node_offsets = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        node_offsets.push(full_surface.len());
+        full_surface.push_str(&node.surface);
+    }
+    let token_starts: HashSet<_> = pretokenize(&full_surface, &PreTokenizerConfig::default())
+        .into_iter()
+        .map(|token| token.start)
+        .collect();
+
+    for index in 1..nodes.len() {
+        if !token_starts.contains(&node_offsets[index]) {
+            continue;
+        }
+        let Some(right_first) = nodes[index].surface.chars().next() else {
+            continue;
+        };
+        let right_class = classify_char(right_first);
+        let content_head = matches!(
+            right_class,
+            ScriptClass::Kanji
+                | ScriptClass::Katakana
+                | ScriptClass::AsciiIdent
+                | ScriptClass::AsciiDigit
+                | ScriptClass::FullwidthAlnum
+                | ScriptClass::OtherLetter
+        );
+        let after_punctuation = nodes[index - 1]
+            .surface
+            .chars()
+            .next_back()
+            .is_some_and(|ch| matches!(ch, '、' | '。' | '！' | '？' | ',' | '.'));
+        let opening_bracket = matches!(right_first, '「' | '『' | '（' | '(');
+        splits[index] = content_head || after_punctuation || opening_bracket;
+    }
+    splits
 }
 
 pub(crate) fn collect_candidates(
@@ -110,9 +163,7 @@ pub(crate) fn collect_candidates(
                 .chain([hira, kata])
                 .chain(raw_for(segment.start..segment.end))
             {
-                if !candidates.contains(&surface) {
-                    candidates.push(surface);
-                }
+                push_unique_candidate(&mut candidates, surface);
             }
             SegmentCandidates {
                 segment,
@@ -120,6 +171,113 @@ pub(crate) fn collect_candidates(
             }
         })
         .collect()
+}
+
+/// Aligns a neural whole-composition surface onto reading-byte segment ranges.
+///
+/// The constrained lattice path is preferred because it is exact and carries
+/// dictionary POS context. If the surface is outside the dictionary, AsymScript
+/// chunks are aligned monotonically with their trailing kana as anchors. A
+/// `None` result means the caller must keep the whole-sentence fallback.
+pub fn align_surface_segments(
+    lexicon: &dyn Lexicon,
+    reading: &str,
+    surface: &str,
+    options: ConvertOptions<'_>,
+    raw_for: impl Fn(Range<usize>) -> Option<String>,
+) -> Option<Vec<SegmentCandidates>> {
+    if reading.is_empty() || surface.is_empty() {
+        return None;
+    }
+
+    let constrained = Lattice.convert_nbest(
+        lexicon,
+        reading,
+        1,
+        ConvertOptions {
+            prefix_constraint: Some(surface),
+            ..options.clone()
+        },
+    );
+    if let Some(path) = constrained.first().filter(|path| path.surface == surface) {
+        return Some(collect_candidates(
+            lexicon,
+            reading,
+            path,
+            options.clone(),
+            options.forced_boundaries,
+            true,
+            raw_for,
+        ));
+    }
+
+    let chunks = asymscript_bunsetsu_chunks(surface);
+    if chunks.len() < 2 {
+        return None;
+    }
+    let ranges = align_chunk_ranges(lexicon, reading, &chunks)?;
+    if ranges.len() != chunks.len()
+        || ranges.first().is_some_and(|range| range.start != 0)
+        || ranges
+            .last()
+            .is_some_and(|range| range.end != reading.len())
+        || ranges.windows(2).any(|pair| pair[0].end != pair[1].start)
+        || ranges.iter().any(|range| {
+            range.is_empty()
+                || !reading.is_char_boundary(range.start)
+                || !reading.is_char_boundary(range.end)
+        })
+    {
+        return None;
+    }
+
+    let limit = if options.max_nbest == usize::MAX {
+        DEFAULT_ALTERNATIVES
+    } else {
+        options.max_nbest
+    };
+    let mut segments = Vec::with_capacity(chunks.len());
+    for (range, chunk_surface) in ranges.into_iter().zip(chunks) {
+        let segment = Segment {
+            start: range.start,
+            end: range.end,
+            reading: reading[range.clone()].to_owned(),
+            surface: chunk_surface.clone(),
+        };
+        let alternatives = Lattice.convert_with_context(
+            lexicon,
+            &segment.reading,
+            limit,
+            ConvertOptions {
+                prefix_constraint: None,
+                forced_boundaries: &[],
+                ..options.clone()
+            },
+            Context::default(),
+        );
+        let hira = kata_to_hira(&segment.reading);
+        let kata = hira_to_kata(&hira);
+        let mut candidates = vec![chunk_surface];
+        for surface in alternatives
+            .into_iter()
+            .map(|path| path.surface)
+            .chain([hira, kata])
+            .chain(raw_for(range.clone()))
+        {
+            push_unique_candidate(&mut candidates, surface);
+        }
+        segments.push(SegmentCandidates {
+            segment,
+            candidates,
+        });
+    }
+    Some(segments)
+}
+
+fn push_unique_candidate(candidates: &mut Vec<String>, surface: String) {
+    if !candidates.contains(&surface) {
+        candidates.push(surface);
+    }
 }
 
 fn make_segment(reading: &str, nodes: &[LatticeNode]) -> Segment {
@@ -139,14 +297,18 @@ fn groups<'a>(
     cuts: &'a [usize],
     infer_boundaries: bool,
 ) -> impl Iterator<Item = Range<usize>> + 'a {
+    let kototok_splits = kototok_bunsetsu_splits(nodes);
     let mut start = 0;
     nodes
         .windows(2)
         .enumerate()
         .filter_map(move |(index, pair)| {
+            let boundary = index + 1;
             (cuts.contains(&pair[1].start)
-                || infer_boundaries && lexicon.is_segment_boundary(pair[0].rid, pair[1].lid))
-            .then_some(index + 1)
+                || infer_boundaries
+                    && (lexicon.is_segment_boundary(pair[0].rid, pair[1].lid)
+                        || kototok_splits[boundary]))
+                .then_some(boundary)
         })
         .chain((!nodes.is_empty()).then_some(nodes.len()))
         .map(move |end| {
@@ -154,4 +316,127 @@ fn groups<'a>(
             start = end;
             range
         })
+}
+
+fn asymscript_bunsetsu_chunks(surface: &str) -> Vec<String> {
+    let mut chunks: Vec<String> = Vec::new();
+    for token in pretokenize(surface, &PreTokenizerConfig::default()) {
+        let text = &surface[token.start..token.end];
+        let hiragana_only = !text.is_empty()
+            && text
+                .chars()
+                .all(|ch| classify_char(ch) == ScriptClass::Hiragana);
+        let can_attach = chunks.last().is_some_and(|previous| {
+            !previous
+                .chars()
+                .next_back()
+                .is_some_and(|ch| matches!(ch, '、' | '。' | '！' | '？' | ',' | '.'))
+        });
+        if hiragana_only && can_attach {
+            chunks
+                .last_mut()
+                .expect("can_attach implies a previous chunk")
+                .push_str(text);
+        } else {
+            chunks.push(text.to_owned());
+        }
+    }
+    chunks
+}
+
+fn trailing_kana_anchor(chunk: &str) -> String {
+    let suffix: String = chunk
+        .chars()
+        .rev()
+        .take_while(|&ch| {
+            matches!(
+                classify_char(ch),
+                ScriptClass::Hiragana | ScriptClass::Katakana | ScriptClass::ProlongedMark
+            )
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    kata_to_hira(&suffix)
+}
+
+fn align_chunk_ranges(
+    lexicon: &dyn Lexicon,
+    reading: &str,
+    chunks: &[String],
+) -> Option<Vec<Range<usize>>> {
+    let mut ranges = Vec::with_capacity(chunks.len());
+    let mut failures = HashSet::new();
+    search_chunk_ranges(lexicon, reading, chunks, 0, 0, &mut ranges, &mut failures)
+        .then_some(ranges)
+}
+
+fn search_chunk_ranges(
+    lexicon: &dyn Lexicon,
+    reading: &str,
+    chunks: &[String],
+    index: usize,
+    cursor: usize,
+    ranges: &mut Vec<Range<usize>>,
+    failures: &mut HashSet<(usize, usize)>,
+) -> bool {
+    if index + 1 == chunks.len() {
+        if cursor < reading.len() && reading.is_char_boundary(cursor) {
+            ranges.push(cursor..reading.len());
+            return true;
+        }
+        return false;
+    }
+    if !failures.insert((index, cursor)) {
+        return false;
+    }
+
+    let remaining = chunks.len() - index - 1;
+    for end in candidate_chunk_ends(lexicon, reading, cursor, &chunks[index]) {
+        if reading[end..].chars().count() < remaining {
+            continue;
+        }
+        ranges.push(cursor..end);
+        if search_chunk_ranges(lexicon, reading, chunks, index + 1, end, ranges, failures) {
+            return true;
+        }
+        ranges.pop();
+    }
+    false
+}
+
+fn candidate_chunk_ends(
+    lexicon: &dyn Lexicon,
+    reading: &str,
+    cursor: usize,
+    chunk: &str,
+) -> Vec<usize> {
+    let mut exact_dictionary_ends = HashSet::new();
+    let mut dictionary_prefix_len = 0_usize;
+    lexicon.visit_prefix_matches(&reading[cursor..], &mut |len, entry| {
+        if len == 0 || !reading.is_char_boundary(cursor + len) {
+            return;
+        }
+        if entry.surface == chunk {
+            exact_dictionary_ends.insert(cursor + len);
+        }
+        if !entry.surface.is_empty() && chunk.starts_with(entry.surface) {
+            dictionary_prefix_len = dictionary_prefix_len.max(len);
+        }
+    });
+    let anchor = trailing_kana_anchor(chunk);
+
+    let mut ends = Vec::new();
+    for (offset, ch) in reading[cursor..].char_indices() {
+        let end = cursor + offset + ch.len_utf8();
+        let piece = &reading[cursor..end];
+        let dictionary_exact = exact_dictionary_ends.contains(&end);
+        let kana_anchor =
+            !anchor.is_empty() && piece.ends_with(&anchor) && end - cursor >= dictionary_prefix_len;
+        if dictionary_exact || kana_anchor {
+            ends.push(end);
+        }
+    }
+    ends
 }

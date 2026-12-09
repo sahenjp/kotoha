@@ -350,6 +350,31 @@ impl LiveSession {
         true
     }
 
+    /// Replaces the lattice segmentation with independently editable segments
+    /// produced from a neural surface. Unlike a whole-sentence preview, the
+    /// aligned surface becomes the native segment text, so segment movement,
+    /// resizing, and per-segment candidates keep operating on the AI output.
+    pub fn apply_aligned_neural_segments(
+        &mut self,
+        revision: u64,
+        segments: Vec<SegmentCandidates>,
+    ) -> bool {
+        if revision != self.revision || self.mode == SessionMode::Direct || segments.is_empty() {
+            return false;
+        }
+        let active_was_draft = self.active_surface() == self.draft;
+        self.segments = segments
+            .into_iter()
+            .map(|group| Choice { group, selected: 0 })
+            .collect();
+        self.focus = self.focus.min(self.segments.len().saturating_sub(1));
+        self.neural_surface = None;
+        if active_was_draft {
+            self.draft = self.active_surface();
+        }
+        true
+    }
+
     fn edit(&mut self, lexicon: &dyn Lexicon) {
         self.mode = if self.input.is_empty() {
             SessionMode::Direct

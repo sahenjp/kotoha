@@ -1,6 +1,7 @@
 use kotoha_core::{
     ConvertOptions, DynamicEntry, EntryRef, HistoryBoosts, Lattice, LatticePath, Lexicon,
-    LiveSession, MemoryLexicon, SessionMode, SessionView, segment_candidates, segment_path,
+    LiveSession, MemoryLexicon, SessionMode, SessionView, align_surface_segments,
+    segment_candidates, segment_path,
 };
 use std::collections::HashMap;
 
@@ -385,6 +386,126 @@ fn bunsetsu_candidates_use_context_and_include_deduplicated_script_variants() {
     assert!(rain[3..5].contains(&"亜め".to_owned()));
     assert!(rain[3..5].contains(&"あ目".to_owned()));
     assert_eq!(rain[5..], ["あめ", "アメ"]);
+}
+
+fn natural_bunsetsu_dictionary() -> MemoryLexicon {
+    let mut lexicon = MemoryLexicon::new();
+    for (reading, surface, id) in [
+        ("きょうは", "今日は", 1),
+        ("いい", "いい", 2),
+        ("てんき", "天気", 3),
+        ("ですね", "ですね", 4),
+        ("あたらしい", "新しい", 1),
+        ("きーぼーど", "キーボード", 5),
+        ("を", "を", 2),
+        ("かったので", "買ったので", 3),
+    ] {
+        lexicon.insert(reading, surface, id, id, 0);
+    }
+    lexicon.set_segment_boundary(1, 2, true);
+    lexicon
+}
+
+#[test]
+fn kototok_splits_content_heads_without_detaching_hiragana_tails() {
+    let lexicon = natural_bunsetsu_dictionary();
+
+    let reading = "きょうはいいてんきですね";
+    let path = Lattice
+        .convert_nbest(&lexicon, reading, 1, ConvertOptions::default())
+        .remove(0);
+    assert_eq!(
+        segment_path(&lexicon, reading, &path, &[])
+            .iter()
+            .map(|segment| segment.surface.as_str())
+            .collect::<Vec<_>>(),
+        ["今日は", "いい", "天気ですね"]
+    );
+
+    let reading = "あたらしいきーぼーどをかったので";
+    let path = Lattice
+        .convert_nbest(&lexicon, reading, 1, ConvertOptions::default())
+        .remove(0);
+    assert_eq!(
+        segment_path(&lexicon, reading, &path, &[])
+            .iter()
+            .map(|segment| segment.surface.as_str())
+            .collect::<Vec<_>>(),
+        ["新しい", "キーボードを", "買ったので"]
+    );
+}
+
+#[test]
+fn align_surface_segments_uses_exact_lattice_match_when_available() {
+    let lexicon = natural_bunsetsu_dictionary();
+    let reading = "あたらしいきーぼーどをかったので";
+    let aligned = align_surface_segments(
+        &lexicon,
+        reading,
+        "新しいキーボードを買ったので",
+        ConvertOptions::default(),
+        |_| None,
+    )
+    .expect("exact surface aligns");
+    assert_eq!(
+        aligned
+            .iter()
+            .map(|group| group.segment.surface.as_str())
+            .collect::<Vec<_>>(),
+        ["新しい", "キーボードを", "買ったので"]
+    );
+    assert!(aligned.iter().all(|group| group.candidates.len() > 1));
+}
+
+#[test]
+fn align_surface_segments_aligns_oov_chunks_with_kana_anchors() {
+    let lexicon = MemoryLexicon::new();
+    let reading = "あたらしいきーぼーどをかったのだ";
+    let aligned = align_surface_segments(
+        &lexicon,
+        reading,
+        "新しいキーボードを買ったのだ",
+        ConvertOptions::default(),
+        |_| None,
+    )
+    .expect("kana anchors align OOV chunks");
+    assert_eq!(
+        aligned
+            .iter()
+            .map(|group| (
+                group.segment.reading.as_str(),
+                group.segment.surface.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("あたらしい", "新しい"),
+            ("きーぼーどを", "キーボードを"),
+            ("かったのだ", "買ったのだ"),
+        ]
+    );
+    assert!(
+        aligned
+            .iter()
+            .all(|group| group.candidates[0] == group.segment.surface)
+    );
+}
+
+#[test]
+fn align_surface_segments_rejects_unalignable_acronyms() {
+    let lexicon = MemoryLexicon::new();
+    assert!(
+        align_surface_segments(
+            &lexicon,
+            "えーあいつーる",
+            "AIツール",
+            ConvertOptions::default(),
+            |_| None,
+        )
+        .is_none()
+    );
+    assert!(
+        align_surface_segments(&lexicon, "", "AI", ConvertOptions::default(), |_| None).is_none()
+    );
 }
 
 #[test]

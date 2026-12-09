@@ -11,7 +11,9 @@ pub use romaji::{
     EnglishDetector, hira_to_kata, kata_to_hira, romaji_to_hiragana, to_fullwidth, to_halfwidth,
 };
 
-pub use segmenter::{Segment, SegmentCandidates, segment_candidates, segment_path};
+pub use segmenter::{
+    Segment, SegmentCandidates, align_surface_segments, segment_candidates, segment_path,
+};
 
 use kotoha_dict::InMemoryDictionary;
 use serde::{Deserialize, Serialize};
