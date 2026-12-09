@@ -2,8 +2,12 @@
 
 mod config;
 
-use std::ffi::{CStr, CString, c_char, c_int, c_long};
+#[cfg(unix)]
+use std::ffi::c_long;
+use std::ffi::{CStr, CString, c_char, c_int};
+#[cfg(feature = "neural")]
 use std::fs::File;
+#[cfg(feature = "neural")]
 use std::io::Read;
 use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -11,29 +15,50 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use kotoha_config::{CompositionStyle, KotohaConfig};
+#[cfg(feature = "neural")]
+use kotoha_context::domain_dynamic_entries;
 use kotoha_context::{
-    AppDomain, ContextManager, ContextSnapshot, WlPasteProvider, domain_dynamic_entries,
+    AppDomain, ContextManager, ContextSnapshot, HistoryDb, SystemClipboardProvider,
 };
 use kotoha_core::{
     CommitResult, ConvertOptions, DynamicEntry, HistoryBoosts, Lattice, Lexicon, LiveSession,
     SessionMode, SessionView, align_surface_segments, hira_to_kata, kata_to_hira,
-    romaji_to_hiragana, to_fullwidth, to_halfwidth,
+    romaji_to_hiragana_with_options, to_fullwidth, to_halfwidth,
 };
 use kotoha_dict::{CompiledDict, DictError};
+#[cfg(feature = "neural")]
 use kotoha_neural::{
     LlamaEngine, LlamaEngineConfig, PromptFormat, PromptInput, SpeculativeConverter,
 };
+
+#[cfg(not(feature = "neural"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PromptFormat {
+    #[default]
+    ZenzV3,
+    KotohaZenz,
+    KotohaV1,
+}
+
+#[cfg(not(feature = "neural"))]
+#[derive(Debug)]
+struct LlamaEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use config::{CompositionStyle, KotohaConfig};
+use config::{
+    config_file_mtime, resolve_prompt_format, romaji_options_from_config,
+    session_options_from_config,
+};
 
 /// Verifier rounds per explicit conversion.
+#[cfg(feature = "neural")]
 const NEURAL_MAX_ROUNDS: usize = 3;
 /// Minimum spacing between opt-in clipboard reads; the addon calls
-/// `set_context` on every key event and `wl-paste` must not run per keystroke.
+/// `set_context` on every key event and clipboard helpers must not run per keystroke.
 const CLIPBOARD_INGEST_INTERVAL: Duration = Duration::from_secs(2);
 
 static LOGGED_CONTEXT_FAILURE: AtomicBool = AtomicBool::new(false);
@@ -43,14 +68,16 @@ pub struct KotohaEngine {
     history_path: Option<PathBuf>,
     neural: Option<Arc<Mutex<LlamaEngine>>>,
     prompt_format: PromptFormat,
-    clipboard_enabled: bool,
-    composition_style: CompositionStyle,
+    config: KotohaConfig,
+    watch_config: bool,
 }
 
 pub struct KotohaSession {
     dict: Arc<CompiledDict>,
+    #[cfg_attr(not(feature = "neural"), allow(dead_code))]
     neural: Option<Arc<Mutex<LlamaEngine>>>,
     context: Option<ContextManager>,
+    persistent_history_path: Option<PathBuf>,
     live: LiveSession,
     app_program: String,
     surrounding_left: String,
@@ -60,6 +87,10 @@ pub struct KotohaSession {
     initial_selection_surface: Option<String>,
     selection_manual_choice: bool,
     composition_style: CompositionStyle,
+    config: KotohaConfig,
+    config_path: Option<PathBuf>,
+    config_mtime: Option<SystemTime>,
+    last_config_check: Instant,
     cached_neural: Option<(String, String)>,
     whole_candidates: Vec<String>,
     selected_prediction_reading: Option<String>,
@@ -86,6 +117,18 @@ struct NeuralRequest {
     context: String,
     app_domain: String,
     rag: String,
+    #[serde(default = "default_true")]
+    enable_datetime_candidates: bool,
+    #[serde(default = "default_neural_context_chars")]
+    neural_max_context_chars: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_neural_context_chars() -> usize {
+    KotohaConfig::default().neural_max_context_chars
 }
 
 fn neural_app_domain(format: PromptFormat, domain: AppDomain) -> &'static str {
@@ -116,6 +159,7 @@ impl NeuralRequest {
 }
 
 #[derive(Debug, Serialize)]
+#[cfg(feature = "neural")]
 struct NeuralResult<'a> {
     revision: u64,
     surface: &'a str,
@@ -168,8 +212,8 @@ impl KotohaEngine {
             history_path,
             neural,
             prompt_format: PromptFormat::default(),
-            clipboard_enabled: false,
-            composition_style: CompositionStyle::default(),
+            config: KotohaConfig::default(),
+            watch_config: false,
         })
     }
 
@@ -181,24 +225,44 @@ impl KotohaEngine {
         neural: Option<Arc<Mutex<LlamaEngine>>>,
     ) -> Result<Self, DictError> {
         let mut engine = Self::open(path, config.history_path(env_lookup), neural)?;
-        engine.prompt_format = config.prompt_format.resolve(config.model_path.as_deref());
-        engine.clipboard_enabled = config.enable_clipboard_rag;
-        engine.composition_style = config.composition_style;
+        engine.prompt_format =
+            resolve_prompt_format(config.prompt_format, config.model_path.as_deref());
+        engine.watch_config = true;
+        engine.config = config.clone();
         Ok(engine)
     }
 }
 
 impl KotohaSession {
     fn new(engine: &KotohaEngine) -> Self {
-        let mut context = open_context(engine.history_path.as_deref());
+        let config_path = engine
+            .watch_config
+            .then(kotoha_config::config_path)
+            .flatten();
+        let config_mtime = config_path.as_deref().and_then(config_file_mtime);
+        let config = if engine.watch_config
+            && let Some(path) = config_path.as_deref()
+        {
+            KotohaConfig::load_from_path(path)
+        } else {
+            engine.config.clone()
+        };
+        let mut context = open_context(
+            config
+                .enable_history
+                .then_some(engine.history_path.as_deref())
+                .flatten(),
+        );
         if let Some(context) = context.as_mut() {
-            context.set_clipboard_enabled(engine.clipboard_enabled);
+            context.set_clipboard_enabled(config.enable_clipboard_rag);
+            context.set_history_enabled(config.enable_history);
         }
         Self {
             dict: Arc::clone(&engine.dict),
             neural: engine.neural.clone(),
             context,
-            live: LiveSession::new(),
+            persistent_history_path: engine.history_path.clone(),
+            live: LiveSession::with_options(session_options_from_config(&config)),
             app_program: String::new(),
             surrounding_left: String::new(),
             is_password: false,
@@ -206,7 +270,11 @@ impl KotohaSession {
             neural_presentation: None,
             initial_selection_surface: None,
             selection_manual_choice: false,
-            composition_style: engine.composition_style,
+            composition_style: config.composition_style,
+            config,
+            config_path,
+            config_mtime,
+            last_config_check: Instant::now(),
             cached_neural: None,
             whole_candidates: Vec::new(),
             selected_prediction_reading: None,
@@ -219,8 +287,63 @@ impl KotohaSession {
         }
     }
 
+    fn apply_runtime_config(&mut self, config: KotohaConfig) {
+        let history_transition = self.config.enable_history != config.enable_history;
+        self.live.set_options(session_options_from_config(&config));
+        self.composition_style = config.composition_style;
+        if let Some(context) = self.context.as_mut() {
+            if history_transition {
+                let replacement = if config.enable_history {
+                    self.persistent_history_path
+                        .as_deref()
+                        .and_then(|path| {
+                            if let Some(parent) = path
+                                .parent()
+                                .filter(|parent| !parent.as_os_str().is_empty())
+                            {
+                                std::fs::create_dir_all(parent).ok()?;
+                            }
+                            HistoryDb::open(path).ok()
+                        })
+                        .or_else(|| HistoryDb::open_in_memory().ok())
+                } else {
+                    HistoryDb::open_in_memory().ok()
+                };
+                if let Some(replacement) = replacement {
+                    *context.history_mut() = replacement;
+                }
+            }
+            context.set_clipboard_enabled(config.enable_clipboard_rag);
+            context.set_history_enabled(config.enable_history);
+        }
+        self.config = config;
+    }
+
+    fn reload_config(&mut self) -> bool {
+        let Some(path) = self.config_path.clone() else {
+            return false;
+        };
+        let mtime = config_file_mtime(&path);
+        if mtime == self.config_mtime {
+            return false;
+        }
+        self.config_mtime = mtime;
+        self.apply_runtime_config(KotohaConfig::load_from_path(&path));
+        true
+    }
+
+    /// Throttled config-file watcher. The 500 ms ceiling keeps one stat call
+    /// far below per-keystroke noise while making UX edits feel immediate.
+    fn maybe_reload_config(&mut self) {
+        if self.last_config_check.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_config_check = Instant::now();
+        self.reload_config();
+    }
+
     fn reset_live(&mut self) {
-        self.live = LiveSession::new();
+        self.live = LiveSession::with_options(self.live.options());
         self.script_override = None;
         self.neural_presentation = None;
         self.initial_selection_surface = None;
@@ -236,14 +359,19 @@ impl KotohaSession {
     /// raw keystrokes are replayed into a fresh session, which re-derives the
     /// live segments without an active selection.
     fn revert_selection(&mut self) {
+        let options = self.live.options();
         let raw = std::mem::take(&mut self.live).view().raw_ascii;
         if raw.is_empty() {
             self.reset_live();
             return;
         }
         let snapshot = self.last_snapshot.clone().unwrap_or_default();
-        let lexicon = ContextLexicon::new(self.dict.as_ref(), &snapshot);
-        let mut live = LiveSession::new();
+        let lexicon = ContextLexicon::new_with_datetime(
+            self.dict.as_ref(),
+            &snapshot,
+            self.config.enable_datetime_candidates,
+        );
+        let mut live = LiveSession::with_options(options);
         for character in raw.chars() {
             if character.is_ascii() {
                 live.push_ascii(character, &lexicon);
@@ -307,7 +435,10 @@ impl KotohaSession {
         if !view.pending_romaji.is_empty() || !extra.is_empty() {
             let mut romaji = view.pending_romaji;
             romaji.push_str(extra);
-            reading.push_str(&romaji_to_hiragana(&romaji));
+            reading.push_str(&romaji_to_hiragana_with_options(
+                &romaji,
+                romaji_options_from_config(&self.config),
+            ));
         }
         reading
     }
@@ -340,7 +471,11 @@ impl KotohaSession {
         self.selected_prediction_reading = None;
         let snapshot = Arc::new(self.snapshot_for(reading));
         let dict = Arc::clone(&self.dict);
-        let lexicon = ContextLexicon::new(dict.as_ref(), &snapshot);
+        let lexicon = ContextLexicon::new_with_datetime(
+            dict.as_ref(),
+            &snapshot,
+            self.config.enable_datetime_candidates,
+        );
         operation(&mut self.live, &lexicon);
         self.last_snapshot = Some(Arc::clone(&snapshot));
         self.refresh_whole_candidates();
@@ -359,7 +494,11 @@ impl KotohaSession {
                 &default_snapshot
             }
         };
-        let lexicon = ContextLexicon::new(self.dict.as_ref(), snapshot);
+        let lexicon = ContextLexicon::new_with_datetime(
+            self.dict.as_ref(),
+            snapshot,
+            self.config.enable_datetime_candidates,
+        );
         let mut candidates = Vec::new();
         for path in Lattice::new().convert_nbest(&lexicon, reading, 8, ConvertOptions::default()) {
             push_unique(&mut candidates, path.surface);
@@ -385,6 +524,7 @@ impl KotohaSession {
     /// loaded and the focus is not sensitive. This is the synchronous path used
     /// by [`kotoha_session_convert`]; the Fcitx5 addon uses the async split
     /// instead so a keystroke never waits for llama.cpp.
+    #[cfg(feature = "neural")]
     fn apply_neural(&mut self, snapshot: &ContextSnapshot) {
         let Some(neural) = self.neural.clone() else {
             return;
@@ -397,7 +537,11 @@ impl KotohaSession {
             return;
         }
         let dict = Arc::clone(&self.dict);
-        let lexicon = ContextLexicon::new(dict.as_ref(), snapshot);
+        let lexicon = ContextLexicon::new_with_datetime(
+            dict.as_ref(),
+            snapshot,
+            self.config.enable_datetime_candidates,
+        );
         let mut guard = match neural.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -408,7 +552,8 @@ impl KotohaSession {
             }
         };
         let mut converter = SpeculativeConverter::new(&mut guard, &lexicon, self.prompt_format)
-            .with_max_rounds(NEURAL_MAX_ROUNDS);
+            .with_max_rounds(NEURAL_MAX_ROUNDS)
+            .with_max_context_chars(self.config.neural_max_context_chars);
         let conversion = if self.prompt_format == PromptFormat::KotohaZenz {
             let rag = NeuralRequest::format_rag(snapshot, self.prompt_format);
             let input = PromptInput::new(&view.reading, &snapshot.left_context).with_metadata(
@@ -447,6 +592,9 @@ impl KotohaSession {
         }
     }
 
+    #[cfg(not(feature = "neural"))]
+    fn apply_neural(&mut self, _snapshot: &ContextSnapshot) {}
+
     /// Adopts a neural surface. Exact-reading surfaces that can be aligned are
     /// installed as native bunsetsu segments; unalignable surfaces keep the
     /// whole-sentence neural presentation fallback.
@@ -471,7 +619,11 @@ impl KotohaSession {
                         &default_snapshot
                     }
                 };
-                let lexicon = ContextLexicon::new(self.dict.as_ref(), snapshot);
+                let lexicon = ContextLexicon::new_with_datetime(
+                    self.dict.as_ref(),
+                    snapshot,
+                    self.config.enable_datetime_candidates,
+                );
                 align_surface_segments(
                     &lexicon,
                     &view.reading,
@@ -645,7 +797,7 @@ impl KotohaSession {
             .unwrap_or_else(|| reading.clone());
         let mut suggestions = vec![(exact, reading.clone())];
 
-        if reading.chars().count() >= 2 {
+        if self.config.enable_predictions && reading.chars().count() >= 2 {
             let mut predictive = Vec::new();
             if let Some(context) = self.context.as_ref() {
                 for prediction in context.predict_prefix(&reading, 4) {
@@ -664,18 +816,20 @@ impl KotohaSession {
                     continue;
                 }
                 suggestions.push((surface, full_reading));
-                if suggestions.len() >= 5 {
+                if suggestions.len() >= self.config.max_candidates.min(5) {
                     break;
                 }
             }
         }
-        if let Some((year, month, day, hour, minute)) = local_date_time(0) {
+        if self.config.enable_datetime_candidates
+            && let Some((year, month, day, hour, minute)) = local_date_time(0)
+        {
             for surface in date_time_candidates_for(&reading, year, month, day, hour, minute) {
                 if suggestions.iter().any(|(existing, _)| existing == &surface) {
                     continue;
                 }
                 suggestions.push((surface, reading.clone()));
-                if suggestions.len() >= 9 {
+                if suggestions.len() >= self.config.max_candidates {
                     break;
                 }
             }
@@ -685,11 +839,11 @@ impl KotohaSession {
                 continue;
             }
             suggestions.push((surface.clone(), reading.clone()));
-            if suggestions.len() >= 9 {
+            if suggestions.len() >= self.config.max_candidates {
                 break;
             }
         }
-        suggestions.truncate(9);
+        suggestions.truncate(self.config.max_candidates);
         suggestions
     }
 
@@ -816,7 +970,44 @@ fn local_date_time(offset_seconds: i64) -> Option<(i32, u32, u32, u32, u32)> {
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[repr(C)]
+struct CTm {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+}
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn time(timep: *mut i64) -> i64;
+    fn localtime_s(result: *mut CTm, timep: *const i64) -> c_int;
+}
+
+#[cfg(windows)]
+fn local_date_time(offset_seconds: i64) -> Option<(i32, u32, u32, u32, u32)> {
+    let now = unsafe { time(ptr::null_mut()) }.checked_add(offset_seconds)?;
+    let mut tm = MaybeUninit::<CTm>::zeroed();
+    if unsafe { localtime_s(tm.as_mut_ptr(), &now) } != 0 {
+        return None;
+    }
+    let tm = unsafe { tm.assume_init() };
+    Some((
+        tm.tm_year + 1900,
+        u32::try_from(tm.tm_mon + 1).ok()?,
+        u32::try_from(tm.tm_mday).ok()?,
+        u32::try_from(tm.tm_hour).ok()?,
+        u32::try_from(tm.tm_min).ok()?,
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn local_date_time(_offset_seconds: i64) -> Option<(i32, u32, u32, u32, u32)> {
     None
 }
@@ -942,11 +1133,19 @@ struct ContextLexicon<'a> {
 }
 
 impl<'a> ContextLexicon<'a> {
-    fn new(dict: &'a CompiledDict, snapshot: &'a ContextSnapshot) -> Self {
+    fn new_with_datetime(
+        dict: &'a CompiledDict,
+        snapshot: &'a ContextSnapshot,
+        enable_datetime_candidates: bool,
+    ) -> Self {
         Self {
             dict,
             snapshot,
-            date_entries: date_time_dynamic_entries(),
+            date_entries: if enable_datetime_candidates {
+                date_time_dynamic_entries()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -1086,6 +1285,7 @@ fn open_context(history_path: Option<&Path>) -> Option<ContextManager> {
     ContextManager::in_memory().ok()
 }
 
+#[cfg(feature = "neural")]
 fn looks_like_gguf(path: &Path) -> bool {
     let mut magic = [0_u8; 4];
     match File::open(path) {
@@ -1096,6 +1296,7 @@ fn looks_like_gguf(path: &Path) -> bool {
 
 /// Loads the optional neural rescorer. Any failure is logged and degrades to
 /// pure Rust-Mozc conversion.
+#[cfg(feature = "neural")]
 fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<LlamaEngine>>> {
     if !config.enable_neural {
         return None;
@@ -1128,6 +1329,11 @@ fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<LlamaEngine>>> {
             None
         }
     }
+}
+
+#[cfg(not(feature = "neural"))]
+fn load_neural(_config: &KotohaConfig) -> Option<Arc<Mutex<LlamaEngine>>> {
+    None
 }
 
 fn push_unique(candidates: &mut Vec<String>, candidate: String) {
@@ -1418,6 +1624,16 @@ fn view_json(session: &KotohaSession, passthrough: bool) -> serde_json::Result<S
             "candidate_index".to_owned(),
             candidate_index.map_or(Value::Null, |index| Value::from(index as u64)),
         );
+        object.insert(
+            "runtime_prefs".to_owned(),
+            serde_json::json!({
+                "auto_commit_on_candidate_pick": session.config.auto_commit_on_candidate_pick,
+                "auto_commit_on_sentence_end": session.config.auto_commit_on_sentence_end,
+                "auto_commit_on_focus_out": session.config.auto_commit_on_focus_out,
+                "shift_space_fullwidth": session.config.shift_space_fullwidth,
+                "max_candidates": session.config.max_candidates,
+            }),
+        );
     }
     serde_json::to_string(&value)
 }
@@ -1470,6 +1686,7 @@ fn session_view_response(
         return ptr::null_mut();
     }
     let session = unsafe { &mut *session_ptr };
+    session.maybe_reload_config();
     operation(session);
     string_or_null(view_json(session, false))
 }
@@ -1535,6 +1752,35 @@ pub extern "C" fn kotoha_default_dict_path() -> *mut c_char {
     })
 }
 
+/// Resolved live configuration location for frontends and settings UIs.
+#[unsafe(no_mangle)]
+pub extern "C" fn kotoha_default_config_path() -> *mut c_char {
+    guard_ptr(|| {
+        let Some(path) = kotoha_config::config_path() else {
+            return ptr::null_mut();
+        };
+        CString::new(path.to_string_lossy().as_bytes())
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    })
+}
+
+/// Forces a configuration reload and returns the updated session view JSON.
+/// Mutating session calls also perform this check automatically at most once
+/// every 500 ms.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_session_reload_config(session: *mut KotohaSession) -> *mut c_char {
+    guard_ptr(|| {
+        if session.is_null() {
+            return ptr::null_mut();
+        }
+        let session = unsafe { &mut *session };
+        session.last_config_check = Instant::now();
+        session.reload_config();
+        string_or_null(view_json(session, false))
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kotoha_engine_free(engine: *mut KotohaEngine) {
     guard_unit(|| {
@@ -1576,6 +1822,7 @@ pub unsafe extern "C" fn kotoha_session_set_context(
             return;
         }
         let session = unsafe { &mut *session };
+        session.maybe_reload_config();
         session.app_program = c_string_lossy(app_program);
         session.surrounding_left = c_string_lossy(surrounding_left);
         session.is_password = is_password;
@@ -1586,7 +1833,7 @@ pub unsafe extern "C" fn kotoha_session_set_context(
         if let Some(context) = session.context.as_mut() {
             context.set_focus(&program, None, Some(&session.surrounding_left), is_password);
             if clipboard_due && context.clipboard().enabled() && !context.is_sensitive() {
-                context.ingest_clipboard(&WlPasteProvider, &program);
+                context.ingest_clipboard(&SystemClipboardProvider, &program);
                 session.last_clipboard_ingest = Some(Instant::now());
             }
         }
@@ -1945,6 +2192,7 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
             return ptr::null_mut();
         }
         let session = unsafe { &mut *session };
+        session.maybe_reload_config();
         session.pending_request_id = None;
         let prediction_reading = session.selected_prediction_reading.take();
         let view = session.decorated_view();
@@ -1962,7 +2210,10 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
         session.selection_manual_choice = false;
 
         let mut text = active;
-        text.push_str(&romaji_to_hiragana(&pending));
+        text.push_str(&romaji_to_hiragana_with_options(
+            &pending,
+            romaji_options_from_config(&session.config),
+        ));
         let was_corrected = if view.mode == SessionMode::LiveComposing {
             false
         } else if view.mode == SessionMode::Selecting && !scripted {
@@ -2024,6 +2275,7 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
             return ptr::null_mut();
         }
         let session = unsafe { &mut *session };
+        session.maybe_reload_config();
         if !session.neural_available || session.is_passthrough_focus() {
             return ptr::null_mut();
         }
@@ -2059,6 +2311,8 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
             rag: snapshot
                 .map(|snapshot| NeuralRequest::format_rag(snapshot, session.prompt_format))
                 .unwrap_or_default(),
+            enable_datetime_candidates: session.config.enable_datetime_candidates,
+            neural_max_context_chars: session.config.neural_max_context_chars,
         };
         session.next_request_id = next_id;
         session.pending_request_id = Some(id);
@@ -2072,6 +2326,16 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
 /// **Thread-safe**: it borrows the engine only, never a `KotohaSession`, so the
 /// frontend may call it from a worker thread. Concurrent calls serialize on the
 /// engine's model mutex.
+#[cfg(not(feature = "neural"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kotoha_engine_infer_neural(
+    _engine: *const KotohaEngine,
+    _request_json: *const c_char,
+) -> *mut c_char {
+    ptr::null_mut()
+}
+
+#[cfg(feature = "neural")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kotoha_engine_infer_neural(
     engine: *const KotohaEngine,
@@ -2104,13 +2368,18 @@ pub unsafe extern "C" fn kotoha_engine_infer_neural(
             dynamic_entries: domain_dynamic_entries(domain),
             ..ContextSnapshot::default()
         };
-        let lexicon = ContextLexicon::new(engine.dict.as_ref(), &snapshot);
+        let lexicon = ContextLexicon::new_with_datetime(
+            engine.dict.as_ref(),
+            &snapshot,
+            request.enable_datetime_candidates,
+        );
         let mut guard = match neural.lock() {
             Ok(guard) => guard,
             Err(_) => return ptr::null_mut(),
         };
         let mut converter = SpeculativeConverter::new(&mut guard, &lexicon, engine.prompt_format)
-            .with_max_rounds(NEURAL_MAX_ROUNDS);
+            .with_max_rounds(NEURAL_MAX_ROUNDS)
+            .with_max_context_chars(request.neural_max_context_chars);
         let input = PromptInput::new(&request.reading, &request.context)
             .with_metadata(&request.app_domain, &request.rag);
         let lattice_draft = Lattice::new()
@@ -2157,6 +2426,7 @@ pub unsafe extern "C" fn kotoha_session_apply_neural(
             return ptr::null_mut();
         }
         let session = unsafe { &mut *session };
+        session.maybe_reload_config();
         if session.pending_request_id != Some(revision) {
             return ptr::null_mut();
         }
@@ -2185,7 +2455,7 @@ pub unsafe extern "C" fn kotoha_string_free(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use config::{HISTORY_DB_ENV, IN_MEMORY_HISTORY};
+    use kotoha_config::{HISTORY_DB_ENV, IN_MEMORY_HISTORY};
     use kotoha_context::{AppDomain, HistoryDb};
     use kotoha_dict::{InputEntry, compile_from_entries};
     use serde_json::Value;
@@ -2243,7 +2513,7 @@ mod tests {
         style: CompositionStyle,
     ) -> *mut KotohaEngine {
         let mut engine = KotohaEngine::open(path, history_path, None).expect("engine opens");
-        engine.composition_style = style;
+        engine.config.composition_style = style;
         Box::into_raw(Box::new(engine))
     }
 
@@ -3111,7 +3381,7 @@ mod tests {
                 .collect(),
             ..ContextSnapshot::default()
         };
-        let lexicon = ContextLexicon::new(&dict, &snapshot);
+        let lexicon = ContextLexicon::new_with_datetime(&dict, &snapshot, true);
 
         let mut kyou_costs = Vec::new();
         lexicon.for_each_prefix_match("きょう", |len, entry| {
@@ -3682,6 +3952,136 @@ mod tests {
             kotoha_engine_free(engine);
         }
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn history_toggle_controls_database_creation_and_live_reopening() {
+        let path = fixture_path();
+        let history_root = temp_path("history-toggle-dir", "d");
+        let history_file = history_root.join("nested").join("history.db");
+        let _ = fs::remove_dir_all(&history_root);
+        let mut engine_value =
+            KotohaEngine::open(&path, Some(history_file.clone()), None).expect("engine opens");
+        engine_value.config.enable_history = false;
+        let engine = Box::into_raw(Box::new(engine_value));
+        let session = session_for(engine);
+        set_app(session, "test-app");
+
+        unsafe { type_text(session, "kyou") };
+        unsafe { kotoha_session_commit(session) };
+        assert!(
+            !history_file.exists(),
+            "disabled history must not create a database file"
+        );
+
+        unsafe {
+            (*session).apply_runtime_config(KotohaConfig {
+                enable_history: true,
+                ..KotohaConfig::default()
+            });
+        }
+        unsafe { type_text(session, "kyou") };
+        unsafe { kotoha_session_commit(session) };
+        assert!(
+            history_file.exists(),
+            "re-enabled history opens the persistent database lazily"
+        );
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_dir_all(history_root);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn automatic_config_reload_updates_runtime_prefs_and_romaji_options() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        set_app(session, "test-app");
+        let config_file = temp_path("live-config", "json");
+        fs::write(
+            &config_file,
+            r#"{
+                "romaji_numeric_punctuation": false,
+                "auto_commit_on_focus_out": false,
+                "max_candidates": 4
+            }"#,
+        )
+        .expect("config fixture writes");
+
+        {
+            let session_mut = unsafe { &mut *session };
+            session_mut.config_path = Some(config_file.clone());
+            session_mut.config_mtime = None;
+            session_mut.last_config_check = Instant::now()
+                .checked_sub(Duration::from_millis(600))
+                .unwrap();
+            session_mut.maybe_reload_config();
+            assert_eq!(session_mut.config.max_candidates, 4);
+            assert!(!session_mut.config.auto_commit_on_focus_out);
+            assert!(!session_mut.config.romaji_numeric_punctuation);
+        }
+
+        let view = unsafe { type_text(session, "3.14") };
+        assert_eq!(view["reading"], "3。14");
+        assert_eq!(view["runtime_prefs"]["max_candidates"], 4);
+        assert_eq!(view["runtime_prefs"]["auto_commit_on_focus_out"], false);
+
+        let _ = fs::remove_file(config_file);
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn prediction_datetime_and_candidate_limit_settings_shape_live_suggestions() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        set_app(session, "test-app");
+        unsafe {
+            (*session).apply_runtime_config(KotohaConfig {
+                enable_predictions: false,
+                enable_datetime_candidates: false,
+                max_candidates: 3,
+                ..KotohaConfig::default()
+            });
+        }
+
+        let view = unsafe { type_text(session, "kyou") };
+        let candidates = view["candidates"].as_array().expect("candidates");
+        assert!(candidates.len() <= 3);
+        assert!(!candidates.iter().any(|candidate| {
+            candidate
+                .as_str()
+                .is_some_and(|surface| surface.contains('/'))
+        }));
+
+        unsafe {
+            kotoha_session_reset(session);
+            (*session).apply_runtime_config(KotohaConfig {
+                enable_predictions: true,
+                enable_datetime_candidates: true,
+                max_candidates: 9,
+                ..KotohaConfig::default()
+            });
+        }
+        let view = unsafe { type_text(session, "kyou") };
+        let candidates = view["candidates"].as_array().expect("candidates");
+        assert!(candidates.iter().any(|candidate| {
+            candidate
+                .as_str()
+                .is_some_and(|surface| surface.contains('/'))
+        }));
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
     }
 
     #[test]

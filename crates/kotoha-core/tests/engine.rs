@@ -1,6 +1,6 @@
 use kotoha_core::{
     ConvertOptions, DynamicEntry, EntryRef, HistoryBoosts, Lattice, LatticePath, Lexicon,
-    LiveSession, MemoryLexicon, SessionMode, SessionView, align_surface_segments,
+    LiveSession, MemoryLexicon, SessionMode, SessionOptions, SessionView, align_surface_segments,
     segment_candidates, segment_path,
 };
 use std::collections::HashMap;
@@ -436,6 +436,37 @@ fn kototok_splits_content_heads_without_detaching_hiragana_tails() {
 }
 
 #[test]
+fn session_option_disables_kototok_inferred_boundaries() {
+    let lexicon = natural_bunsetsu_dictionary();
+    let reading = "きょうはいいてんきですね";
+
+    let mut enabled = LiveSession::new();
+    enabled.push_kana(reading, &lexicon);
+    enabled.convert(&lexicon);
+    let enabled_surfaces: Vec<_> = enabled
+        .view()
+        .segments
+        .iter()
+        .map(|segment| segment.surface.clone())
+        .collect();
+    assert_eq!(enabled_surfaces, ["今日は", "いい", "天気ですね"]);
+
+    let mut disabled = LiveSession::with_options(SessionOptions {
+        enable_kototok_segmentation: false,
+        ..SessionOptions::default()
+    });
+    disabled.push_kana(reading, &lexicon);
+    disabled.convert(&lexicon);
+    let disabled_surfaces: Vec<_> = disabled
+        .view()
+        .segments
+        .iter()
+        .map(|segment| segment.surface.clone())
+        .collect();
+    assert_eq!(disabled_surfaces, ["今日は", "いい天気ですね"]);
+}
+
+#[test]
 fn align_surface_segments_uses_exact_lattice_match_when_available() {
     let lexicon = natural_bunsetsu_dictionary();
     let reading = "あたらしいきーぼーどをかったので";
@@ -647,6 +678,38 @@ fn backspace_deletes_pending_romaji_before_committed_kana() {
     assert_eq!(view.pending_romaji, "");
     let view = live.backspace(&lexicon);
     assert_eq!(view.reading, "きょ");
+}
+
+#[test]
+fn hiragana_backspace_option_switches_to_raw_romaji_backspace() {
+    let lexicon = session_dictionary();
+    let mut live = LiveSession::with_options(SessionOptions {
+        hiragana_backspace: false,
+        ..SessionOptions::default()
+    });
+    type_ascii_runs(&mut live, &lexicon, "ka");
+    assert_eq!(live.view().reading, "か");
+
+    let view = live.backspace(&lexicon);
+    assert_eq!(view.reading, "");
+    assert_eq!(view.pending_romaji, "k");
+}
+
+#[test]
+fn raw_backspace_at_mid_preedit_deletes_before_the_cursor() {
+    let lexicon = session_dictionary();
+    let mut live = LiveSession::with_options(SessionOptions {
+        hiragana_backspace: false,
+        ..SessionOptions::default()
+    });
+    type_ascii_runs(&mut live, &lexicon, "rust");
+    assert_eq!(live.view().reading, "rust");
+    live.move_cursor(-1, &lexicon);
+    assert_eq!(live.view().cursor_char, 3);
+
+    let view = live.backspace(&lexicon);
+    assert_eq!(view.reading, "rut");
+    assert_eq!(view.cursor_char, 2);
 }
 
 #[test]

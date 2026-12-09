@@ -10,9 +10,14 @@ unused_dependencies = "allow"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+kotoha-config = { path = "../kotoha-config" }
 kotoha-core = { path = "../kotoha-core" }
 kotoha-dict = { path = "../kotoha-dict" }
 kotoha-context = { path = "../kotoha-context" }
-kotoha-neural = { path = "../kotoha-neural" }
+kotoha-neural = { path = "../kotoha-neural", optional = true }
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+default = ["neural"]
+neural = ["dep:kotoha-neural"]

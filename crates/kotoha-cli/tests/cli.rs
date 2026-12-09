@@ -81,6 +81,63 @@ fn compile_fixture() -> (PathBuf, PathBuf) {
     (root, kdict)
 }
 
+fn config_command(config_path: &Path, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(binary());
+    command
+        .arg("config")
+        .args(args)
+        .env("KOTOHA_CONFIG_PATH", config_path);
+    for key in [
+        "KOTOHA_DICT_PATH",
+        "KOTOHA_MODEL_PATH",
+        "KOTOHA_HISTORY_DB",
+        "KOTOHA_CLIPBOARD_RAG",
+        "KOTOHA_NGL",
+        "KOTOHA_THREADS",
+        "KOTOHA_COMPOSITION_STYLE",
+    ] {
+        command.env_remove(key);
+    }
+    command.output().expect("run config command")
+}
+
+#[test]
+fn config_commands_get_set_and_reset_roundtrip() {
+    let root = test_dir("config");
+    let config_path = root.join("config.json");
+
+    let output = config_command(&config_path, &["path"]);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("utf8").trim(),
+        config_path.to_string_lossy()
+    );
+
+    let output = config_command(&config_path, &["set", "max_candidates", "12"]);
+    assert!(
+        output.status.success(),
+        "set failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&config_path).expect("saved config")).expect("json");
+    assert_eq!(saved["max_candidates"], 12);
+    assert_eq!(saved["composition_style"], "live");
+
+    let output = config_command(&config_path, &["get", "max_candidates"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).expect("utf8").trim(), "12");
+
+    let output = config_command(&config_path, &["set", "max_candidates", "not-a-number"]);
+    assert!(!output.status.success());
+
+    let output = config_command(&config_path, &["reset"]);
+    assert!(output.status.success());
+    let output = config_command(&config_path, &["get", "max_candidates"]);
+    assert_eq!(String::from_utf8(output.stdout).expect("utf8").trim(), "9");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
 #[test]
 fn compile_builds_tiny_synthetic_dictionary() {
     let (root, kdict) = compile_fixture();
@@ -443,6 +500,7 @@ fn convert_use_context_applies_domain_entries_only_inside_the_domain() {
     fs::remove_dir_all(root).expect("cleanup");
 }
 
+#[cfg(feature = "neural")]
 #[test]
 fn convert_rejects_neural_modes_without_a_model() {
     let (root, kdict) = compile_context_fixture();
@@ -515,6 +573,7 @@ fn convert_rejects_invalid_lattice_weight_values() {
     fs::remove_dir_all(root).expect("cleanup");
 }
 
+#[cfg(feature = "neural")]
 #[test]
 fn convert_hybrid_mode_accepts_lattice_weight_on_cpu() {
     let model = std::env::var_os("KOTOHA_TEST_GGUF")

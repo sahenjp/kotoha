@@ -241,10 +241,19 @@ name = "kotoha-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "kotoha-config",
  "kotoha-context",
  "kotoha-core",
  "kotoha-dict",
  "kotoha-neural",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kotoha-config"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
 ]
@@ -284,6 +293,7 @@ dependencies = [
 name = "kotoha-ffi"
 version = "0.1.0"
 dependencies = [
+ "kotoha-config",
  "kotoha-context",
  "kotoha-core",
  "kotoha-dict",

@@ -31,6 +31,7 @@ pub struct SpeculativeConverter<'a> {
     pub lexicon: &'a dyn Lexicon,
     pub prompt_format: PromptFormat,
     pub max_rounds: usize,
+    pub max_context_chars: usize,
 }
 
 impl<'a> SpeculativeConverter<'a> {
@@ -44,11 +45,18 @@ impl<'a> SpeculativeConverter<'a> {
             lexicon,
             prompt_format,
             max_rounds: 4,
+            max_context_chars: ZENZ_MAX_CONTEXT_CHARS,
         }
     }
 
     pub fn with_max_rounds(mut self, max_rounds: usize) -> Self {
         self.max_rounds = max_rounds.max(1);
+        self
+    }
+
+    /// Caps the left context fed to the model (default 48, maximum 120).
+    pub fn with_max_context_chars(mut self, max_context_chars: usize) -> Self {
+        self.max_context_chars = max_context_chars.min(120);
         self
     }
 
@@ -67,18 +75,17 @@ impl<'a> SpeculativeConverter<'a> {
         options: &ConvertOptions<'_>,
     ) -> Result<SpeculativeConversion> {
         let capped_context;
-        let input = if uses_zenz_window(format)
-            && input.context.chars().count() > ZENZ_MAX_CONTEXT_CHARS
-        {
-            capped_context =
-                trim_context_suffix_chars(input.context, ZENZ_MAX_CONTEXT_CHARS).to_owned();
-            PromptInput {
-                context: &capped_context,
-                ..input
-            }
-        } else {
-            input
-        };
+        let input =
+            if uses_zenz_window(format) && input.context.chars().count() > self.max_context_chars {
+                capped_context =
+                    trim_context_suffix_chars(input.context, self.max_context_chars).to_owned();
+                PromptInput {
+                    context: &capped_context,
+                    ..input
+                }
+            } else {
+                input
+            };
         let est_out = estimated_output_tokens(input.reading);
         let initial_prompt_tokens = self.engine.tokenize_prompt(input, format)?;
         if !uses_zenz_window(format)
@@ -180,8 +187,7 @@ impl<'a> SpeculativeConverter<'a> {
             };
             let mut context = format!("{}{}", input.context, surface);
             if uses_zenz_window(format) {
-                context =
-                    trim_context_suffix_chars(&context, ZENZ_MAX_CONTEXT_CHARS).to_owned();
+                context = trim_context_suffix_chars(&context, self.max_context_chars).to_owned();
             }
             let chunk_input = PromptInput {
                 reading: chunk,

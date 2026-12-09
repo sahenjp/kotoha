@@ -43,6 +43,20 @@ public:
     void toggleKatakana() { katakana_ = !katakana_; }
     void resetScript() { katakana_ = false; }
 
+    /// Live runtime preferences mirrored from the FFI session view.
+    bool autoCommitOnCandidatePick() const { return autoCommitOnCandidatePick_; }
+    bool autoCommitOnSentenceEnd() const { return autoCommitOnSentenceEnd_; }
+    bool autoCommitOnFocusOut() const { return autoCommitOnFocusOut_; }
+    bool shiftSpaceFullwidth() const { return shiftSpaceFullwidth_; }
+    size_t candidatePageSize() const { return candidatePageSize_; }
+    void setRuntimePrefs(const kotoha::SessionViewData &view) {
+        autoCommitOnCandidatePick_ = view.autoCommitOnCandidatePick;
+        autoCommitOnSentenceEnd_ = view.autoCommitOnSentenceEnd;
+        autoCommitOnFocusOut_ = view.autoCommitOnFocusOut;
+        shiftSpaceFullwidth_ = view.shiftSpaceFullwidth;
+        candidatePageSize_ = view.maxCandidates;
+    }
+
     /// Candidate state used by page-aware number keys and PageUp/PageDown.
     int lastCandidateIndex() const { return lastCandidateIndex_; }
     size_t lastCandidateCount() const { return lastCandidateCount_; }
@@ -68,6 +82,11 @@ private:
     bool notified_ = false;
     int lastCandidateIndex_ = -1;
     size_t lastCandidateCount_ = 0;
+    bool autoCommitOnCandidatePick_ = true;
+    bool autoCommitOnSentenceEnd_ = true;
+    bool autoCommitOnFocusOut_ = true;
+    bool shiftSpaceFullwidth_ = true;
+    size_t candidatePageSize_ = 9;
 };
 
 namespace {
@@ -416,6 +435,7 @@ void KotohaAddon::clearUI(fcitx::InputContext *ic) {
 
 void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewData &view) {
     if (auto *state = ic->propertyFor(&stateFactory_)) {
+        state->setRuntimePrefs(view);
         state->setLastCandidates(view.candidateIndex, view.candidates.size());
         state->setLastDisplayText(view.displayText);
     }
@@ -456,9 +476,10 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
 
     if (!view.candidates.empty()) {
         auto candidates = std::make_unique<fcitx::CommonCandidateList>();
-        candidates->setPageSize(9);
+        const size_t pageSize = std::clamp(view.maxCandidates, size_t{3}, size_t{9});
+        candidates->setPageSize(static_cast<int>(pageSize));
         std::vector<std::string> labels;
-        for (int i = 1; i <= 9; ++i) {
+        for (size_t i = 1; i <= pageSize; ++i) {
             if (view.mode == "Selecting") {
                 labels.push_back(std::to_string(i) + ".");
             } else {
@@ -536,6 +557,20 @@ void KotohaAddon::applyNeural(fcitx::InputContext *ic, uint64_t revision, std::s
     updateUI(ic, view);
 }
 
+static void refreshRuntimePrefs(KotohaState *state) {
+    if (!state || !state->session()) {
+        return;
+    }
+    FfiString json(kotoha_session_reload_config(state->session()), &kotoha_string_free);
+    if (!json) {
+        return;
+    }
+    const auto view = kotoha::parseSessionView(json.get());
+    if (view.valid) {
+        state->setRuntimePrefs(view);
+    }
+}
+
 bool KotohaAddon::commitSession(fcitx::InputContext *ic, KotohaState *state) {
     if (!ic || !state || !state->session()) {
         return false;
@@ -572,7 +607,12 @@ bool KotohaAddon::applyCandidateSelection(fcitx::InputContext *ic, KotohaState *
 
     if (!wasSelecting || view.segments.size() <= 1 ||
         view.focusedSegment + 1 >= view.segments.size()) {
-        return commitSession(ic, state);
+        if (state->autoCommitOnCandidatePick()) {
+            return commitSession(ic, state);
+        }
+        state->setMode(view.mode);
+        updateUI(ic, view);
+        return true;
     }
 
     FfiString advanced(kotoha_session_next_segment(session), &kotoha_string_free);
@@ -754,7 +794,8 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         return;
     }
 
-    if (!composing && !blockingModifier(key) && shift && sym == FcitxKey_space) {
+    if (!composing && !blockingModifier(key) && shift && sym == FcitxKey_space &&
+        state->shiftSpaceFullwidth()) {
         ic->commitString("\xE3\x80\x80");
         keyEvent.filterAndAccept();
         return;
@@ -787,10 +828,20 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     uint8_t ascii = 0;
     if (plainPrintableAscii(key, &ascii)) {
         if (state->selecting() && ascii >= '1' && ascii <= '9') {
-            const int current = state->lastCandidateIndex() >= 0 ? state->lastCandidateIndex() : 0;
-            const size_t target = static_cast<size_t>((current / 9) * 9 + (ascii - '1'));
-            if (target < state->lastCandidateCount()) {
-                if (applyCandidateSelection(ic, state, target, true)) {
+            const size_t pageSize = state->candidatePageSize();
+            const size_t digit = static_cast<size_t>(ascii - '1');
+            if (digit < pageSize) {
+                const int current =
+                    state->lastCandidateIndex() >= 0 ? state->lastCandidateIndex() : 0;
+                const size_t target =
+                    static_cast<size_t>((current / static_cast<int>(pageSize)) *
+                                            static_cast<int>(pageSize) +
+                                        static_cast<int>(digit));
+                if (target < state->lastCandidateCount()) {
+                    if (applyCandidateSelection(ic, state, target, true)) {
+                        keyEvent.filterAndAccept();
+                    }
+                } else {
                     keyEvent.filterAndAccept();
                 }
             } else {
@@ -802,7 +853,8 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             // Mozc type-to-commit: the conversion is committed as-is and the
             // printable key starts a fresh composition.
             commitSession(ic, state);
-        } else if (composing && endsWithSentenceTerminal(state->lastDisplayText()) &&
+        } else if (composing && state->autoCommitOnSentenceEnd() &&
+                   endsWithSentenceTerminal(state->lastDisplayText()) &&
                    !sentenceContinuationAscii(ascii)) {
             commitSession(ic, state);
         }
@@ -877,7 +929,9 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             return;
         }
         const int current = state->lastCandidateIndex() >= 0 ? state->lastCandidateIndex() : 0;
-        const int delta = sym == FcitxKey_Page_Down ? 9 : -9;
+        const int delta = sym == FcitxKey_Page_Down
+                              ? static_cast<int>(state->candidatePageSize())
+                              : -static_cast<int>(state->candidatePageSize());
         const int64_t target64 = static_cast<int64_t>(current) + delta;
         const size_t target = static_cast<size_t>(
             std::clamp<int64_t>(target64, 0, static_cast<int64_t>(count - 1)));
@@ -945,8 +999,18 @@ void KotohaAddon::deactivate(const fcitx::InputMethodEntry &entry,
         return;
     }
     auto *state = ic->propertyFor(&stateFactory_);
+    if (state && state->session()) {
+        refreshRuntimePrefs(state);
+    }
     if (state && state->session() && kotoha_session_is_composing(state->session())) {
-        commitSession(ic, state);
+        if (state->autoCommitOnFocusOut()) {
+            commitSession(ic, state);
+        } else {
+            FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
+            state->setMode("Direct");
+            state->resetScript();
+            state->clearLastDisplay();
+        }
         clearUI(ic);
         return;
     }
@@ -960,7 +1024,9 @@ void KotohaAddon::reset(const fcitx::InputMethodEntry &entry, fcitx::InputContex
         return;
     }
     if (auto *state = ic->propertyFor(&stateFactory_); state && state->session()) {
-        if (kotoha_session_is_composing(state->session()) && commitSession(ic, state)) {
+        refreshRuntimePrefs(state);
+        if (kotoha_session_is_composing(state->session()) && state->autoCommitOnFocusOut() &&
+            commitSession(ic, state)) {
             return;
         }
         FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);

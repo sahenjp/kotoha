@@ -321,6 +321,11 @@ struct SessionViewData {
     std::string displayText;
     std::vector<SessionSegmentView> segments;
     std::vector<std::string> candidates;
+    bool autoCommitOnCandidatePick = true;
+    bool autoCommitOnSentenceEnd = true;
+    bool autoCommitOnFocusOut = true;
+    bool shiftSpaceFullwidth = true;
+    size_t maxCandidates = 9;
 };
 
 inline SessionViewData parseSessionView(std::string_view json) {
@@ -367,6 +372,24 @@ inline SessionViewData parseSessionView(std::string_view json) {
                 segment.surface = jsonString(item, "surface");
                 out.segments.push_back(std::move(segment));
             }
+        }
+    }
+    if (const auto *prefs = root.get("runtime_prefs")) {
+        if (const auto *value = prefs->get("auto_commit_on_candidate_pick")) {
+            out.autoCommitOnCandidatePick = value->boolean(true);
+        }
+        if (const auto *value = prefs->get("auto_commit_on_sentence_end")) {
+            out.autoCommitOnSentenceEnd = value->boolean(true);
+        }
+        if (const auto *value = prefs->get("auto_commit_on_focus_out")) {
+            out.autoCommitOnFocusOut = value->boolean(true);
+        }
+        if (const auto *value = prefs->get("shift_space_fullwidth")) {
+            out.shiftSpaceFullwidth = value->boolean(true);
+        }
+        if (const auto *value = prefs->get("max_candidates")) {
+            const auto parsed = static_cast<int>(value->number(9));
+            out.maxCandidates = static_cast<size_t>(parsed < 3 ? 3 : (parsed > 9 ? 9 : parsed));
         }
     }
     if (const auto *candidates = root.get("candidates")) {
