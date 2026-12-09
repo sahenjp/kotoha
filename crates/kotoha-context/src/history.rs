@@ -297,7 +297,9 @@ impl HistoryDb {
                 saw_guard = true;
             }
             let verdict = accepted_kind.or_else(|| {
-                rescues(affinity, candidate.correction_count).then_some(MatchKind::ContextRescue)
+                (candidate.reading.chars().count() > 1
+                    && rescues(affinity, candidate.correction_count))
+                .then_some(MatchKind::ContextRescue)
             });
             let Some(kind) = verdict else {
                 if saw_guard {
@@ -859,6 +861,25 @@ mod tests {
             .query_for_reading("ゆめをかなえ", "ちがうはなし", AppDomain::Chat, 4)
             .expect("query");
         assert!(plain.dynamic_entries.is_empty());
+    }
+
+    #[test]
+    fn single_char_entry_is_never_context_rescued() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit("あ", "仮名", AppDomain::Code, "RustのDocker", true)
+            .expect("record");
+
+        let exact = db
+            .query_for_reading("あ", "RustのDocker", AppDomain::Code, 4)
+            .expect("exact query");
+        assert_eq!(exact.matches[0].kind, MatchKind::Exact);
+
+        let guarded = db
+            .query_for_reading("あした", "RustのDocker", AppDomain::Code, 4)
+            .expect("guarded query");
+        assert!(guarded.dynamic_entries.is_empty());
+        assert!(guarded.matches.is_empty());
+        assert_eq!(guarded.suppressed, 1);
     }
 
     #[test]

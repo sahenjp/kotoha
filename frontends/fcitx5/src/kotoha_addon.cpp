@@ -401,7 +401,11 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
         candidates->setPageSize(9);
         std::vector<std::string> labels;
         for (int i = 1; i <= 9; ++i) {
-            labels.push_back(std::to_string(i) + ".");
+            if (view.mode == "Selecting") {
+                labels.push_back(std::to_string(i) + ".");
+            } else {
+                labels.emplace_back();
+            }
         }
         candidates->setLabels(labels);
         for (size_t index = 0; index < view.candidates.size(); ++index) {

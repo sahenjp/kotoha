@@ -55,6 +55,8 @@ pub struct KotohaSession {
     is_password: bool,
     script_override: Option<ScriptOverride>,
     neural_presentation: Option<NeuralPresentation>,
+    initial_selection_surface: Option<String>,
+    selection_manual_choice: bool,
     composition_style: CompositionStyle,
     cached_neural: Option<(String, String)>,
     whole_candidates: Vec<String>,
@@ -198,6 +200,8 @@ impl KotohaSession {
             is_password: false,
             script_override: None,
             neural_presentation: None,
+            initial_selection_surface: None,
+            selection_manual_choice: false,
             composition_style: engine.composition_style,
             cached_neural: None,
             whole_candidates: Vec::new(),
@@ -214,6 +218,8 @@ impl KotohaSession {
         self.live = LiveSession::new();
         self.script_override = None;
         self.neural_presentation = None;
+        self.initial_selection_surface = None;
+        self.selection_manual_choice = false;
         self.cached_neural = None;
         self.whole_candidates.clear();
         self.pending_request_id = None;
@@ -246,8 +252,30 @@ impl KotohaSession {
         self.live = live;
         self.script_override = None;
         self.neural_presentation = None;
+        self.initial_selection_surface = None;
+        self.selection_manual_choice = false;
         self.pending_request_id = None;
         self.refresh_whole_candidates();
+    }
+
+    fn clear_selection_tracking(&mut self) {
+        self.initial_selection_surface = None;
+        self.selection_manual_choice = false;
+    }
+
+    fn capture_selection_baseline(&mut self) {
+        let view = self.decorated_view();
+        if view.mode != SessionMode::Selecting {
+            return;
+        }
+        self.initial_selection_surface = Some(active_display_text(&view));
+        self.selection_manual_choice = false;
+    }
+
+    fn refresh_selection_baseline_for_neural(&mut self) {
+        if self.live.view().mode == SessionMode::Selecting && !self.selection_manual_choice {
+            self.capture_selection_baseline();
+        }
     }
 
     /// True when nothing about this focus may touch composition, history or
@@ -542,11 +570,21 @@ impl KotohaSession {
         if let Some(presentation) = self.active_presentation(view.revision) {
             apply_neural_presentation(&mut view, presentation, &self.whole_candidates);
         }
-        if self.composition_style == CompositionStyle::Mozc
-            && view.mode == SessionMode::LiveComposing
-        {
-            let cached_neural = self.cached_neural_surface(&view.reading);
-            apply_mozc_live_view(&mut view, cached_neural.as_deref(), &self.whole_candidates);
+        if view.mode == SessionMode::LiveComposing {
+            match self.composition_style {
+                CompositionStyle::Mozc => {
+                    let cached_neural = self.cached_neural_surface(&view.reading);
+                    apply_mozc_live_view(
+                        &mut view,
+                        cached_neural.as_deref(),
+                        &self.whole_candidates,
+                    );
+                    if !view.pending_romaji.is_empty() {
+                        view.candidates.clear();
+                    }
+                }
+                CompositionStyle::Live => view.candidates.clear(),
+            }
         }
         if let Some(script) = self
             .script_override
@@ -772,6 +810,16 @@ fn predominantly_japanese(text: &str) -> bool {
 /// Rejects neural output that cannot plausibly be a conversion of `reading`.
 /// The lattice draft is the reference length for ordinary kanji compression;
 /// the guard only drops obvious corruption, never a merely different choice.
+fn trailing_punctuation_class(ch: char) -> Option<u8> {
+    match ch {
+        '!' | '！' => Some(0),
+        '?' | '？' => Some(1),
+        ',' | '、' | '，' => Some(2),
+        '.' | '。' | '．' => Some(3),
+        _ => None,
+    }
+}
+
 fn sanitize_neural_surface(reading: &str, lattice_draft: &str, candidate: &str) -> Option<String> {
     let mut surface = candidate.trim().to_owned();
     if surface.is_empty() {
@@ -784,10 +832,15 @@ fn sanitize_neural_surface(reading: &str, lattice_draft: &str, candidate: &str) 
         return None;
     }
 
+    let reading_punctuation = reading
+        .chars()
+        .next_back()
+        .and_then(trailing_punctuation_class);
     while let Some(last) = surface.chars().last() {
-        if !matches!(last, '。' | '、' | '．' | '，' | '!' | '?' | '！' | '？')
-            || reading.ends_with(last)
-        {
+        let Some(class) = trailing_punctuation_class(last) else {
+            break;
+        };
+        if reading_punctuation == Some(class) {
             break;
         }
         surface.pop();
@@ -809,7 +862,10 @@ fn sanitize_neural_surface(reading: &str, lattice_draft: &str, candidate: &str) 
         {
             return None;
         }
-        if reading_chars >= 6 && surface_chars * 4 < reading_chars {
+        if reading_chars >= 6
+            && surface_chars * 4 < reading_chars
+            && !surface.chars().any(|ch| ch.is_ascii_alphanumeric())
+        {
             return None;
         }
     }
@@ -922,6 +978,13 @@ fn apply_neural_presentation(
     view.focused_segment = 0;
     view.candidates = candidates;
     view.display_text = display;
+}
+
+fn active_display_text(view: &SessionView) -> String {
+    view.display_text
+        .strip_suffix(&view.pending_romaji)
+        .unwrap_or(&view.display_text)
+        .to_owned()
 }
 
 fn candidate_index(view: &SessionView) -> Option<usize> {
@@ -1151,6 +1214,7 @@ pub unsafe extern "C" fn kotoha_session_key_ascii(
         }
         session_view_response(session, |session| {
             session.script_override = None;
+            session.clear_selection_tracking();
             if ch.is_ascii_graphic() || ch == b' ' {
                 let character = char::from(ch);
                 let reading = session.predicted_reading(&character.to_string());
@@ -1167,6 +1231,7 @@ pub unsafe extern "C" fn kotoha_session_backspace(session: *mut KotohaSession) -
     guard_ptr(|| {
         session_view_response(session, |session| {
             session.script_override = None;
+            session.clear_selection_tracking();
             let reading = session.predicted_reading("");
             session.apply_edit(&reading, |live, lexicon| {
                 live.backspace(lexicon);
@@ -1180,12 +1245,34 @@ pub unsafe extern "C" fn kotoha_session_backspace(session: *mut KotohaSession) -
 /// Only the transition into selection previews the verifier: a later Space
 /// press cycles the lattice candidates the user is looking at, so re-running
 /// the verifier there would replace the candidate that was just displayed.
+fn advance_candidate(session: &mut KotohaSession, forward: bool) {
+    let view = session.live.view();
+    if !(view.mode == SessionMode::Selecting
+        && session.active_presentation(view.revision).is_some()
+        && session.move_whole_candidate(forward))
+    {
+        if forward {
+            session.live.next_candidate();
+        } else {
+            session.live.prev_candidate();
+        }
+    }
+    if view.mode == SessionMode::Selecting {
+        session.selection_manual_choice = true;
+    }
+}
+
 fn convert_session(session: &mut KotohaSession, neural: bool) {
     session.script_override = None;
+    let live = session.live.view();
+    if live.mode == SessionMode::Selecting {
+        session.pending_request_id = None;
+        advance_candidate(session, true);
+        return;
+    }
     // A live preview replaced the draft surface while composing. Conversion must
     // start from the lattice again, otherwise the preedit would keep showing the
     // preview while candidate 0 comes from the lattice.
-    let live = session.live.view();
     if live.mode == SessionMode::LiveComposing
         && session.active_presentation(live.revision).is_some()
     {
@@ -1204,6 +1291,7 @@ fn convert_session(session: &mut KotohaSession, neural: bool) {
             session.apply_neural(&snapshot);
         }
     }
+    session.capture_selection_baseline();
 }
 
 #[unsafe(no_mangle)]
@@ -1239,13 +1327,7 @@ pub unsafe extern "C" fn kotoha_session_next_candidate(session: *mut KotohaSessi
         session_view_response(session, |session| {
             session.pending_request_id = None;
             session.script_override = None;
-            let view = session.live.view();
-            if !(view.mode == SessionMode::Selecting
-                && session.active_presentation(view.revision).is_some()
-                && session.move_whole_candidate(true))
-            {
-                session.live.next_candidate();
-            }
+            advance_candidate(session, true);
         })
     })
 }
@@ -1256,13 +1338,7 @@ pub unsafe extern "C" fn kotoha_session_prev_candidate(session: *mut KotohaSessi
         session_view_response(session, |session| {
             session.pending_request_id = None;
             session.script_override = None;
-            let view = session.live.view();
-            if !(view.mode == SessionMode::Selecting
-                && session.active_presentation(view.revision).is_some()
-                && session.move_whole_candidate(false))
-            {
-                session.live.prev_candidate();
-            }
+            advance_candidate(session, false);
         })
     })
 }
@@ -1274,19 +1350,23 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
 ) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            session.pending_request_id = None;
-            session.script_override = None;
             let view = session.live.view();
 
             // A click on a Mozc-mode live suggestion adopts that whole sentence
-            // and enters selection in one step.
-            if view.mode == SessionMode::LiveComposing
-                && session.composition_style == CompositionStyle::Mozc
-            {
+            // and enters selection in one step. Pending romaji is still uncommitted
+            // input, so no live suggestion is valid while it is present.
+            if view.mode == SessionMode::LiveComposing {
+                if !view.pending_romaji.is_empty()
+                    || session.composition_style != CompositionStyle::Mozc
+                {
+                    return;
+                }
                 let decorated = session.decorated_view();
                 let Some(chosen) = decorated.candidates.get(index).cloned() else {
                     return;
                 };
+                session.pending_request_id = None;
+                session.script_override = None;
                 convert_session(session, false);
                 let converted = session.live.view();
                 if converted.mode != SessionMode::Selecting {
@@ -1304,22 +1384,28 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
                 } else {
                     session.adopt_presented_surface(converted.revision, chosen, false);
                 }
+                session.selection_manual_choice = true;
                 return;
             }
 
-            let count = view.candidates.len();
-            if view.mode != SessionMode::Selecting || count == 0 {
+            let has_presentation = session.active_presentation(view.revision).is_some();
+            let count = if has_presentation {
+                session.decorated_view().candidates.len()
+            } else {
+                view.candidates.len()
+            };
+            if view.mode != SessionMode::Selecting || count == 0 || index >= count {
                 return;
             }
-            if session.active_presentation(view.revision).is_some() {
+            session.pending_request_id = None;
+            session.script_override = None;
+            session.selection_manual_choice = true;
+            if has_presentation {
                 session.adopt_whole_candidate(index);
                 return;
             }
-            let Some(target) = Some(index).filter(|&index| index < count) else {
-                return;
-            };
             let current = candidate_index(&view).unwrap_or(0);
-            let steps = (target + count - current) % count;
+            let steps = (index + count - current) % count;
             if steps == 0 {
                 session.drop_neural_preview();
             } else {
@@ -1364,10 +1450,15 @@ pub unsafe extern "C" fn kotoha_session_resize_segment(
     guard_ptr(|| {
         session_view_response(session, |session| {
             session.script_override = None;
+            let was_selecting = session.live.view().mode == SessionMode::Selecting;
+            session.clear_selection_tracking();
             let reading = session.predicted_reading("");
             session.apply_edit(&reading, |live, lexicon| {
                 live.resize_segment(delta_chars as isize, lexicon);
             });
+            if !was_selecting {
+                session.capture_selection_baseline();
+            }
         })
     })
 }
@@ -1409,11 +1500,7 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
         session.pending_request_id = None;
         let view = session.decorated_view();
         let pending = view.pending_romaji.clone();
-        let active = view
-            .display_text
-            .strip_suffix(&pending)
-            .unwrap_or(&view.display_text)
-            .to_owned();
+        let active = active_display_text(&view);
         let scripted = session
             .script_override
             .is_some_and(|script| script.revision == view.revision);
@@ -1422,10 +1509,22 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
         session.neural_presentation = None;
         session.cached_neural = None;
         session.whole_candidates.clear();
+        let initial_selection_surface = session.initial_selection_surface.take();
+        session.selection_manual_choice = false;
 
         let mut text = active;
         text.push_str(&romaji_to_hiragana(&pending));
-        let was_corrected = core_commit.was_corrected || text != core_commit.text;
+        let was_corrected = if view.mode == SessionMode::LiveComposing
+            && session.composition_style == CompositionStyle::Mozc
+        {
+            false
+        } else if view.mode == SessionMode::Selecting && !scripted {
+            initial_selection_surface
+                .as_deref()
+                .map_or(core_commit.was_corrected, |initial| initial != text)
+        } else {
+            core_commit.was_corrected || text != core_commit.text
+        };
         // F6-F10 transliterate the composition; the user is changing the script
         // of this commit, not teaching the lexicon that きょう is written キョウ.
         if !scripted {
@@ -1616,6 +1715,7 @@ pub unsafe extern "C" fn kotoha_session_apply_neural(
         if !session.adopt_neural_surface(session.live.view().revision, surface) {
             return ptr::null_mut();
         }
+        session.refresh_selection_baseline_for_neural();
         string_or_null(view_json(session, false))
     })
 }
@@ -2007,6 +2107,65 @@ mod tests {
             kotoha_session_free(session);
             kotoha_engine_free(engine);
         }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn mozc_plain_hiragana_commit_is_not_a_correction() {
+        let path = fixture_path();
+        let engine = engine_for_style(&path, None, CompositionStyle::Mozc);
+        let session = session_for(engine);
+        unsafe { type_text(session, "kyou") };
+
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "きょう");
+        assert_eq!(commit["reading"], "きょう");
+        assert_eq!(commit["was_corrected"], false);
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn neural_initial_selection_is_the_correction_baseline() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+
+        // Accepting the first neural surface is not a user correction.
+        let session = unsafe { neural_session(engine) };
+        unsafe { type_text(session, "kyou") };
+        unsafe { take_json(kotoha_session_convert_fast(session)) };
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        let id = request["revision"].as_u64().unwrap();
+        let initial = CString::new("教").unwrap();
+        let previewed =
+            unsafe { take_json(kotoha_session_apply_neural(session, id, initial.as_ptr())) };
+        assert_eq!(previewed["display_text"], "教");
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "教");
+        assert_eq!(commit["was_corrected"], false);
+        unsafe { kotoha_session_free(session) };
+
+        // Switching away from that first presented candidate is a correction.
+        let session = unsafe { neural_session(engine) };
+        unsafe { type_text(session, "kyou") };
+        unsafe { take_json(kotoha_session_convert_fast(session)) };
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        let id = request["revision"].as_u64().unwrap();
+        let previewed =
+            unsafe { take_json(kotoha_session_apply_neural(session, id, initial.as_ptr())) };
+        let index = candidate_position(&previewed, "キョウ").expect("キョウ is a candidate");
+        let selected = unsafe { take_json(kotoha_session_select_candidate(session, index)) };
+        assert_eq!(selected["display_text"], "キョウ");
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "キョウ");
+        assert_eq!(commit["was_corrected"], true);
+        unsafe { kotoha_session_free(session) };
+
+        unsafe { kotoha_engine_free(engine) };
         let _ = fs::remove_file(path);
     }
 
@@ -2486,6 +2645,14 @@ mod tests {
             sanitize_neural_surface(long_reading, "これは長い読みです", "これは長い読みです"),
             Some("これは長い読みです".to_owned())
         );
+        assert_eq!(
+            sanitize_neural_surface("うわ!", "うわ！", "うわ！"),
+            Some("うわ！".to_owned())
+        );
+        assert_eq!(
+            sanitize_neural_surface("へいせいさんじゅういちねん", "平成31年", "H31"),
+            Some("H31".to_owned())
+        );
     }
 
     #[test]
@@ -2515,6 +2682,124 @@ mod tests {
         assert_eq!(converted["display_text"], "今日は");
         assert_eq!(converted["candidates"][0], "今日は");
 
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn mozc_pending_romaji_hides_suggestions_and_click_is_a_noop() {
+        let path = fixture_path();
+        let engine = engine_for_style(&path, None, CompositionStyle::Mozc);
+        let session = session_for(engine);
+        let typed = unsafe { type_text(session, "kyoun") };
+        assert_eq!(typed["pending_romaji"], "n");
+        assert_eq!(typed["display_text"], "きょうn");
+        assert_eq!(typed["candidates"].as_array().expect("candidates").len(), 0);
+
+        let clicked = unsafe { take_json(kotoha_session_select_candidate(session, 0)) };
+        assert_eq!(clicked["revision"], typed["revision"]);
+        assert_eq!(clicked["pending_romaji"], "n");
+        assert_eq!(clicked["display_text"], "きょうn");
+        assert_eq!(
+            clicked["candidates"].as_array().expect("candidates").len(),
+            0
+        );
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn invalid_live_candidate_click_keeps_script_and_neural_request_state() {
+        let path = fixture_path();
+        let engine = engine_for_style(&path, None, CompositionStyle::Mozc);
+
+        let session = session_for(engine);
+        unsafe { type_text(session, "kyou") };
+        unsafe { take_json(kotoha_session_convert_script(session, 1)) };
+        let clicked = unsafe { take_json(kotoha_session_select_candidate(session, 999)) };
+        assert_eq!(clicked["display_text"], "キョウ");
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "キョウ");
+        unsafe { kotoha_session_free(session) };
+
+        let session = unsafe { neural_session(engine) };
+        unsafe { type_text(session, "kyou") };
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        let id = request["revision"].as_u64().unwrap();
+        unsafe { take_json(kotoha_session_select_candidate(session, 999)) };
+        let surface = CString::new("今日は").unwrap();
+        let applied = unsafe { kotoha_session_apply_neural(session, id, surface.as_ptr()) };
+        assert!(
+            !applied.is_null(),
+            "the invalid click did not cancel the request"
+        );
+        unsafe { kotoha_string_free(applied) };
+        unsafe { kotoha_session_free(session) };
+
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn space_cycles_neural_presentation_exactly_like_down() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let mut down_view = None;
+        for advance in [kotoha_session_next_candidate, kotoha_session_convert_fast] {
+            let session = unsafe { neural_session(engine) };
+            unsafe { type_text(session, "kyou") };
+            unsafe { take_json(kotoha_session_convert_fast(session)) };
+            let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+            let id = request["revision"].as_u64().unwrap();
+            let surface = CString::new("教").unwrap();
+            let previewed =
+                unsafe { take_json(kotoha_session_apply_neural(session, id, surface.as_ptr())) };
+            assert_eq!(previewed["candidates"][0], "教");
+            assert_eq!(previewed["candidates"][1], "今日");
+
+            let advanced = unsafe { take_json(advance(session)) };
+            assert_eq!(advanced["display_text"], "今日");
+            assert_eq!(focused_candidate(&advanced), "今日");
+            if let Some(down_view) = &down_view {
+                assert_eq!(&advanced, down_view, "Space and Down produce the same view");
+            } else {
+                down_view = Some(advanced);
+            }
+            unsafe { kotoha_session_free(session) };
+        }
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn live_style_live_composing_hides_the_candidate_popup() {
+        let path = fixture_path();
+        let engine = engine_for_style(&path, None, CompositionStyle::Live);
+        let session = session_for(engine);
+        let typed = unsafe { type_text(session, "kyou") };
+        assert_eq!(typed["mode"], "LiveComposing");
+        assert_eq!(typed["display_text"], "今日");
+        assert!(
+            typed["candidates"]
+                .as_array()
+                .expect("candidates")
+                .is_empty()
+        );
+        let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+        assert_eq!(converted["mode"], "Selecting");
+        assert!(
+            !converted["candidates"]
+                .as_array()
+                .expect("candidates")
+                .is_empty()
+        );
         unsafe {
             kotoha_session_free(session);
             kotoha_engine_free(engine);

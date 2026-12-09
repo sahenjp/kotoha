@@ -132,7 +132,7 @@ impl ContextManager {
         surrounding_left: Option<&str>,
         is_password_field: bool,
     ) {
-        if !self.program.is_empty() && self.program != program {
+        if self.program != program {
             // A different application owns the focus now: text committed in
             // the previous app must never bleed into this one.
             self.left_context.clear();
@@ -219,7 +219,9 @@ impl ContextManager {
             &context_before,
             was_corrected,
         )?;
-        self.append_context(surface);
+        if !self.program.is_empty() {
+            self.append_context(surface);
+        }
         Ok(())
     }
 
@@ -393,12 +395,20 @@ mod tests {
         manager.set_focus("kitty", Some("zsh"), Some(""), false);
         assert_eq!(manager.left_context(), "");
 
-        // Same app refocus keeps the buffer; first focus never clears.
+        // Same app refocus keeps the buffer.
         manager
             .record_commit("カナエ", "佳苗", false)
             .expect("record");
         manager.set_focus("kitty", Some("zsh"), Some(""), false);
         assert_eq!(manager.left_context(), "佳苗");
+    }
+
+    #[test]
+    fn first_program_focus_clears_prefocus_rolling_buffer() {
+        let mut manager = ContextManager::in_memory().expect("memory manager");
+        manager.left_context = "佳苗".to_owned();
+        manager.set_focus("firefox", Some("example"), Some(""), false);
+        assert_eq!(manager.left_context(), "");
     }
 
     #[test]
