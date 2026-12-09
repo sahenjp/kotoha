@@ -26,6 +26,7 @@ pub struct SessionView {
     pub focused_segment: usize,
     pub candidates: Vec<String>,
     pub display_text: String,
+    pub cursor_char: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -35,7 +36,7 @@ pub struct CommitResult {
     pub was_corrected: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct InputRun {
     text: String,
     ascii: bool,
@@ -102,15 +103,132 @@ impl Choice {
     }
 }
 
+fn push_reading_input(
+    input: &mut Vec<InputRun>,
+    composition: &Composition,
+    start: usize,
+    end: usize,
+) {
+    let text = &composition.reading[start..end];
+    let raw = composition.raw_for(start..end);
+    push_input_run(input, text, false, true, raw);
+}
+
+fn input_for_reading_range(composition: &Composition, start: usize, end: usize) -> Vec<InputRun> {
+    if start >= end {
+        return Vec::new();
+    }
+
+    let mut input = Vec::new();
+    let mut cursor = start;
+    for range in &composition.english_ranges {
+        if range.end <= start {
+            continue;
+        }
+        if range.start >= end {
+            break;
+        }
+        let english_start = range.start.max(start);
+        let english_end = range.end.min(end);
+        if english_start > cursor {
+            push_reading_input(&mut input, composition, cursor, english_start);
+        }
+        if english_end > english_start {
+            let text = &composition.reading[english_start..english_end];
+            push_input_run(&mut input, text, true, true, Some(text.to_owned()));
+        }
+        cursor = cursor.max(english_end);
+    }
+    if cursor < end {
+        push_reading_input(&mut input, composition, cursor, end);
+    }
+    input
+}
+
+fn extend_input_runs(input: &mut Vec<InputRun>, runs: Vec<InputRun>) {
+    for run in runs {
+        push_input_run(input, &run.text, run.ascii, run.literal, run.raw);
+    }
+}
+
+fn compose_runs(input: &[InputRun], flush: bool) -> Composition {
+    let mut composition = Composition::default();
+    for (index, run) in input.iter().enumerate() {
+        if run.ascii {
+            if run.literal {
+                let start = composition.reading.len();
+                composition.raw_ascii.push_str(&run.text);
+                composition.push_kana(&run.text);
+                composition
+                    .english_ranges
+                    .push(start..composition.reading.len());
+            } else {
+                composition.push_ascii(&run.text, index + 1 == input.len(), flush);
+            }
+        } else {
+            if let Some(raw) = &run.raw {
+                composition.raw_ascii.push_str(raw);
+            }
+            composition.push_kana(&run.text);
+        }
+    }
+    composition
+}
+
+fn build_segments(
+    lexicon: &dyn Lexicon,
+    composition: &Composition,
+    manual_cuts: Option<&[usize]>,
+) -> Vec<Choice> {
+    let mut cuts: Vec<_> = composition
+        .english_ranges
+        .iter()
+        .flat_map(|range| [range.start, range.end])
+        .collect();
+    cuts.extend_from_slice(manual_cuts.unwrap_or_default());
+    let options = ConvertOptions {
+        forced_boundaries: &cuts,
+        max_nbest: DEFAULT_ALTERNATIVES,
+        ..ConvertOptions::default()
+    };
+    let reading = &composition.reading;
+    if reading.is_empty() {
+        Vec::new()
+    } else {
+        Lattice
+            .convert_nbest(lexicon, reading, 1, options.clone())
+            .first()
+            .map(|path| {
+                collect_candidates(
+                    lexicon,
+                    reading,
+                    path,
+                    options.clone(),
+                    manual_cuts.unwrap_or(&cuts),
+                    manual_cuts.is_none(),
+                    |range| composition.raw_for(range),
+                )
+                .into_iter()
+                .map(|group| Choice { group, selected: 0 })
+                .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct LiveSession {
     revision: u64,
     mode: SessionMode,
     input: Vec<InputRun>,
+    tail_input: Vec<InputRun>,
     composition: Composition,
+    tail_composition: Composition,
     segments: Vec<Choice>,
+    tail_segments: Vec<Choice>,
     focus: usize,
     draft: String,
+    unified_surface: String,
     neural_surface: Option<String>,
 }
 
@@ -120,29 +238,64 @@ impl LiveSession {
     }
 
     pub fn view(&self) -> SessionView {
-        let mut display_text = self.active_surface();
-        display_text.push_str(&self.composition.pending_romaji);
+        let editing_mid_preedit = !self.tail_input.is_empty();
+        let left_surface = self.active_surface();
+        let right_surface = if editing_mid_preedit {
+            self.tail_surface()
+        } else {
+            String::new()
+        };
+        let pending = &self.composition.pending_romaji;
+        let cursor_char = left_surface.chars().count() + pending.chars().count();
+        let mut display_text = left_surface;
+        display_text.push_str(pending);
+        display_text.push_str(&right_surface);
+
+        let mut raw_ascii = self.composition.raw_ascii.clone();
+        let mut reading = self.composition.reading.clone();
+        if editing_mid_preedit {
+            raw_ascii.push_str(&self.tail_composition.raw_ascii);
+            reading.push_str(&self.tail_composition.reading);
+        }
+        let mut segments: Vec<_> = self
+            .segments
+            .iter()
+            .map(|choice| Segment {
+                surface: choice.surface().to_owned(),
+                ..choice.group.segment.clone()
+            })
+            .collect();
+        if editing_mid_preedit {
+            let shift = self.composition.reading.len();
+            segments.extend(self.tail_segments.iter().map(|choice| {
+                let mut segment = Segment {
+                    surface: choice.surface().to_owned(),
+                    ..choice.group.segment.clone()
+                };
+                segment.start += shift;
+                segment.end += shift;
+                segment
+            }));
+        }
 
         SessionView {
             revision: self.revision,
             mode: self.mode,
-            raw_ascii: self.composition.raw_ascii.clone(),
-            reading: self.composition.reading.clone(),
-            pending_romaji: self.composition.pending_romaji.clone(),
-            segments: self
-                .segments
-                .iter()
-                .map(|choice| Segment {
-                    surface: choice.surface().to_owned(),
-                    ..choice.group.segment.clone()
-                })
-                .collect(),
+            raw_ascii,
+            reading,
+            pending_romaji: pending.clone(),
+            segments,
             focused_segment: self.focus,
             candidates: self
                 .segments
                 .get(self.focus)
                 .map(|choice| choice.group.candidates.clone())
                 .unwrap_or_default(),
+            cursor_char: if editing_mid_preedit {
+                cursor_char
+            } else {
+                display_text.chars().count()
+            },
             display_text,
         }
     }
@@ -201,35 +354,102 @@ impl LiveSession {
     }
 
     fn rebuild_input_for_reading_prefix(&mut self, new_len: usize) {
-        let new_reading = self.composition.reading[..new_len].to_owned();
-        if new_reading.is_empty() {
-            self.input.clear();
+        self.input = input_for_reading_range(&self.composition, 0, new_len);
+    }
+
+    pub fn move_cursor(&mut self, delta: isize, lexicon: &dyn Lexicon) -> SessionView {
+        if self.mode != SessionMode::LiveComposing || delta == 0 {
+            return self.view();
+        }
+        let can_move = if delta < 0 {
+            !self.composition.reading.is_empty()
+        } else {
+            !self.tail_input.is_empty()
+        };
+        if !can_move {
+            return self.view();
+        }
+
+        if !self.composition.pending_romaji.is_empty() {
+            self.refresh_draft(lexicon, true);
+        }
+        if delta < 0 {
+            self.move_cursor_left(delta.unsigned_abs());
+        } else {
+            self.move_cursor_right(delta.unsigned_abs());
+        }
+        self.edit(lexicon);
+        self.view()
+    }
+
+    fn move_cursor_left(&mut self, count: usize) {
+        let reading = &self.composition.reading;
+        let mut cut = reading.len();
+        for _ in 0..count {
+            if cut == 0 {
+                break;
+            }
+            cut = reading[..cut]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(index, _)| index);
+        }
+        if cut == reading.len() {
             return;
         }
 
-        let mut input = Vec::new();
-        let mut cursor = 0_usize;
-        for range in &self.composition.english_ranges {
-            if range.start >= new_len {
+        let end = reading.len();
+        let moved = input_for_reading_range(&self.composition, cut, end);
+        self.input = input_for_reading_range(&self.composition, 0, cut);
+        let mut tail = moved;
+        extend_input_runs(&mut tail, std::mem::take(&mut self.tail_input));
+        self.tail_input = tail;
+    }
+
+    fn move_cursor_right(&mut self, count: usize) {
+        let reading = &self.tail_composition.reading;
+        let mut cut = 0;
+        for _ in 0..count {
+            if cut >= reading.len() {
                 break;
             }
-            let start = range.start;
-            let end = range.end.min(new_len);
-            if start > cursor {
-                let raw = self.composition.raw_for(cursor..start);
-                push_input_run(&mut input, &new_reading[cursor..start], false, true, raw);
-            }
-            if end > start {
-                let text = &new_reading[start..end];
-                push_input_run(&mut input, text, true, true, Some(text.to_owned()));
-            }
-            cursor = cursor.max(end);
+            cut += reading[cut..]
+                .chars()
+                .next()
+                .expect("nonempty suffix")
+                .len_utf8();
         }
-        if cursor < new_len {
-            let raw = self.composition.raw_for(cursor..new_len);
-            push_input_run(&mut input, &new_reading[cursor..new_len], false, true, raw);
+        if cut == 0 {
+            return;
         }
-        self.input = input;
+
+        let end = reading.len();
+        let moved = input_for_reading_range(&self.tail_composition, 0, cut);
+        self.tail_input = input_for_reading_range(&self.tail_composition, cut, end);
+        extend_input_runs(&mut self.input, moved);
+    }
+
+    pub fn cursor_home(&mut self, lexicon: &dyn Lexicon) -> SessionView {
+        self.move_cursor(isize::MIN, lexicon)
+    }
+
+    pub fn cursor_end(&mut self, lexicon: &dyn Lexicon) -> SessionView {
+        self.move_cursor(isize::MAX, lexicon)
+    }
+
+    pub fn delete_forward(&mut self, lexicon: &dyn Lexicon) -> SessionView {
+        if self.mode != SessionMode::LiveComposing || self.tail_input.is_empty() {
+            return self.view();
+        }
+        let reading = &self.tail_composition.reading;
+        let Some(first) = reading.chars().next() else {
+            return self.view();
+        };
+        let start = first.len_utf8();
+        let end = reading.len();
+        self.tail_input = input_for_reading_range(&self.tail_composition, start, end);
+        self.edit(lexicon);
+        self.view()
     }
 
     pub fn convert(&mut self, lexicon: &dyn Lexicon) -> SessionView {
@@ -318,12 +538,24 @@ impl LiveSession {
 
     pub fn commit(&mut self) -> CommitResult {
         let pending = romaji_to_hiragana(&self.composition.pending_romaji);
-        let mut text = self.active_surface();
-        let was_corrected = text != self.draft;
-        text.push_str(&pending);
+        let editing_mid_preedit = !self.tail_input.is_empty();
+        let mut text = if editing_mid_preedit {
+            self.unified_surface.clone()
+        } else {
+            self.active_surface()
+        };
+        let was_corrected = !editing_mid_preedit && text != self.draft;
+        if !editing_mid_preedit {
+            text.push_str(&pending);
+        }
 
         let mut reading = std::mem::take(&mut self.composition.reading);
         reading.push_str(&pending);
+        if editing_mid_preedit {
+            reading.push_str(&self.tail_composition.reading);
+            let tail = std::mem::take(&mut self.tail_input);
+            extend_input_runs(&mut self.input, tail);
+        }
         self.advance_revision();
         *self = Self {
             revision: self.revision,
@@ -340,7 +572,10 @@ impl LiveSession {
     /// and focus stay in reading coordinates, even when the surface changes
     /// length. A subsequent candidate choice operates on those same segments.
     pub fn apply_neural_result(&mut self, revision: u64, neural_surface: String) -> bool {
-        if revision != self.revision || self.mode == SessionMode::Direct {
+        if revision != self.revision
+            || self.mode == SessionMode::Direct
+            || !self.tail_input.is_empty()
+        {
             return false;
         }
         if self.active_surface() == self.draft {
@@ -359,7 +594,11 @@ impl LiveSession {
         revision: u64,
         segments: Vec<SegmentCandidates>,
     ) -> bool {
-        if revision != self.revision || self.mode == SessionMode::Direct || segments.is_empty() {
+        if revision != self.revision
+            || self.mode == SessionMode::Direct
+            || segments.is_empty()
+            || !self.tail_input.is_empty()
+        {
             return false;
         }
         let active_was_draft = self.active_surface() == self.draft;
@@ -376,7 +615,7 @@ impl LiveSession {
     }
 
     fn edit(&mut self, lexicon: &dyn Lexicon) {
-        self.mode = if self.input.is_empty() {
+        self.mode = if self.input.is_empty() && self.tail_input.is_empty() {
             SessionMode::Direct
         } else {
             SessionMode::LiveComposing
@@ -386,7 +625,17 @@ impl LiveSession {
         self.advance_revision();
     }
 
+    fn merge_tail_into_input(&mut self, lexicon: &dyn Lexicon) {
+        if self.tail_input.is_empty() {
+            return;
+        }
+        let tail = std::mem::take(&mut self.tail_input);
+        extend_input_runs(&mut self.input, tail);
+        self.edit(lexicon);
+    }
+
     fn enter_selection(&mut self, lexicon: &dyn Lexicon) {
+        self.merge_tail_into_input(lexicon);
         if self.mode == SessionMode::LiveComposing {
             if !self.composition.pending_romaji.is_empty() {
                 self.refresh_draft(lexicon, true);
@@ -397,69 +646,32 @@ impl LiveSession {
     }
 
     fn refresh_draft(&mut self, lexicon: &dyn Lexicon, flush: bool) {
-        self.composition = Composition::default();
-        for (index, run) in self.input.iter().enumerate() {
-            if run.ascii {
-                if run.literal {
-                    let start = self.composition.reading.len();
-                    self.composition.raw_ascii.push_str(&run.text);
-                    self.composition.push_kana(&run.text);
-                    self.composition
-                        .english_ranges
-                        .push(start..self.composition.reading.len());
-                } else {
-                    self.composition
-                        .push_ascii(&run.text, index + 1 == self.input.len(), flush);
-                }
-            } else {
-                if let Some(raw) = &run.raw {
-                    self.composition.raw_ascii.push_str(raw);
-                }
-                self.composition.push_kana(&run.text);
-            }
-        }
+        self.composition = compose_runs(&self.input, flush);
+        self.tail_composition = compose_runs(&self.tail_input, true);
         self.neural_surface = None;
         self.rebuild_segments(lexicon, None);
-        self.draft = self.active_surface();
+        self.rebuild_tail_segments(lexicon);
+        self.draft = self.full_active_surface();
+        self.unified_surface = if self.tail_input.is_empty() {
+            String::new()
+        } else {
+            let mut merged = self.input.clone();
+            extend_input_runs(&mut merged, self.tail_input.clone());
+            let composition = compose_runs(&merged, false);
+            build_segments(lexicon, &composition, None)
+                .iter()
+                .map(Choice::surface)
+                .collect()
+        };
     }
 
     fn rebuild_segments(&mut self, lexicon: &dyn Lexicon, manual_cuts: Option<&[usize]>) {
-        let mut cuts: Vec<_> = self
-            .composition
-            .english_ranges
-            .iter()
-            .flat_map(|range| [range.start, range.end])
-            .collect();
-        cuts.extend_from_slice(manual_cuts.unwrap_or_default());
-        let options = ConvertOptions {
-            forced_boundaries: &cuts,
-            max_nbest: DEFAULT_ALTERNATIVES,
-            ..ConvertOptions::default()
-        };
-        let reading = &self.composition.reading;
-        self.segments = if reading.is_empty() {
-            Vec::new()
-        } else {
-            Lattice
-                .convert_nbest(lexicon, reading, 1, options.clone())
-                .first()
-                .map(|path| {
-                    collect_candidates(
-                        lexicon,
-                        reading,
-                        path,
-                        options.clone(),
-                        manual_cuts.unwrap_or(&cuts),
-                        manual_cuts.is_none(),
-                        |range| self.composition.raw_for(range),
-                    )
-                    .into_iter()
-                    .map(|group| Choice { group, selected: 0 })
-                    .collect()
-                })
-                .unwrap_or_default()
-        };
+        self.segments = build_segments(lexicon, &self.composition, manual_cuts);
         self.focus = self.focus.min(self.segments.len().saturating_sub(1));
+    }
+
+    fn rebuild_tail_segments(&mut self, lexicon: &dyn Lexicon) {
+        self.tail_segments = build_segments(lexicon, &self.tail_composition, None);
     }
 
     fn move_candidate(&mut self, forward: bool) {
@@ -484,6 +696,16 @@ impl LiveSession {
         self.neural_surface
             .clone()
             .unwrap_or_else(|| self.segments.iter().map(Choice::surface).collect())
+    }
+
+    fn tail_surface(&self) -> String {
+        self.tail_segments.iter().map(Choice::surface).collect()
+    }
+
+    fn full_active_surface(&self) -> String {
+        let mut surface = self.active_surface();
+        surface.push_str(&self.tail_surface());
+        surface
     }
 
     fn advance_revision(&mut self) {

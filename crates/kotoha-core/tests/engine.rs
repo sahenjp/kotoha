@@ -738,3 +738,104 @@ fn dynamic_entries_are_injected_at_every_character_boundary_and_win_top_conversi
     assert_eq!(paths[0].nodes.len(), 1);
     assert_eq!(paths[0].nodes[0].surface, "湖多葉");
 }
+
+#[test]
+fn mid_preedit_delete_forward_insert_and_convert() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("あしたえいが", "明日映画", 1, 1, 0);
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "ashitaeika");
+    assert_eq!(live.view().reading, "あしたえいか");
+
+    let view = live.move_cursor(-1, &lexicon);
+    assert_eq!(view.display_text, "あしたえいか");
+    assert_eq!(view.cursor_char, 5);
+    let view = live.delete_forward(&lexicon);
+    assert_eq!(view.reading, "あしたえい");
+    assert_eq!(view.display_text, "あしたえい");
+    type_ascii_runs(&mut live, &lexicon, "ga");
+    assert_eq!(live.view().reading, "あしたえいが");
+
+    live.cursor_end(&lexicon);
+    let view = live.convert(&lexicon);
+    assert_eq!(view.display_text, "明日映画");
+    assert_eq!(view.cursor_char, view.display_text.chars().count());
+}
+
+#[test]
+fn cursor_home_allows_prefix_insert_and_commit() {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    live.push_kana("です", &lexicon);
+
+    let view = live.cursor_home(&lexicon);
+    assert_eq!(view.mode, SessionMode::LiveComposing);
+    assert_eq!(view.display_text, "です");
+    assert_eq!(view.cursor_char, 0);
+
+    let view = live.push_kana("はい", &lexicon);
+    assert_eq!(view.reading, "はいです");
+    assert_eq!(view.display_text, "はいです");
+    assert_eq!(view.cursor_char, 2);
+
+    let commit = live.commit();
+    assert_eq!(commit.text, "はいです");
+    assert_eq!(commit.reading, "はいです");
+}
+
+#[test]
+fn cursor_navigation_clamps_and_empty_forward_delete_is_noop() {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    live.push_kana("あい", &lexicon);
+    let at_end = live.view();
+    let unchanged = live.delete_forward(&lexicon);
+    assert_eq!(unchanged.display_text, at_end.display_text);
+    assert_eq!(unchanged.cursor_char, at_end.cursor_char);
+
+    let view = live.move_cursor(-100, &lexicon);
+    assert_eq!(view.cursor_char, 0);
+    assert_eq!(view.display_text, "あい");
+    let view = live.move_cursor(-1, &lexicon);
+    assert_eq!(view.cursor_char, 0);
+
+    let view = live.move_cursor(100, &lexicon);
+    assert_eq!(view.display_text, "あい");
+    assert_eq!(view.cursor_char, 2);
+    let view = live.move_cursor(1, &lexicon);
+    assert_eq!(view.cursor_char, 2);
+    assert!(view.cursor_char <= view.display_text.chars().count());
+}
+
+#[test]
+fn typing_ascii_at_caret_inserts_before_tail() {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    live.push_kana("えいか", &lexicon);
+    live.move_cursor(-1, &lexicon);
+
+    type_ascii_runs(&mut live, &lexicon, "ga");
+    let view = live.view();
+    assert_eq!(view.reading, "えいがか");
+    assert_eq!(view.display_text, "えいがか");
+    assert_eq!(view.cursor_char, 3);
+
+    let commit = live.commit();
+    assert_eq!(commit.text, "えいがか");
+    assert_eq!(commit.reading, "えいがか");
+}
+
+#[test]
+fn commit_while_mid_preedit_uses_unified_sentence_conversion() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("はいです", "ハイデス", 1, 1, 0);
+    let mut live = LiveSession::new();
+    live.push_kana("です", &lexicon);
+    live.cursor_home(&lexicon);
+    live.push_kana("はい", &lexicon);
+
+    assert_eq!(live.view().display_text, "はいです");
+    let commit = live.commit();
+    assert_eq!(commit.text, "ハイデス");
+    assert_eq!(commit.reading, "はいです");
+}

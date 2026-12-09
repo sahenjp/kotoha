@@ -56,6 +56,13 @@ fn mozc_romaji_spellings_and_punctuation() {
         ("nihon", "にほん"),
         ("kanna", "かんあ"),
         ("[,.-]", "「、。ー」"),
+        ("3.14", "3.14"),
+        ("1,000", "1,000"),
+        ("2026.", "2026。"),
+        ("www", "www"),
+        ("ww", "ww"),
+        ("namba", "なんば"),
+        ("sempai", "せんぱい"),
         ("z/z.z,zhzjzkzlz-z[z]", "・…‥←↓↑→〜『』"),
         ("漢字🦀kana", "漢字🦀かな"),
         ("KANA", "かな"),
@@ -192,6 +199,8 @@ fn mixed_detection_splits_safe_tech_prefixes_before_japanese_romaji() {
         ("camelCasewo", "camelCase", "camelCaseを"),
         ("snake_casewo", "snake_case", "snake_caseを"),
         ("SQLde", "SQL", "SQLで"),
+        ("VSCodewo", "VSCode", "VSCodeを"),
+        ("HTTPServerde", "HTTPServer", "HTTPServerで"),
         (
             "https://example.comwo",
             "https://example.com",
@@ -332,9 +341,17 @@ fn mixed_detection_never_splits_plain_japanese_romaji_words() {
         "tokyoto",
         "komitto",
         "gakkou",
+        "Kyou",
     ] {
         assert!(detector.spans(word).is_empty(), "{word}");
     }
+
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    for ch in "Kyou".chars() {
+        live.push_ascii(ch, &lexicon);
+    }
+    assert_eq!(live.view().reading, "きょう");
 }
 
 #[test]

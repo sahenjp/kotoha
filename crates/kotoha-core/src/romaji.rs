@@ -157,10 +157,11 @@ impl EnglishDetector {
         {
             return true;
         }
-        if token
-            .as_bytes()
-            .windows(2)
-            .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+        if has_acronym_lowercase_boundary(token)
+            || token
+                .as_bytes()
+                .windows(2)
+                .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
         {
             return true;
         }
@@ -255,10 +256,19 @@ fn is_structured_prefix(prefix: &str) -> bool {
     {
         return true;
     }
-    prefix
-        .as_bytes()
-        .windows(2)
-        .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+    has_acronym_lowercase_boundary(prefix)
+        || prefix
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+}
+
+fn has_acronym_lowercase_boundary(text: &str) -> bool {
+    text.as_bytes().windows(3).any(|window| {
+        window[0].is_ascii_uppercase()
+            && window[1].is_ascii_uppercase()
+            && window[2].is_ascii_lowercase()
+    })
 }
 
 fn known_prefix_len(word: &str) -> Option<usize> {
@@ -348,9 +358,12 @@ fn valid_romaji_from(bytes: &[u8], offset: usize, memo: &mut [Option<bool>]) -> 
         valid = !matches!(next, b'a' | b'i' | b'u' | b'e' | b'o' | b'y')
             && valid_romaji_from(bytes, offset + 1, memo);
     }
+    if !valid && let [b'm', b'b' | b'p', ..] = tail {
+        valid = valid_romaji_from(bytes, offset + 1, memo);
+    }
     if !valid && let [first, second, ..] = tail {
         let doubled = first == second
-            && matches!(first, b'b'..=b'd' | b'f'..=b'h' | b'j'..=b'm' | b'p'..=b't' | b'v'..=b'z');
+            && matches!(first, b'b'..=b'd' | b'f'..=b'h' | b'j'..=b'm' | b'p'..=b't' | b'v' | b'x'..=b'z');
         valid = (doubled || tail.starts_with(b"tch")) && valid_romaji_from(bytes, offset + 1, memo);
     }
     if !valid {
@@ -503,6 +516,15 @@ fn romanize(raw: &str, flush: bool, mut emit: impl FnMut(Range<usize>, &str)) ->
     let mut offset = 0;
     while offset < raw.len() {
         let tail = &lower.as_bytes()[offset..];
+        if matches!(tail[0], b'.' | b',')
+            && offset > 0
+            && raw.as_bytes()[offset - 1].is_ascii_digit()
+            && tail.get(1).is_some_and(u8::is_ascii_digit)
+        {
+            emit(offset..offset + 1, &raw[offset..offset + 1]);
+            offset += 1;
+            continue;
+        }
         let matched = (1..=tail.len().min(4))
             .rev()
             .find_map(|len| syllable(&tail[..len]).map(|kana| (len, kana)));
@@ -510,9 +532,11 @@ fn romanize(raw: &str, flush: bool, mut emit: impl FnMut(Range<usize>, &str)) ->
             Some(unit)
         } else if let [b'n', next, ..] = tail {
             (!matches!(next, b'a' | b'i' | b'u' | b'e' | b'o' | b'y')).then_some((1, "ん"))
+        } else if let [b'm', b'b' | b'p', ..] = tail {
+            Some((1, "ん"))
         } else if let [first, second, ..] = tail {
             let doubled = first == second
-                && matches!(first, b'b'..=b'd' | b'f'..=b'h' | b'j'..=b'm' | b'p'..=b't' | b'v'..=b'z');
+                && matches!(first, b'b'..=b'd' | b'f'..=b'h' | b'j'..=b'm' | b'p'..=b't' | b'v' | b'x'..=b'z');
             (doubled || tail.starts_with(b"tch")).then_some((1, "っ"))
         } else if tail == b"n" && flush {
             Some((1, "ん"))
