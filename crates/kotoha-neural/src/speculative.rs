@@ -5,8 +5,13 @@ use kotoha_core::{ConvertOptions, Lattice, Lexicon};
 use crate::engine::{LlamaEngine, Result};
 use crate::prompt::{PromptFormat, PromptInput};
 
-pub(crate) const ZENZ_SAFE_WINDOW_TOKENS: usize = 240;
-pub(crate) const ZENZ_MAX_CHUNK_CHARS: usize = 55;
+/// Total prompt+output token budget for Zenz-family GPT-2 models, below the
+/// empirically measured context cliff where unrelated earlier text leaks out.
+pub(crate) const ZENZ_SAFE_WINDOW_TOKENS: usize = 176;
+/// Maximum characters of left context fed to Zenz-family models, matching
+/// Zenzai's trained left-context regime.
+pub(crate) const ZENZ_MAX_CONTEXT_CHARS: usize = 48;
+pub(crate) const ZENZ_MAX_CHUNK_CHARS: usize = 48;
 const MIN_PUNCTUATION_CHUNK_CHARS: usize = 12;
 
 #[derive(Debug, Clone)]
@@ -61,6 +66,19 @@ impl<'a> SpeculativeConverter<'a> {
         format: PromptFormat,
         options: &ConvertOptions<'_>,
     ) -> Result<SpeculativeConversion> {
+        let capped_context;
+        let input = if uses_zenz_window(format)
+            && input.context.chars().count() > ZENZ_MAX_CONTEXT_CHARS
+        {
+            capped_context =
+                trim_context_suffix_chars(input.context, ZENZ_MAX_CONTEXT_CHARS).to_owned();
+            PromptInput {
+                context: &capped_context,
+                ..input
+            }
+        } else {
+            input
+        };
         let est_out = estimated_output_tokens(input.reading);
         let initial_prompt_tokens = self.engine.tokenize_prompt(input, format)?;
         if !uses_zenz_window(format)
@@ -160,7 +178,11 @@ impl<'a> SpeculativeConverter<'a> {
                 dynamic_entries: options.dynamic_entries.clone(),
                 max_nbest: options.max_nbest,
             };
-            let context = format!("{}{}", input.context, surface);
+            let mut context = format!("{}{}", input.context, surface);
+            if uses_zenz_window(format) {
+                context =
+                    trim_context_suffix_chars(&context, ZENZ_MAX_CONTEXT_CHARS).to_owned();
+            }
             let chunk_input = PromptInput {
                 reading: chunk,
                 context: &context,
@@ -788,8 +810,11 @@ mod tests {
 
     #[test]
     fn zenz_completion_budget_never_overshoots_the_safe_window() {
-        assert_eq!(capped_completion_budget("あ", 237, true), 3);
-        assert!(237 + capped_completion_budget("あ", 237, true) <= ZENZ_SAFE_WINDOW_TOKENS);
+        let near_full = ZENZ_SAFE_WINDOW_TOKENS - 3;
+        assert_eq!(capped_completion_budget("あ", near_full, true), 3);
+        assert!(
+            near_full + capped_completion_budget("あ", near_full, true) <= ZENZ_SAFE_WINDOW_TOKENS
+        );
         assert_eq!(
             capped_completion_budget("あ", ZENZ_SAFE_WINDOW_TOKENS, true),
             1
@@ -834,6 +859,22 @@ mod tests {
                 .map(|chunk| chunk.chars().count())
                 .collect::<Vec<_>>(),
             vec![2, 2, 2, 1, 2]
+        );
+    }
+
+    #[test]
+    fn zenz_left_context_is_capped_to_the_trained_regime() {
+        assert_eq!(ZENZ_MAX_CONTEXT_CHARS, 48);
+        assert_eq!(ZENZ_SAFE_WINDOW_TOKENS, 176);
+        assert_eq!(ZENZ_MAX_CHUNK_CHARS, 48);
+        let long_context = "あ".repeat(200);
+        let capped = trim_context_suffix_chars(&long_context, ZENZ_MAX_CONTEXT_CHARS);
+        assert_eq!(capped.chars().count(), ZENZ_MAX_CONTEXT_CHARS);
+        assert_eq!(capped, &long_context[long_context.len() - 48 * 3..]);
+        let short = "みぎがわ";
+        assert_eq!(
+            trim_context_suffix_chars(short, ZENZ_MAX_CONTEXT_CHARS),
+            short
         );
     }
 

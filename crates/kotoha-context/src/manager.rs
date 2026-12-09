@@ -132,6 +132,11 @@ impl ContextManager {
         surrounding_left: Option<&str>,
         is_password_field: bool,
     ) {
+        if !self.program.is_empty() && self.program != program {
+            // A different application owns the focus now: text committed in
+            // the previous app must never bleed into this one.
+            self.left_context.clear();
+        }
         self.app_domain = AppDomainDetector::classify(program, window_title);
         self.program = program.to_owned();
         self.window_title = window_title.map(str::to_owned);
@@ -307,15 +312,29 @@ impl ContextManager {
     }
 
     fn combined_context(&self) -> String {
-        let mut combined = self.left_context.clone();
-        if !self.surrounding.is_empty() {
-            if !combined.is_empty() {
-                combined.push(' ');
-            }
-            combined.push_str(&self.surrounding);
-        }
-        truncate_tail(&combined, self.max_context_chars)
+        // The surrounding text reported by the focused application is the
+        // ground truth at the caret; prepending the rolling buffer only
+        // duplicated recent commits and glued stale earlier messages.
+        let source = if !self.surrounding.is_empty() {
+            self.surrounding.as_str()
+        } else {
+            self.left_context.as_str()
+        };
+        truncate_tail(active_line_tail(source), self.max_context_chars)
     }
+}
+
+/// Keeps only the active line/paragraph tail of `text`.
+///
+/// Multi-line surrounding text (a chat log, a document) must not feed whole
+/// earlier lines into the prompt: only the line being edited matters. When
+/// the text ends with a newline the user started a brand new line, so there
+/// is no usable context at all.
+fn active_line_tail(text: &str) -> &str {
+    if !text.contains('\n') {
+        return text;
+    }
+    text.rsplit('\n').next().unwrap_or("")
 }
 
 /// Keeps the last `max_chars` characters of `text` on a char boundary.
@@ -337,6 +356,49 @@ mod tests {
         assert_eq!(truncate_tail("abc", 10), "abc");
         assert_eq!(truncate_tail("", 1), "");
         assert_eq!(truncate_tail("あいう", 0), "");
+    }
+
+    #[test]
+    fn combined_context_uses_only_the_active_line_of_surrounding() {
+        let mut manager = ContextManager::in_memory().expect("memory manager");
+        manager.set_focus("kitty", Some("zsh"), Some("ぜんぜんべつのばなし\nRustで"), false);
+        assert_eq!(manager.combined_context(), "Rustで");
+
+        manager.set_focus("kitty", Some("zsh"), Some("べつのばなし\n"), false);
+        assert_eq!(manager.combined_context(), "", "fresh line has no context");
+
+        manager.set_focus("kitty", Some("zsh"), Some("いまのぎょう"), false);
+        assert_eq!(manager.combined_context(), "いまのぎょう");
+    }
+
+    #[test]
+    fn combined_context_falls_back_to_the_rolling_buffer_tail() {
+        let mut manager = ContextManager::in_memory().expect("memory manager");
+        manager.set_focus("kitty", Some("zsh"), Some(""), false);
+        manager
+            .record_commit("カナエ", "佳苗", false)
+            .expect("record");
+        assert_eq!(manager.combined_context(), "佳苗");
+    }
+
+    #[test]
+    fn switching_applications_clears_the_rolling_buffer() {
+        let mut manager = ContextManager::in_memory().expect("memory manager");
+        manager.set_focus("discord", Some("#general"), Some(""), false);
+        manager
+            .record_commit("カナエ", "佳苗", false)
+            .expect("record");
+        assert_eq!(manager.left_context(), "佳苗");
+
+        manager.set_focus("kitty", Some("zsh"), Some(""), false);
+        assert_eq!(manager.left_context(), "");
+
+        // Same app refocus keeps the buffer; first focus never clears.
+        manager
+            .record_commit("カナエ", "佳苗", false)
+            .expect("record");
+        manager.set_focus("kitty", Some("zsh"), Some(""), false);
+        assert_eq!(manager.left_context(), "佳苗");
     }
 
     #[test]

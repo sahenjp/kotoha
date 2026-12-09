@@ -557,6 +557,12 @@ pub fn classify_match(target: &str, start: usize, end: usize) -> MatchKind {
     if target.trim() == matched {
         return MatchKind::Exact;
     }
+    if matched.chars().count() == 1 {
+        // A single character is never a reliable word boundary inside a
+        // longer reading: it would hijack the first character of unrelated
+        // words. One-char entries only ever fire on `Exact`.
+        return MatchKind::EmbeddedStem;
+    }
     let head = target[..start].chars().next_back();
     let tail = &target[end..];
     let before_glue = trailing_glue_len(&target[..start]);
@@ -965,6 +971,13 @@ mod tests {
         for (target, start, end, expected) in cases {
             assert_eq!(classify_match(target, start, end), expected, "{target}");
         }
+    }
+
+    #[test]
+    fn single_char_entry_never_hijacks_longer_words() {
+        assert_eq!(classify_match("あ", 0, 3), MatchKind::Exact);
+        assert_eq!(classify_match("あした", 0, 3), MatchKind::EmbeddedStem);
+        assert_eq!(classify_match("おはようあ", 12, 15), MatchKind::EmbeddedStem);
     }
 
     #[test]
