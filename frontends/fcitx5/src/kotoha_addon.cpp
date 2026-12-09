@@ -703,7 +703,10 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             finishView(this, state, keyEvent, ic, std::move(json));
         } else if (!shift && sym == FcitxKey_Tab) {
             const bool wasSelecting = state->selecting();
-            FfiString json(kotoha_session_convert_fast(session), &kotoha_string_free);
+            FfiString json(state->lastCandidateCount() > 0
+                               ? kotoha_session_select_candidate(session, 0)
+                               : kotoha_session_convert_fast(session),
+                           &kotoha_string_free);
             if (finishView(this, state, keyEvent, ic, std::move(json)) && !wasSelecting &&
                 state->selecting()) {
                 dispatchNeural(ic);
@@ -716,7 +719,10 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
 
     if (sym == FcitxKey_Down && composing && !state->selecting() && !blockingModifier(key)) {
         const bool wasSelecting = state->selecting();
-        FfiString json(kotoha_session_convert_fast(session), &kotoha_string_free);
+        FfiString json(state->lastCandidateCount() > 0
+                           ? kotoha_session_select_candidate(session, 0)
+                           : kotoha_session_convert_fast(session),
+                       &kotoha_string_free);
         if (finishView(this, state, keyEvent, ic, std::move(json)) && !wasSelecting &&
             state->selecting()) {
             dispatchNeural(ic);

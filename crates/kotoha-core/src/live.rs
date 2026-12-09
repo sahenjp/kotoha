@@ -39,6 +39,39 @@ pub struct CommitResult {
 struct InputRun {
     text: String,
     ascii: bool,
+    literal: bool,
+    raw: Option<String>,
+}
+
+fn push_input_run(
+    input: &mut Vec<InputRun>,
+    text: &str,
+    ascii: bool,
+    literal: bool,
+    raw: Option<String>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let can_merge = input.last().is_some_and(|last| {
+        last.ascii == ascii
+            && last.literal == literal
+            && matches!((&last.raw, &raw), (Some(_), Some(_)) | (None, None))
+    });
+    if can_merge {
+        let last = input.last_mut().expect("checked above");
+        last.text.push_str(text);
+        if let (Some(left), Some(right)) = (&mut last.raw, raw) {
+            left.push_str(&right);
+        }
+    } else {
+        input.push(InputRun {
+            text: text.to_owned(),
+            ascii,
+            literal,
+            raw,
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -125,12 +158,18 @@ impl LiveSession {
 
     fn push(&mut self, text: &str, ascii: bool, lexicon: &dyn Lexicon) -> SessionView {
         if !text.is_empty() {
-            if let Some(last) = self.input.last_mut().filter(|last| last.ascii == ascii) {
+            if let Some(last) = self
+                .input
+                .last_mut()
+                .filter(|last| last.ascii == ascii && !last.literal)
+            {
                 last.text.push_str(text);
             } else {
                 self.input.push(InputRun {
                     text: text.to_owned(),
                     ascii,
+                    literal: false,
+                    raw: None,
                 });
             }
             self.edit(lexicon);
@@ -139,14 +178,58 @@ impl LiveSession {
     }
 
     pub fn backspace(&mut self, lexicon: &dyn Lexicon) -> SessionView {
-        if let Some(last) = self.input.last_mut() {
-            last.text.pop();
-            if last.text.is_empty() {
-                self.input.pop();
+        if !self.composition.pending_romaji.is_empty() {
+            if let Some(last) = self.input.last_mut() {
+                last.text.pop();
+                if last.text.is_empty() {
+                    self.input.pop();
+                }
             }
-            self.edit(lexicon);
+        } else if !self.composition.reading.is_empty() {
+            let new_len = self
+                .composition
+                .reading
+                .char_indices()
+                .next_back()
+                .map_or(0, |(index, _)| index);
+            self.rebuild_input_for_reading_prefix(new_len);
+        } else {
+            return self.view();
         }
+        self.edit(lexicon);
         self.view()
+    }
+
+    fn rebuild_input_for_reading_prefix(&mut self, new_len: usize) {
+        let new_reading = self.composition.reading[..new_len].to_owned();
+        if new_reading.is_empty() {
+            self.input.clear();
+            return;
+        }
+
+        let mut input = Vec::new();
+        let mut cursor = 0_usize;
+        for range in &self.composition.english_ranges {
+            if range.start >= new_len {
+                break;
+            }
+            let start = range.start;
+            let end = range.end.min(new_len);
+            if start > cursor {
+                let raw = self.composition.raw_for(cursor..start);
+                push_input_run(&mut input, &new_reading[cursor..start], false, true, raw);
+            }
+            if end > start {
+                let text = &new_reading[start..end];
+                push_input_run(&mut input, text, true, true, Some(text.to_owned()));
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < new_len {
+            let raw = self.composition.raw_for(cursor..new_len);
+            push_input_run(&mut input, &new_reading[cursor..new_len], false, true, raw);
+        }
+        self.input = input;
     }
 
     pub fn convert(&mut self, lexicon: &dyn Lexicon) -> SessionView {
@@ -292,9 +375,21 @@ impl LiveSession {
         self.composition = Composition::default();
         for (index, run) in self.input.iter().enumerate() {
             if run.ascii {
-                self.composition
-                    .push_ascii(&run.text, index + 1 == self.input.len(), flush);
+                if run.literal {
+                    let start = self.composition.reading.len();
+                    self.composition.raw_ascii.push_str(&run.text);
+                    self.composition.push_kana(&run.text);
+                    self.composition
+                        .english_ranges
+                        .push(start..self.composition.reading.len());
+                } else {
+                    self.composition
+                        .push_ascii(&run.text, index + 1 == self.input.len(), flush);
+                }
             } else {
+                if let Some(raw) = &run.raw {
+                    self.composition.raw_ascii.push_str(raw);
+                }
                 self.composition.push_kana(&run.text);
             }
         }

@@ -60,6 +60,7 @@ pub struct KotohaSession {
     composition_style: CompositionStyle,
     cached_neural: Option<(String, String)>,
     whole_candidates: Vec<String>,
+    selected_prediction_reading: Option<String>,
     last_clipboard_ingest: Option<Instant>,
     /// Prompt template inherited from the engine, so the synchronous verifier
     /// and the async worker never disagree.
@@ -129,6 +130,7 @@ struct NeuralPresentation {
     neural_surface: String,
     surface: String,
     selected: usize,
+    live_suggestions: Option<Vec<(String, String)>>,
 }
 
 // The threading contract documented in include/kotoha.h: an engine may be
@@ -205,6 +207,7 @@ impl KotohaSession {
             composition_style: engine.composition_style,
             cached_neural: None,
             whole_candidates: Vec::new(),
+            selected_prediction_reading: None,
             last_clipboard_ingest: None,
             prompt_format: engine.prompt_format,
             neural_available: engine.neural.is_some(),
@@ -222,6 +225,7 @@ impl KotohaSession {
         self.selection_manual_choice = false;
         self.cached_neural = None;
         self.whole_candidates.clear();
+        self.selected_prediction_reading = None;
         self.pending_request_id = None;
     }
 
@@ -254,6 +258,7 @@ impl KotohaSession {
         self.neural_presentation = None;
         self.initial_selection_surface = None;
         self.selection_manual_choice = false;
+        self.selected_prediction_reading = None;
         self.pending_request_id = None;
         self.refresh_whole_candidates();
     }
@@ -327,6 +332,7 @@ impl KotohaSession {
         operation: impl FnOnce(&mut LiveSession, &dyn Lexicon),
     ) -> Arc<ContextSnapshot> {
         self.pending_request_id = None;
+        self.selected_prediction_reading = None;
         let snapshot = Arc::new(self.snapshot_for(reading));
         let dict = Arc::clone(&self.dict);
         let lexicon = ContextLexicon {
@@ -474,6 +480,7 @@ impl KotohaSession {
                 neural_surface: surface.clone(),
                 surface,
                 selected: 0,
+                live_suggestions: None,
             });
         }
         true
@@ -499,6 +506,13 @@ impl KotohaSession {
         let Some(chosen) = candidates.get(index).cloned() else {
             return false;
         };
+        let prediction_reading = presentation
+            .live_suggestions
+            .as_ref()
+            .and_then(|suggestions| suggestions.get(index))
+            .and_then(|(_, full_reading)| {
+                (full_reading != &view.reading).then(|| full_reading.clone())
+            });
         let lattice_surface = view
             .segments
             .iter()
@@ -517,10 +531,38 @@ impl KotohaSession {
         if !self.live.apply_neural_result(view.revision, chosen.clone()) {
             return false;
         }
+        self.selected_prediction_reading = prediction_reading;
         if let Some(presentation) = self.neural_presentation.as_mut() {
             presentation.surface = chosen;
             presentation.selected = index;
         }
+        true
+    }
+
+    /// Adopts a live completion without applying the neural hallucination
+    /// length guard: history, curated phrases and trie entries are already
+    /// deterministic completions of the typed reading.
+    fn adopt_live_suggestion(
+        &mut self,
+        revision: u64,
+        index: usize,
+        suggestions: Vec<(String, String)>,
+    ) -> bool {
+        let Some((chosen, full_reading)) = suggestions.get(index).cloned() else {
+            return false;
+        };
+        let typed_reading = self.live.view().reading;
+        if !self.live.apply_neural_result(revision, chosen.clone()) {
+            return false;
+        }
+        self.selected_prediction_reading = (full_reading != typed_reading).then_some(full_reading);
+        self.neural_presentation = Some(NeuralPresentation {
+            revision,
+            neural_surface: chosen.clone(),
+            surface: chosen,
+            selected: index,
+            live_suggestions: Some(suggestions),
+        });
         true
     }
 
@@ -546,11 +588,67 @@ impl KotohaSession {
     /// operation that clears the override, so a forward/back pair restores the
     /// selected candidate while the presented lattice becomes authoritative.
     fn drop_neural_preview(&mut self) {
+        self.selected_prediction_reading = None;
         if self.neural_presentation.take().is_none() {
             return;
         }
         self.live.next_candidate();
         self.live.prev_candidate();
+    }
+
+    /// Builds the Mozc live popup as `(surface, complete reading)` pairs.
+    /// Candidate 0 is always an exact conversion of the typed reading; the
+    /// following predictions are strictly longer zero-hallucination completions.
+    fn build_live_suggestions(&self, view: &SessionView) -> Vec<(String, String)> {
+        if self.composition_style != CompositionStyle::Mozc
+            || view.mode != SessionMode::LiveComposing
+            || !view.pending_romaji.is_empty()
+            || view.reading.is_empty()
+        {
+            return Vec::new();
+        }
+        let reading = view.reading.clone();
+        let exact = self
+            .cached_neural_surface(&reading)
+            .or_else(|| self.whole_candidates.first().cloned())
+            .unwrap_or_else(|| reading.clone());
+        let mut suggestions = vec![(exact, reading.clone())];
+
+        if reading.chars().count() >= 2 {
+            let mut predictive = Vec::new();
+            if let Some(context) = self.context.as_ref() {
+                for prediction in context.predict_prefix(&reading, 4) {
+                    predictive.push((prediction.surface, prediction.reading));
+                }
+            }
+            for prediction in self.dict.predict_prefix(&reading, 4, 384) {
+                if prediction.cost <= 7_000 {
+                    predictive.push((prediction.surface, prediction.reading));
+                }
+            }
+            for (surface, full_reading) in predictive {
+                if full_reading == reading
+                    || suggestions.iter().any(|(existing, _)| existing == &surface)
+                {
+                    continue;
+                }
+                suggestions.push((surface, full_reading));
+                if suggestions.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        for surface in &self.whole_candidates {
+            if suggestions.iter().any(|(existing, _)| existing == surface) {
+                continue;
+            }
+            suggestions.push((surface.clone(), reading.clone()));
+            if suggestions.len() >= 9 {
+                break;
+            }
+        }
+        suggestions.truncate(9);
+        suggestions
     }
 
     fn record_commit(&mut self, reading: &str, text: &str, was_corrected: bool) {
@@ -573,12 +671,12 @@ impl KotohaSession {
         if view.mode == SessionMode::LiveComposing {
             match self.composition_style {
                 CompositionStyle::Mozc => {
-                    let cached_neural = self.cached_neural_surface(&view.reading);
-                    apply_mozc_live_view(
-                        &mut view,
-                        cached_neural.as_deref(),
-                        &self.whole_candidates,
-                    );
+                    let candidates = self
+                        .build_live_suggestions(&view)
+                        .into_iter()
+                        .map(|(surface, _)| surface)
+                        .collect();
+                    apply_mozc_live_view(&mut view, candidates);
                     if !view.pending_romaji.is_empty() {
                         view.candidates.clear();
                     }
@@ -876,6 +974,14 @@ fn whole_presentation_candidates(
     presentation: &NeuralPresentation,
     whole_candidates: &[String],
 ) -> Vec<String> {
+    if let Some(suggestions) = &presentation.live_suggestions {
+        let mut candidates = Vec::new();
+        for (surface, _) in suggestions {
+            push_unique(&mut candidates, surface.clone());
+        }
+        candidates.truncate(9);
+        return candidates;
+    }
     let mut candidates = vec![presentation.neural_surface.clone()];
     for candidate in whole_candidates {
         push_unique(&mut candidates, candidate.clone());
@@ -884,23 +990,7 @@ fn whole_presentation_candidates(
     candidates
 }
 
-fn live_whole_candidates(cached_neural: Option<&str>, whole_candidates: &[String]) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some(surface) = cached_neural {
-        push_unique(&mut candidates, surface.to_owned());
-    }
-    for candidate in whole_candidates {
-        push_unique(&mut candidates, candidate.clone());
-    }
-    candidates.truncate(9);
-    candidates
-}
-
-fn apply_mozc_live_view(
-    view: &mut SessionView,
-    cached_neural: Option<&str>,
-    whole_candidates: &[String],
-) {
+fn apply_mozc_live_view(view: &mut SessionView, candidates: Vec<String>) {
     let reading = view.reading.clone();
     view.segments = if reading.is_empty() {
         Vec::new()
@@ -913,7 +1003,7 @@ fn apply_mozc_live_view(
         }]
     };
     view.focused_segment = 0;
-    view.candidates = live_whole_candidates(cached_neural, whole_candidates);
+    view.candidates = candidates;
     let mut display = view.reading.clone();
     display.push_str(&view.pending_romaji);
     view.display_text = display;
@@ -1361,10 +1451,10 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
                 {
                     return;
                 }
-                let decorated = session.decorated_view();
-                let Some(chosen) = decorated.candidates.get(index).cloned() else {
+                let suggestions = session.build_live_suggestions(&view);
+                if index >= suggestions.len() {
                     return;
-                };
+                }
                 session.pending_request_id = None;
                 session.script_override = None;
                 convert_session(session, false);
@@ -1372,18 +1462,12 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
                 if converted.mode != SessionMode::Selecting {
                     return;
                 }
-                let lattice_surface = converted
-                    .segments
+                session.whole_candidates = suggestions
                     .iter()
-                    .map(|segment| segment.surface.as_str())
-                    .collect::<String>();
-                if chosen == lattice_surface {
-                    if session.active_presentation(converted.revision).is_some() {
-                        session.drop_neural_preview();
-                    }
-                } else {
-                    session.adopt_presented_surface(converted.revision, chosen, false);
-                }
+                    .map(|(surface, _)| surface.clone())
+                    .collect();
+                session.adopt_live_suggestion(converted.revision, index, suggestions);
+                session.capture_selection_baseline();
                 session.selection_manual_choice = true;
                 return;
             }
@@ -1410,6 +1494,7 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
                 session.drop_neural_preview();
             } else {
                 session.neural_presentation = None;
+                session.selected_prediction_reading = None;
                 for _ in 0..steps {
                     session.live.next_candidate();
                 }
@@ -1498,6 +1583,7 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
         }
         let session = unsafe { &mut *session };
         session.pending_request_id = None;
+        let prediction_reading = session.selected_prediction_reading.take();
         let view = session.decorated_view();
         let pending = view.pending_romaji.clone();
         let active = active_display_text(&view);
@@ -1527,12 +1613,18 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
         };
         // F6-F10 transliterate the composition; the user is changing the script
         // of this commit, not teaching the lexicon that きょう is written キョウ.
+        let mut learning_reading = core_commit.reading.clone();
         if !scripted {
-            session.record_commit(&core_commit.reading, &text, was_corrected);
+            if let Some(full_reading) = prediction_reading.as_ref() {
+                learning_reading = full_reading.clone();
+                session.record_commit(full_reading, &text, false);
+            } else {
+                session.record_commit(&core_commit.reading, &text, was_corrected);
+            }
         }
         string_or_null(serde_json::to_string(&CommitResult {
             text,
-            reading: core_commit.reading,
+            reading: learning_reading,
             was_corrected,
         }))
     })
@@ -2127,6 +2219,60 @@ mod tests {
             kotoha_engine_free(engine);
         }
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn mozc_prediction_selection_cycles_and_learns_the_complete_reading() {
+        let dict = fixture_path();
+        let history = temp_path("prediction", "db");
+        let engine = engine_for_style(&dict, Some(history.clone()), CompositionStyle::Mozc);
+        let session = session_for(engine);
+
+        let live = unsafe { type_text(session, "yoroshi") };
+        assert_eq!(live["mode"], "LiveComposing");
+        assert_eq!(live["reading"], "よろし");
+        let prediction_index = candidate_position(&live, "よろしくお願いします")
+            .expect("builtin sentence prediction is visible");
+        assert!(prediction_index > 0);
+
+        let selected = unsafe { take_json(kotoha_session_select_candidate(session, 0)) };
+        assert_eq!(selected["mode"], "Selecting");
+        assert_eq!(selected["display_text"], "よろし");
+        assert_eq!(selected["candidates"], live["candidates"]);
+        let cycled = unsafe { take_json(kotoha_session_next_candidate(session)) };
+        assert_eq!(cycled["display_text"], live["candidates"][1]);
+        assert_eq!(cycled["candidates"], live["candidates"]);
+
+        let selected =
+            unsafe { take_json(kotoha_session_select_candidate(session, prediction_index)) };
+        assert_eq!(selected["display_text"], "よろしくお願いします");
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "よろしくお願いします");
+        assert_eq!(commit["reading"], "よろしくおねがいします");
+        unsafe { kotoha_session_free(session) };
+
+        let db = HistoryDb::open(&history).expect("history opens");
+        let full_hits = db
+            .query_for_reading("よろしくおねがいします", "", AppDomain::General, 4)
+            .expect("full history query");
+        assert!(
+            full_hits
+                .matches
+                .iter()
+                .any(|hit| hit.surface == "よろしくお願いします"),
+            "the complete prediction reading was learned"
+        );
+        let prefix_hits = db
+            .query_for_reading("よろし", "", AppDomain::General, 4)
+            .expect("prefix history query");
+        assert!(
+            prefix_hits.matches.is_empty(),
+            "the truncated typed prefix did not pollute history"
+        );
+
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(dict);
+        let _ = fs::remove_file(history);
     }
 
     #[test]

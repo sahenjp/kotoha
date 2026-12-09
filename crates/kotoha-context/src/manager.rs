@@ -18,7 +18,7 @@ use kotoha_core::{DynamicEntry, HistoryBoosts};
 use crate::ContextError;
 use crate::app_domain::{AppDomain, AppDomainDetector, domain_dynamic_entries};
 use crate::clipboard::{ClipboardContext, ClipboardProvider, PrivacyGuard};
-use crate::history::{HistoryDb, RagHint};
+use crate::history::{HistoryDb, PredictionCandidate, RagHint, normalize_reading};
 
 /// Rolling context window kept for affinity scoring and `<ctx_rag>` hints.
 pub const DEFAULT_MAX_CONTEXT_CHARS: usize = 512;
@@ -94,6 +94,66 @@ pub struct ContextManager {
     surrounding: String,
     is_sensitive: bool,
 }
+
+/// High-precision sentence completions. Readings are normalized hiragana;
+/// an absent domain means the phrase is appropriate everywhere.
+const BUILTIN_PREDICTIONS: &[(&str, &str, Option<AppDomain>)] = &[
+    ("おはようございます", "おはようございます", None),
+    ("こんにちは", "こんにちは", None),
+    ("こんばんは", "こんばんは", None),
+    ("おやすみなさい", "おやすみなさい", None),
+    ("ありがとうございます", "ありがとうございます", None),
+    ("ありがとうございました", "ありがとうございました", None),
+    ("すみません", "すみません", None),
+    ("はじめまして", "はじめまして", None),
+    ("よろしくおねがいします", "よろしくお願いします", None),
+    (
+        "よろしくおねがいいたします",
+        "よろしくお願いいたします",
+        None,
+    ),
+    ("おつかれさまです", "お疲れ様です", None),
+    ("おつかれさまでした", "お疲れ様でした", None),
+    ("だいじょうぶです", "大丈夫です", None),
+    ("もんだいありません", "問題ありません", None),
+    ("かくにんしました", "確認しました", None),
+    ("しょうちいたしました", "承知いたしました", None),
+    ("りょうかいしました", "了解しました", None),
+    ("もうしわけありません", "申し訳ありません", None),
+    ("もうしわけございません", "申し訳ございません", None),
+    ("しつれいいたします", "失礼いたします", None),
+    ("おせわになります", "お世話になります", None),
+    (
+        "おせわになっております",
+        "お世話になっております",
+        Some(AppDomain::Mail),
+    ),
+    (
+        "ごかくにんよろしくおねがいいたします",
+        "ご確認よろしくお願いいたします",
+        Some(AppDomain::Mail),
+    ),
+    (
+        "おへんじおまちしております",
+        "お返事お待ちしております",
+        Some(AppDomain::Mail),
+    ),
+    (
+        "ありがとうございます",
+        "ありがとうございます！",
+        Some(AppDomain::Chat),
+    ),
+    ("おつかれさまです", "お疲れ様です！", Some(AppDomain::Chat)),
+    ("りょうかいです", "了解です！", Some(AppDomain::Chat)),
+    ("しゅうせいしました", "修正しました", Some(AppDomain::Code)),
+    (
+        "れびゅーおねがいします",
+        "レビューお願いします",
+        Some(AppDomain::Code),
+    ),
+    ("かくにんしました", "確認しました", Some(AppDomain::Code)),
+    ("よろしければ", "よろしければ", None),
+];
 
 impl ContextManager {
     /// Builds a manager around an existing database.
@@ -196,6 +256,78 @@ impl ContextManager {
             clipboard_terms: self.clipboard.extract_terms(Instant::now()),
             is_sensitive: false,
         })
+    }
+
+    /// Predicts strictly longer phrases and sentences beginning with `prefix`.
+    ///
+    /// Personal history wins over the curated table; sensitive focus returns
+    /// nothing, just like every other context feature.
+    pub fn predict_prefix(&self, prefix: &str, limit: usize) -> Vec<PredictionCandidate> {
+        let normalized = normalize_reading(prefix);
+        if self.is_sensitive || normalized.chars().count() < 2 || limit == 0 {
+            return Vec::new();
+        }
+        let mut predictions = Vec::new();
+        if let Ok(mut learned) = self.history.predict_prefix(
+            &normalized,
+            &self.combined_context(),
+            self.app_domain,
+            limit,
+        ) {
+            for prediction in &mut learned {
+                prediction.score += 1_000;
+            }
+            predictions.extend(learned);
+        }
+        for &(reading, surface, domain) in BUILTIN_PREDICTIONS {
+            if !reading.starts_with(&normalized) || reading == normalized {
+                continue;
+            }
+            let extra = reading
+                .chars()
+                .count()
+                .saturating_sub(normalized.chars().count()) as i32;
+            let mut score = 120_i32.saturating_sub(extra.min(80));
+            if domain == Some(self.app_domain) {
+                score += 40;
+            }
+            if domain.is_none() {
+                score += 4;
+            }
+            predictions.push(PredictionCandidate {
+                reading: reading.to_owned(),
+                surface: surface.to_owned(),
+                score,
+                source: "builtin",
+            });
+        }
+        predictions.sort_by(|left, right| {
+            right
+                .score
+                .cmp(&left.score)
+                .then_with(|| left.reading.len().cmp(&right.reading.len()))
+                .then_with(|| left.surface.cmp(&right.surface))
+        });
+        let mut deduped: Vec<PredictionCandidate> = Vec::new();
+        for prediction in predictions {
+            match deduped
+                .iter_mut()
+                .find(|existing| existing.surface == prediction.surface)
+            {
+                Some(existing) if prediction.score > existing.score => *existing = prediction,
+                Some(_) => {}
+                None => deduped.push(prediction),
+            }
+        }
+        deduped.sort_by(|left, right| {
+            right
+                .score
+                .cmp(&left.score)
+                .then_with(|| left.reading.len().cmp(&right.reading.len()))
+                .then_with(|| left.surface.cmp(&right.surface))
+        });
+        deduped.truncate(limit);
+        deduped
     }
 
     /// Records a committed conversion and extends the rolling buffer.
@@ -363,7 +495,12 @@ mod tests {
     #[test]
     fn combined_context_uses_only_the_active_line_of_surrounding() {
         let mut manager = ContextManager::in_memory().expect("memory manager");
-        manager.set_focus("kitty", Some("zsh"), Some("ぜんぜんべつのばなし\nRustで"), false);
+        manager.set_focus(
+            "kitty",
+            Some("zsh"),
+            Some("ぜんぜんべつのばなし\nRustで"),
+            false,
+        );
         assert_eq!(manager.combined_context(), "Rustで");
 
         manager.set_focus("kitty", Some("zsh"), Some("べつのばなし\n"), false);
@@ -450,5 +587,39 @@ mod tests {
             snapshot.format_rag_prefix(),
             "<ctx_rag domain=\"code\">かなえ→佳苗</ctx_rag><ctx_clip>ContextManager</ctx_clip>"
         );
+    }
+    #[test]
+    fn predict_prefix_combines_history_and_builtin_phrases() {
+        let mut manager = ContextManager::in_memory().expect("memory manager");
+        manager.set_focus("thunderbird", Some("mail"), Some(""), false);
+        manager
+            .record_commit(
+                "よろしくおねがいいたします",
+                "よろしくお願いいたします",
+                false,
+            )
+            .expect("record learned");
+
+        let predictions = manager.predict_prefix("よろし", 8);
+        assert!(!predictions.is_empty());
+        assert_eq!(predictions[0].surface, "よろしくお願いいたします");
+        assert_eq!(predictions[0].source, "history");
+        assert!(
+            predictions
+                .iter()
+                .any(|prediction| prediction.surface == "よろしくお願いします")
+        );
+        assert!(
+            predictions
+                .iter()
+                .all(|prediction| prediction.reading != "よろし")
+        );
+    }
+
+    #[test]
+    fn predict_prefix_is_suppressed_for_sensitive_focus() {
+        let mut manager = ContextManager::in_memory().expect("memory manager");
+        manager.set_focus("firefox", Some("login"), Some(""), true);
+        assert!(manager.predict_prefix("よろし", 8).is_empty());
     }
 }

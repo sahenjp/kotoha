@@ -2,6 +2,7 @@ mod compile;
 mod format;
 mod pattern;
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
 
@@ -52,6 +53,13 @@ pub struct EntryRef<'a> {
     pub surface: &'a str,
     pub lid: u16,
     pub rid: u16,
+    pub cost: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixPrediction {
+    pub reading: String,
+    pub surface: String,
     pub cost: i16,
 }
 
@@ -148,6 +156,135 @@ impl CompiledDict {
             self.for_each_entry_at_node(node, |entry| out.push(entry));
         }
         out
+    }
+
+    pub fn predict_prefix(
+        &self,
+        prefix: &str,
+        max_results: usize,
+        max_nodes: usize,
+    ) -> Vec<PrefixPrediction> {
+        if prefix.is_empty() || max_results == 0 || max_nodes == 0 {
+            return Vec::new();
+        }
+        let mut node_index = 0_usize;
+        for ch in prefix.chars() {
+            let Some(node) = self.node(node_index) else {
+                return Vec::new();
+            };
+            let Some(child_index) = self.find_child(node, u32::from(ch)) else {
+                return Vec::new();
+            };
+            node_index = child_index;
+        }
+        let Some(prefix_node) = self.node(node_index) else {
+            return Vec::new();
+        };
+        let Some(child_start) = usize::try_from(prefix_node.child_start).ok() else {
+            return Vec::new();
+        };
+        let Some(child_len) = usize::try_from(prefix_node.child_len).ok() else {
+            return Vec::new();
+        };
+        let Some(child_end) = child_start.checked_add(child_len) else {
+            return Vec::new();
+        };
+        if child_end > self.header.trie_edge_count as usize {
+            return Vec::new();
+        }
+
+        let prefix_chars = prefix.chars().count();
+        let mut queue = VecDeque::new();
+        for edge_index in child_start..child_end {
+            let Some(edge) = self.edge(edge_index) else {
+                continue;
+            };
+            let Some(ch) = char::from_u32(edge.key) else {
+                continue;
+            };
+            let Ok(child) = usize::try_from(edge.child) else {
+                continue;
+            };
+            let mut reading = prefix.to_owned();
+            reading.push(ch);
+            queue.push_back((child, reading));
+        }
+
+        let mut predictions = Vec::new();
+        let mut visited = 0_usize;
+        while let Some((index, reading)) = queue.pop_front() {
+            if visited >= max_nodes {
+                break;
+            }
+            visited += 1;
+            let Some(node) = self.node(index) else {
+                continue;
+            };
+            if reading.chars().count() <= prefix_chars + 18 {
+                self.for_each_entry_at_node(node, |entry| {
+                    if !entry.surface.is_empty() && !is_pure_punctuation_or_symbol(entry.surface) {
+                        predictions.push(PrefixPrediction {
+                            reading: reading.clone(),
+                            surface: entry.surface.to_owned(),
+                            cost: entry.cost,
+                        });
+                    }
+                });
+            }
+            let Some(start) = usize::try_from(node.child_start).ok() else {
+                continue;
+            };
+            let Some(len) = usize::try_from(node.child_len).ok() else {
+                continue;
+            };
+            let Some(end) = start.checked_add(len) else {
+                continue;
+            };
+            if end > self.header.trie_edge_count as usize {
+                continue;
+            }
+            for edge_index in start..end {
+                let Some(edge) = self.edge(edge_index) else {
+                    continue;
+                };
+                let Some(ch) = char::from_u32(edge.key) else {
+                    continue;
+                };
+                let Ok(child) = usize::try_from(edge.child) else {
+                    continue;
+                };
+                let mut child_reading = reading.clone();
+                child_reading.push(ch);
+                queue.push_back((child, child_reading));
+            }
+        }
+
+        predictions.sort_by(|left, right| {
+            left.cost
+                .cmp(&right.cost)
+                .then_with(|| {
+                    left.reading
+                        .chars()
+                        .count()
+                        .cmp(&right.reading.chars().count())
+                })
+                .then_with(|| left.reading.cmp(&right.reading))
+                .then_with(|| left.surface.cmp(&right.surface))
+        });
+        let mut deduped = Vec::new();
+        for prediction in predictions {
+            if deduped
+                .iter()
+                .any(|existing: &PrefixPrediction| existing.surface == prediction.surface)
+            {
+                continue;
+            }
+            deduped.push(prediction);
+            if deduped.len() == max_results {
+                break;
+            }
+        }
+        deduped
     }
 
     pub fn connection_cost(&self, left_rid: u16, right_lid: u16) -> i32 {
@@ -317,6 +454,14 @@ impl CompiledDict {
     }
 }
 
+fn is_pure_punctuation_or_symbol(surface: &str) -> bool {
+    surface.chars().all(|ch| {
+        !ch.is_alphanumeric()
+            && !('\u{3040}'..='\u{30ff}').contains(&ch)
+            && !('\u{3400}'..='\u{9fff}').contains(&ch)
+    })
+}
+
 pub type DictionaryMap = Mmap;
 
 #[repr(C)]
@@ -400,5 +545,65 @@ mod tests {
         let mut dictionary = InMemoryDictionary::default();
         let result = dictionary.add_entry(DictionaryEntry::new("", "surface", 0));
         assert!(matches!(result, Err(DictionaryError::MissingReading)));
+    }
+    fn prediction_fixture() -> CompiledDict {
+        let entries = vec![
+            InputEntry::new("よろし", "喜", 0, 0, 10),
+            InputEntry::new("よろしく", "宜しく", 0, 0, 2_000),
+            InputEntry::new(
+                "よろしくおねがいします",
+                "よろしくお願いします",
+                0,
+                0,
+                1_000,
+            ),
+            InputEntry::new("よろしくきごう", "※", 0, 0, 100),
+        ];
+        let pos_size = 1;
+        let zeros = vec![0; pos_size];
+        let matrix = vec![0; pos_size * pos_size];
+        let segmenter = vec![true; pos_size * pos_size];
+        let bytes = compile_from_entries(&entries, pos_size, &matrix, &zeros, &zeros, &segmenter)
+            .expect("fixture compiles");
+        CompiledDict::from_bytes(bytes).expect("fixture opens")
+    }
+
+    #[test]
+    fn prefix_predictions_are_strictly_longer_and_cost_sorted() {
+        let dict = prediction_fixture();
+        let predictions = dict.predict_prefix("よろし", 8, 384);
+        let surfaces: Vec<_> = predictions
+            .iter()
+            .map(|prediction| prediction.surface.as_str())
+            .collect();
+        assert_eq!(surfaces, ["よろしくお願いします", "宜しく"]);
+        assert!(
+            predictions
+                .iter()
+                .all(|prediction| prediction.reading.len() > "よろし".len())
+        );
+        assert!(
+            !surfaces.contains(&"喜"),
+            "exact prefix matches are excluded"
+        );
+        assert!(!surfaces.contains(&"※"), "pure symbols are excluded");
+    }
+
+    #[test]
+    fn prefix_predictions_respect_limits_and_empty_inputs() {
+        let dict = prediction_fixture();
+        assert_eq!(dict.predict_prefix("よろし", 1, 384).len(), 1);
+        assert!(dict.predict_prefix("", 4, 384).is_empty());
+        assert!(dict.predict_prefix("よろし", 0, 384).is_empty());
+        assert!(dict.predict_prefix("よろし", 4, 0).is_empty());
+        let one_node = dict.predict_prefix("よろし", 8, 1);
+        assert_eq!(
+            one_node
+                .iter()
+                .map(|prediction| prediction.surface.as_str())
+                .collect::<Vec<_>>(),
+            ["宜しく"]
+        );
+        assert!(dict.predict_prefix("存在しない", 4, 384).is_empty());
     }
 }

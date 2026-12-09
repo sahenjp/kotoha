@@ -104,6 +104,24 @@ int main(int argc, char **argv) {
     const std::string committed = commitText(kotoha_session_commit(session));
     ok &= committed == "キョウ" || fail("commit after F7 is not キョウ: " + committed);
 
+    // Mozc live prediction: picking a sentence completion adopts the complete
+    // surface rather than the typed prefix.
+    view = viewFrom(kotoha_session_reset(session));
+    view = typeAscii(session, "yoroshi");
+    const auto prediction = std::find(view.candidates.begin(), view.candidates.end(),
+                                      "よろしくお願いします");
+    ok &= prediction != view.candidates.end() || fail("predictive sentence completion is missing");
+    if (prediction != view.candidates.end()) {
+        const size_t predictionIndex = static_cast<size_t>(prediction - view.candidates.begin());
+        view = viewFrom(kotoha_session_select_candidate(session, predictionIndex));
+        ok &= view.mode == "Selecting" || fail("prediction selection did not enter Selecting");
+        ok &= view.displayText == "よろしくお願いします" ||
+              fail("prediction selection display mismatch: " + view.displayText);
+        const std::string predictionCommit = commitText(kotoha_session_commit(session));
+        ok &= predictionCommit == "よろしくお願いします" ||
+              fail("prediction commit mismatch: " + predictionCommit);
+    }
+
     // Async neural split: the fixture engine has no model, so the split must
     // report that instead of handing a request to a worker.
     view = viewFrom(kotoha_session_reset(session));

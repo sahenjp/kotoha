@@ -466,7 +466,7 @@ fn live_session_revises_guards_neural_results_and_learns_explicit_selection() {
     assert_eq!(erased.raw_ascii, "kyo");
     live.push_ascii('u', &lexicon);
     live.convert(&lexicon);
-    assert!(live.prev_candidate().display_text.ends_with("kyou"));
+    assert_eq!(live.prev_candidate().display_text, "キョウ");
     assert_eq!(live.next_candidate().display_text, "今日");
     assert_eq!(live.next_candidate().display_text, "京");
 
@@ -477,6 +477,71 @@ fn live_session_revises_guards_neural_results_and_learns_explicit_selection() {
     assert_eq!(live.view().mode, SessionMode::Direct);
     assert!(!live.apply_neural_result(live.view().revision, "遅い".into()));
     assert_eq!(serde_json::to_value(live.view()).unwrap()["mode"], "Direct");
+}
+
+fn type_ascii_runs(live: &mut LiveSession, lexicon: &dyn Lexicon, text: &str) {
+    for ch in text.chars() {
+        live.push_ascii(ch, lexicon);
+    }
+}
+
+#[test]
+fn backspace_deletes_one_committed_hiragana_unit() {
+    let lexicon = session_dictionary();
+
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "ka");
+    assert_eq!(live.view().reading, "か");
+    let erased = live.backspace(&lexicon);
+    assert_eq!(erased.reading, "");
+    assert_eq!(erased.mode, SessionMode::Direct);
+
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "kyou");
+    assert_eq!(live.view().reading, "きょう");
+    for expected in ["きょ", "き", ""] {
+        let view = live.backspace(&lexicon);
+        assert_eq!(view.reading, expected);
+    }
+    assert_eq!(live.view().mode, SessionMode::Direct);
+
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "kka");
+    assert_eq!(live.view().reading, "っか");
+    assert_eq!(live.backspace(&lexicon).reading, "っ");
+    assert_eq!(live.backspace(&lexicon).reading, "");
+    assert_eq!(live.view().mode, SessionMode::Direct);
+}
+
+#[test]
+fn backspace_deletes_pending_romaji_before_committed_kana() {
+    let lexicon = session_dictionary();
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "kyouk");
+    assert_eq!(live.view().reading, "きょう");
+    assert_eq!(live.view().pending_romaji, "k");
+
+    let view = live.backspace(&lexicon);
+    assert_eq!(view.reading, "きょう");
+    assert_eq!(view.pending_romaji, "");
+    let view = live.backspace(&lexicon);
+    assert_eq!(view.reading, "きょ");
+}
+
+#[test]
+fn backspace_deletes_ascii_inside_english_spans() {
+    let lexicon = session_dictionary();
+
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "rust");
+    assert_eq!(live.view().reading, "rust");
+    assert_eq!(live.backspace(&lexicon).reading, "rus");
+
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "rustno");
+    assert_eq!(live.view().reading, "rustの");
+    assert_eq!(live.backspace(&lexicon).reading, "rust");
+    assert_eq!(live.backspace(&lexicon).reading, "rus");
 }
 
 #[test]

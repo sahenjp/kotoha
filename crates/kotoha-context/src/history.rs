@@ -99,6 +99,15 @@ ORDER BY priority_weight DESC, correction_count DESC, commit_count DESC, last_se
 LIMIT ?2
 ";
 
+const SELECT_PREFIX_PREDICTIONS: &str = "
+SELECT reading_hira, surface, app_domain, context_key,
+       commit_count, correction_count, priority_weight
+FROM history_entries
+WHERE reading_hira > ?1 AND reading_hira < ?2
+ORDER BY priority_weight DESC, commit_count DESC, last_seen_epoch DESC
+LIMIT ?3
+";
+
 /// A single RAG hint handed to the neural/context layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RagHint {
@@ -110,6 +119,19 @@ pub struct RagHint {
     pub score: i32,
     /// Source tier; always `"history"` for entries produced by this module.
     pub source: String,
+}
+
+/// A strictly longer sentence or phrase completion for predictive conversion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredictionCandidate {
+    /// Complete normalized hiragana reading of the prediction.
+    pub reading: String,
+    /// Surface presented to the user.
+    pub surface: String,
+    /// Confidence score; higher wins.
+    pub score: i32,
+    /// Prediction tier (`"history"` or `"builtin"`).
+    pub source: &'static str,
 }
 
 /// How a stored reading was found inside the reading currently being typed.
@@ -358,6 +380,81 @@ impl HistoryDb {
         Ok(result)
     }
 
+    /// Finds strictly longer remembered phrases beginning with `prefix`.
+    ///
+    /// The SQLite range scan uses `idx_history_reading`; exact prefix matches
+    /// and hiragana-only non-conversions are deliberately excluded.
+    pub fn predict_prefix(
+        &self,
+        prefix: &str,
+        left_context: &str,
+        app_domain: AppDomain,
+        limit: usize,
+    ) -> Result<Vec<PredictionCandidate>, ContextError> {
+        let prefix = normalize_reading(prefix);
+        if prefix.chars().count() < 2 || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let upper = prefix_upper_bound(&prefix);
+        let fetch = i64::try_from(limit.saturating_mul(4).max(16)).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare(SELECT_PREFIX_PREDICTIONS)?;
+        let rows = stmt.query_map(params![prefix, upper, fetch], |row| {
+            let domain: String = row.get(2)?;
+            Ok(Candidate {
+                reading: row.get(0)?,
+                surface: row.get(1)?,
+                domain: AppDomain::from_tag(&domain),
+                context_key: row.get(3)?,
+                commit_count: row.get(4)?,
+                correction_count: row.get(5)?,
+                priority_weight: row.get(6)?,
+            })
+        })?;
+        let tokens = context_tokens(left_context);
+        let mut predictions = Vec::new();
+        for row in rows {
+            let candidate = row?;
+            if !candidate.reading.starts_with(&prefix)
+                || candidate.reading == prefix
+                || candidate.surface == candidate.reading
+            {
+                continue;
+            }
+            let affinity = affinity_score(&candidate.context_key, &tokens);
+            predictions.push(PredictionCandidate {
+                score: score_match(&candidate, app_domain, affinity),
+                reading: candidate.reading,
+                surface: candidate.surface,
+                source: "history",
+            });
+        }
+        predictions.sort_by(|left, right| {
+            right
+                .score
+                .cmp(&left.score)
+                .then_with(|| left.surface.cmp(&right.surface))
+        });
+        let mut deduped = Vec::new();
+        for prediction in predictions {
+            match deduped
+                .iter_mut()
+                .find(|existing: &&mut PredictionCandidate| existing.surface == prediction.surface)
+            {
+                Some(existing) if prediction.score > existing.score => *existing = prediction,
+                Some(_) => {}
+                None => deduped.push(prediction),
+            }
+        }
+        deduped.sort_by(|left, right| {
+            right
+                .score
+                .cmp(&left.score)
+                .then_with(|| left.surface.cmp(&right.surface))
+        });
+        deduped.truncate(limit);
+        Ok(deduped)
+    }
+
     fn candidates(&self, target: &str, limit: usize) -> Result<Vec<Candidate>, ContextError> {
         let fetch = i64::try_from(limit.saturating_mul(8).max(64)).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(SELECT_CANDIDATES)?;
@@ -406,6 +503,23 @@ impl HistoryDb {
             |row| row.get(0),
         )?)
     }
+}
+
+fn prefix_upper_bound(prefix: &str) -> String {
+    let mut out = prefix.to_owned();
+    let Some(last) = out.pop() else {
+        return out;
+    };
+    let mut code = last as u32 + 1;
+    while code <= 0x10ffff {
+        if let Some(ch) = char::from_u32(code) {
+            out.push(ch);
+            return out;
+        }
+        code += 1;
+    }
+    out.push('\u{10ffff}');
+    out
 }
 
 fn rescues(affinity: i32, correction_count: i64) -> bool {
@@ -998,7 +1112,10 @@ mod tests {
     fn single_char_entry_never_hijacks_longer_words() {
         assert_eq!(classify_match("あ", 0, 3), MatchKind::Exact);
         assert_eq!(classify_match("あした", 0, 3), MatchKind::EmbeddedStem);
-        assert_eq!(classify_match("おはようあ", 12, 15), MatchKind::EmbeddedStem);
+        assert_eq!(
+            classify_match("おはようあ", 12, 15),
+            MatchKind::EmbeddedStem
+        );
     }
 
     #[test]
@@ -1009,5 +1126,74 @@ mod tests {
         for score in [0, 1, 10, 60, 1_000] {
             assert!(boost(score) < 0, "score {score}");
         }
+    }
+    #[test]
+    fn prefix_prediction_uses_strictly_longer_history_entries() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit(
+            "よろしくおねがいします",
+            "よろしくお願いします",
+            AppDomain::Mail,
+            "",
+            false,
+        )
+        .expect("record sentence");
+        db.record_commit("よろしく", "宜しく", AppDomain::Mail, "", false)
+            .expect("record exact");
+        db.record_commit("よろしい", "よろしい", AppDomain::Mail, "", false)
+            .expect("record hiragana");
+
+        let predictions = db
+            .predict_prefix("よろし", "", AppDomain::Mail, 8)
+            .expect("predict");
+        assert_eq!(predictions.len(), 2);
+        assert_eq!(predictions[0].surface, "よろしくお願いします");
+        assert_eq!(predictions[0].reading, "よろしくおねがいします");
+        assert_eq!(predictions[0].source, "history");
+        assert!(
+            db.predict_prefix("よろしく", "", AppDomain::Mail, 8)
+                .expect("exact-prefix predict")
+                .iter()
+                .all(|prediction| prediction.surface != "宜しく")
+        );
+        assert!(
+            db.predict_prefix("よ", "", AppDomain::Mail, 8)
+                .expect("short predict")
+                .is_empty()
+        );
+        assert!(
+            db.predict_prefix("よろし", "", AppDomain::Mail, 0)
+                .expect("zero predict")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn prefix_prediction_prefers_matching_domain_and_deduplicates_surface() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        for _ in 0..2 {
+            db.record_commit(
+                "よろしくおねがいします",
+                "よろしくお願いします",
+                AppDomain::Chat,
+                "",
+                false,
+            )
+            .expect("record chat");
+        }
+        db.record_commit(
+            "よろしくおねがいします",
+            "よろしくお願いします",
+            AppDomain::General,
+            "",
+            false,
+        )
+        .expect("record general");
+
+        let predictions = db
+            .predict_prefix("よろし", "", AppDomain::Chat, 8)
+            .expect("predict");
+        assert_eq!(predictions.len(), 1, "same surface is deduplicated");
+        assert_eq!(predictions[0].surface, "よろしくお願いします");
     }
 }
