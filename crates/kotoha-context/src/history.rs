@@ -249,6 +249,9 @@ impl HistoryDb {
         if reading_hira.is_empty() || surface.is_empty() {
             return Ok(());
         }
+        if !was_corrected && skip_uncorrected_commit(&reading_hira, surface) {
+            return Ok(());
+        }
         let context_key = context_tokens(left_context).join(TOKEN_SEPARATOR);
         let correction = i64::from(was_corrected);
         let now = epoch_seconds();
@@ -301,9 +304,13 @@ impl HistoryDb {
         }
 
         let candidates = self.candidates(&target, limit)?;
-        let mut accepted: Vec<HistoryMatch> = Vec::new();
+        let mut accepted = Vec::new();
         for candidate in candidates {
-            if candidate.reading.is_empty() {
+            if candidate.reading.is_empty()
+                || (candidate.correction_count == 0
+                    && (candidate.reading.chars().count() <= 1
+                        || is_protected_aizuchi_mismatch(&candidate.reading, &candidate.surface)))
+            {
                 continue;
             }
             let affinity = affinity_score(&candidate.context_key, &tokens);
@@ -329,36 +336,41 @@ impl HistoryDb {
                 }
                 continue;
             };
-            accepted.push(HistoryMatch {
-                score: score_match(&candidate, app_domain, affinity),
-                reading: candidate.reading,
-                surface: candidate.surface,
-                kind,
-                affinity,
-            });
+            let rag_eligible = candidate.correction_count > 0 || candidate.commit_count >= 5;
+            accepted.push((
+                HistoryMatch {
+                    score: score_match(&candidate, app_domain, affinity),
+                    reading: candidate.reading,
+                    surface: candidate.surface,
+                    kind,
+                    affinity,
+                },
+                rag_eligible,
+            ));
         }
 
         // The same surface can be stored once per domain; keep the best score.
-        let mut deduped: Vec<HistoryMatch> = Vec::new();
+        let mut deduped: Vec<(HistoryMatch, bool)> = Vec::new();
         for hit in accepted {
             match deduped
                 .iter_mut()
-                .find(|other| other.surface == hit.surface)
+                .find(|other| other.0.surface == hit.0.surface)
             {
-                Some(existing) if hit.score > existing.score => *existing = hit,
+                Some(existing) if hit.0.score > existing.0.score => *existing = hit,
                 Some(_) => {}
                 None => deduped.push(hit),
             }
         }
         deduped.sort_by(|left, right| {
             right
+                .0
                 .score
-                .cmp(&left.score)
-                .then_with(|| left.surface.cmp(&right.surface))
+                .cmp(&left.0.score)
+                .then_with(|| left.0.surface.cmp(&right.0.surface))
         });
         deduped.truncate(limit);
 
-        for hit in deduped {
+        for (hit, rag_eligible) in deduped {
             result.dynamic_entries.push(DynamicEntry {
                 reading: hit.reading.clone(),
                 surface: hit.surface.clone(),
@@ -369,12 +381,14 @@ impl HistoryDb {
             result
                 .history_boosts
                 .insert((hit.reading.clone(), hit.surface.clone()), boost(hit.score));
-            result.rag_hints.push(RagHint {
-                reading: hit.reading.clone(),
-                surface: hit.surface.clone(),
-                score: hit.score,
-                source: "history".to_owned(),
-            });
+            if rag_eligible {
+                result.rag_hints.push(RagHint {
+                    reading: hit.reading.clone(),
+                    surface: hit.surface.clone(),
+                    score: hit.score,
+                    source: "history".to_owned(),
+                });
+            }
             result.matches.push(hit);
         }
         Ok(result)
@@ -561,6 +575,50 @@ fn epoch_seconds() -> i64 {
 /// `カナエ` and `かなえ` must resolve to the same history key.
 pub fn normalize_reading(reading: &str) -> String {
     kata_to_hira(reading.trim())
+}
+
+fn strip_trailing_sentence_punctuation(mut text: &str) -> &str {
+    while let Some(ch) = text.chars().next_back() {
+        if !matches!(ch, '。' | '！' | '？' | '、' | '.' | '!' | '?' | ',') {
+            break;
+        }
+        text = &text[..text.len() - ch.len_utf8()];
+    }
+    text
+}
+
+const PROTECTED_AIZUCHI: &[&str] = &[
+    "はい",
+    "いいえ",
+    "いえ",
+    "うん",
+    "ううん",
+    "そう",
+    "これ",
+    "それ",
+    "あれ",
+    "どれ",
+    "あと",
+    "ほんと",
+    "まじ",
+    "まじで",
+];
+
+fn is_protected_aizuchi_mismatch(reading_hira: &str, surface: &str) -> bool {
+    PROTECTED_AIZUCHI.contains(&strip_trailing_sentence_punctuation(reading_hira))
+        && surface != reading_hira
+}
+
+fn has_japanese_letter(text: &str) -> bool {
+    text.chars()
+        .any(|ch| is_hiragana(ch) || is_katakana(ch) || is_kanji(ch))
+}
+
+fn skip_uncorrected_commit(reading_hira: &str, surface: &str) -> bool {
+    (!has_japanese_letter(reading_hira) && !has_japanese_letter(surface))
+        || reading_hira.chars().count() <= 1
+        || surface == reading_hira
+        || is_protected_aizuchi_mismatch(reading_hira, surface)
 }
 
 fn is_hiragana(ch: char) -> bool {
@@ -1195,5 +1253,89 @@ mod tests {
             .expect("predict");
         assert_eq!(predictions.len(), 1, "same surface is deduplicated");
         assert_eq!(predictions[0].surface, "よろしくお願いします");
+    }
+
+    #[test]
+    fn uncorrected_trivial_commits_are_not_persisted() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        for (reading, surface) in [
+            ("に", "2"),
+            ("はい。", "配。"),
+            ("。", "。"),
+            ("?", "?"),
+            ("」", "」"),
+            ("r", "r"),
+            ("なんか", "なんか"),
+        ] {
+            db.record_commit(reading, surface, AppDomain::Chat, "", false)
+                .expect("record skipped");
+        }
+        assert_eq!(db.entry_count().expect("count"), 0);
+
+        db.record_commit("に", "2", AppDomain::Chat, "", true)
+            .expect("corrected record");
+        assert_eq!(db.entry_count().expect("count"), 1);
+        assert_eq!(db.correction_count("に", "2").expect("corrections"), 1);
+        let hit = db
+            .query_for_reading("に", "", AppDomain::Chat, 4)
+            .expect("query");
+        assert_eq!(hit.matches[0].surface, "2");
+    }
+
+    #[test]
+    fn stale_uncorrected_single_kana_and_aizuchi_rows_are_ignored() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.conn
+            .execute_batch(
+                "INSERT INTO history_entries (
+                    reading_hira, surface, app_domain, context_key,
+                    commit_count, correction_count, priority_weight,
+                    first_seen_epoch, last_seen_epoch
+                 ) VALUES
+                    ('に', '2', 'chat', '', 3, 0, 1, 1, 1),
+                    ('はい。', '配。', 'chat', '', 3, 0, 1, 1, 1);",
+            )
+            .expect("seed stale rows");
+
+        for (reading, surface, corrected) in [("かなえ", "佳苗", true), ("アライ", "荒井", false)]
+        {
+            db.record_commit(reading, surface, AppDomain::Chat, "", corrected)
+                .expect("record");
+        }
+
+        assert!(
+            db.query_for_reading("に", "", AppDomain::Chat, 4)
+                .expect("single-kana query")
+                .matches
+                .is_empty()
+        );
+        assert!(
+            db.query_for_reading("はい。", "", AppDomain::Chat, 4)
+                .expect("aizuchi query")
+                .matches
+                .iter()
+                .all(|hit| hit.surface != "配。")
+        );
+        let name = db
+            .query_for_reading("かなえ", "", AppDomain::Chat, 4)
+            .expect("name query");
+        assert_eq!(name.matches[0].surface, "佳苗");
+        let arai = db
+            .query_for_reading("あらい", "", AppDomain::Chat, 4)
+            .expect("surname query");
+        assert_eq!(arai.matches[0].surface, "荒井");
+        assert!(
+            arai.rag_hints.is_empty(),
+            "one uncorrected commit must not enter the neural prompt"
+        );
+
+        for _ in 0..4 {
+            db.record_commit("アライ", "荒井", AppDomain::Chat, "", false)
+                .expect("repeat record");
+        }
+        let arai = db
+            .query_for_reading("あらい", "", AppDomain::Chat, 4)
+            .expect("repeated surname query");
+        assert_eq!(arai.rag_hints[0].surface, "荒井");
     }
 }

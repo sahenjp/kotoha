@@ -125,6 +125,77 @@ impl Choice {
     }
 }
 
+fn single_pure_hiragana(reading: &str) -> Option<char> {
+    let mut chars = reading.chars();
+    let ch = chars.next()?;
+    (chars.next().is_none() && ('\u{3041}'..='\u{3096}').contains(&ch)).then_some(ch)
+}
+
+fn live_literal_reading(reading: &str) -> Option<String> {
+    if single_pure_hiragana(reading).is_some() {
+        return Some(reading.to_owned());
+    }
+    let (last_start, ch) = reading.char_indices().next_back()?;
+    let prefix = &reading[..last_start];
+    (!prefix.is_empty()
+        && prefix.bytes().all(|byte| byte.is_ascii())
+        && ('\u{3041}'..='\u{3096}').contains(&ch))
+    .then(|| reading.to_owned())
+}
+
+fn promote_single_kana_literals(choices: &mut [Choice]) {
+    for choice in choices {
+        let reading = choice.group.segment.reading.clone();
+        let Some(literal) = live_literal_reading(&reading) else {
+            continue;
+        };
+        if let Some(position) = choice
+            .group
+            .candidates
+            .iter()
+            .position(|candidate| candidate == &literal)
+        {
+            let literal = choice.group.candidates.remove(position);
+            choice.group.candidates.insert(0, literal);
+        } else {
+            choice.group.candidates.insert(0, literal);
+        }
+        choice.selected = 0;
+    }
+}
+
+fn selecting_converts_single_kana(ch: char) -> bool {
+    matches!(ch, 'き' | 'ち' | 'ひ' | 'み' | 'め' | 'ゆ' | 'て')
+}
+
+fn select_natural_single_kana(choices: &mut [Choice], whole_reading: &str) {
+    if single_pure_hiragana(whole_reading).is_none() || choices.len() != 1 {
+        return;
+    }
+    let choice = &mut choices[0];
+    let reading = choice.group.segment.reading.clone();
+    let Some(ch) = single_pure_hiragana(&reading) else {
+        return;
+    };
+    if selecting_converts_single_kana(ch) {
+        if let Some(position) = choice
+            .group
+            .candidates
+            .iter()
+            .position(|candidate| candidate != &reading)
+        {
+            choice.selected = position;
+        }
+    } else if let Some(position) = choice
+        .group
+        .candidates
+        .iter()
+        .position(|candidate| candidate == &reading)
+    {
+        choice.selected = position;
+    }
+}
+
 fn push_reading_input(
     input: &mut Vec<InputRun>,
     composition: &Composition,
@@ -705,6 +776,8 @@ impl LiveSession {
                 self.refresh_draft(lexicon, true);
             }
             self.mode = SessionMode::Selecting;
+            select_natural_single_kana(&mut self.segments, &self.composition.reading);
+            self.draft = self.full_active_surface();
             self.advance_revision();
         }
     }
@@ -741,6 +814,9 @@ impl LiveSession {
             manual_cuts,
             self.options.enable_kototok_segmentation,
         );
+        if self.mode == SessionMode::LiveComposing {
+            promote_single_kana_literals(&mut self.segments);
+        }
         self.focus = self.focus.min(self.segments.len().saturating_sub(1));
     }
 

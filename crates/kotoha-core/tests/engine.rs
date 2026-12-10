@@ -902,3 +902,128 @@ fn commit_while_mid_preedit_uses_unified_sentence_conversion() {
     assert_eq!(commit.text, "ハイデス");
     assert_eq!(commit.reading, "はいです");
 }
+
+fn single_kana_regression_lexicon() -> MemoryLexicon {
+    let mut lexicon = MemoryLexicon::new();
+    for (reading, surface, cost) in [
+        ("に", "2", 0),
+        ("に", "二", 10),
+        ("ご", "5", 0),
+        ("ご", "後", 10),
+        ("た", "他", 0),
+        ("そ", "祖", 0),
+        ("え", "絵", 0),
+        ("こ", "子", 0),
+        ("ぴ", "日", 0),
+        ("め", "目", 0),
+        ("め", "芽", 10),
+        ("て", "て", 0),
+        ("て", "手", 10),
+        ("き", "気", 0),
+        ("き", "木", 10),
+        ("ひ", "日", 0),
+        ("ひ", "火", 10),
+    ] {
+        lexicon.insert(reading, surface, 1, 1, cost);
+    }
+    lexicon
+}
+
+#[test]
+fn protected_single_kana_lattice_keeps_hiragana_first_and_alternatives_available() {
+    let lexicon = single_kana_regression_lexicon();
+    for (reading, blocked) in [
+        ("に", "2"),
+        ("ご", "5"),
+        ("た", "他"),
+        ("そ", "祖"),
+        ("え", "絵"),
+        ("こ", "子"),
+        ("ぴ", "日"),
+    ] {
+        let paths = Lattice.convert_nbest(&lexicon, reading, 8, ConvertOptions::default());
+        assert_eq!(paths[0].surface, reading, "{reading} must stay literal");
+        assert!(
+            paths.iter().any(|path| path.surface == blocked),
+            "{reading} lost alternative {blocked}"
+        );
+    }
+
+    let paths = Lattice.convert_nbest(&lexicon, "め", 4, ConvertOptions::default());
+    assert_eq!(paths[0].surface, "目");
+    assert!(paths.iter().any(|path| path.surface == "め"));
+}
+
+#[test]
+fn explicit_single_kana_history_and_dynamic_entries_can_still_win() {
+    let lexicon = single_kana_regression_lexicon();
+    let mut boosts = HistoryBoosts::new();
+    boosts.insert(("に".to_owned(), "2".to_owned()), -11_860);
+    let dynamic_entries = vec![DynamicEntry {
+        reading: "に".to_owned(),
+        surface: "2".to_owned(),
+        lid: 1,
+        rid: 1,
+        cost: -9_000,
+    }];
+    let paths = Lattice.convert_nbest(
+        &lexicon,
+        "に",
+        4,
+        ConvertOptions {
+            history_boosts: Some(&boosts),
+            dynamic_entries,
+            ..ConvertOptions::default()
+        },
+    );
+    assert_eq!(paths[0].surface, "2");
+    assert!(paths.iter().any(|path| path.surface == "に"));
+}
+
+#[test]
+fn live_single_kana_commits_hiragana_but_space_converts_common_nouns() {
+    let lexicon = single_kana_regression_lexicon();
+    for reading in ["に", "ご", "た", "そ", "え"] {
+        let mut live = LiveSession::new();
+        let view = live.push_kana(reading, &lexicon);
+        assert_eq!(view.display_text, reading, "live preedit for {reading}");
+        assert_eq!(view.candidates[0], reading);
+        let commit = live.commit();
+        assert_eq!(commit.text, reading, "direct commit for {reading}");
+
+        let mut live = LiveSession::new();
+        live.push_kana(reading, &lexicon);
+        let selecting = live.convert(&lexicon);
+        assert_eq!(
+            selecting.display_text, reading,
+            "space conversion for {reading}"
+        );
+    }
+
+    for (reading, converted) in [("め", "目"), ("て", "手"), ("き", "気"), ("ひ", "日")] {
+        let mut live = LiveSession::new();
+        let view = live.push_kana(reading, &lexicon);
+        assert_eq!(view.display_text, reading, "live preedit for {reading}");
+        let selecting = live.convert(&lexicon);
+        assert_eq!(
+            selecting.display_text, converted,
+            "space conversion for {reading}"
+        );
+    }
+}
+
+#[test]
+fn live_ascii_prefix_single_kana_does_not_convert_in_preedit() {
+    let mut lexicon = single_kana_regression_lexicon();
+    lexicon.insert("え", "絵", 1, 1, 0);
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "1,000e");
+    assert_eq!(live.view().display_text, "1,000え");
+    type_ascii_runs(&mut live, &lexicon, "n");
+    let view = live.view();
+    assert_eq!(view.display_text, "1,000えn");
+    assert!(!view.display_text.contains('絵'));
+    let commit = live.commit();
+    assert!(commit.text.starts_with("1,000え"), "got {}", commit.text);
+    assert!(!commit.text.contains('絵'));
+}

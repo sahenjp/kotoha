@@ -7,6 +7,91 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 const UNKNOWN_BASE_COST: i64 = 40_000;
 const UNKNOWN_CHAR_COST: i64 = 10_000;
+const SINGLE_KANA_LITERAL_COST: i64 = 0;
+const SINGLE_KANA_DIGIT_PENALTY: i64 = 12_000;
+const SINGLE_KANA_NON_LITERAL_PENALTY: i64 = 2_000;
+
+fn single_pure_hiragana(reading: &str) -> Option<char> {
+    let mut chars = reading.chars();
+    let ch = chars.next()?;
+    (chars.next().is_none() && ('\u{3041}'..='\u{3096}').contains(&ch)).then_some(ch)
+}
+
+fn protects_single_kana_literal(ch: char) -> bool {
+    matches!(
+        ch,
+        'あ' | 'い'
+            | 'う'
+            | 'え'
+            | 'お'
+            | 'か'
+            | 'が'
+            | 'く'
+            | 'ぐ'
+            | 'け'
+            | 'げ'
+            | 'こ'
+            | 'ご'
+            | 'さ'
+            | 'ざ'
+            | 'し'
+            | 'じ'
+            | 'す'
+            | 'ず'
+            | 'せ'
+            | 'ぜ'
+            | 'そ'
+            | 'ぞ'
+            | 'た'
+            | 'だ'
+            | 'つ'
+            | 'て'
+            | 'で'
+            | 'と'
+            | 'ど'
+            | 'な'
+            | 'に'
+            | 'ぬ'
+            | 'ね'
+            | 'の'
+            | 'は'
+            | 'ば'
+            | 'ぱ'
+            | 'び'
+            | 'ぴ'
+            | 'ふ'
+            | 'ぶ'
+            | 'ぷ'
+            | 'へ'
+            | 'べ'
+            | 'ぺ'
+            | 'ほ'
+            | 'ぼ'
+            | 'ぽ'
+            | 'ま'
+            | 'む'
+            | 'も'
+            | 'や'
+            | 'ら'
+            | 'り'
+            | 'る'
+            | 'れ'
+            | 'ろ'
+            | 'わ'
+            | 'を'
+            | 'ん'
+            | 'ぎ'
+            | 'ぁ'
+            | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'ゃ'
+            | 'ゅ'
+            | 'ょ'
+            | 'っ'
+    )
+}
 
 pub type HistoryBoosts = HashMap<(String, String), i32>;
 
@@ -208,6 +293,8 @@ impl<'a> Search<'a> {
             .peekable();
         let mut run_ends = RunEnds::default();
         let mut active_progress = HashMap::new();
+        let single_kana =
+            single_pure_hiragana(reading).filter(|&ch| protects_single_kana_literal(ch));
         for (index, (start, ch)) in reading.char_indices().enumerate() {
             if cuts.peek() == Some(&start) {
                 cuts.next();
@@ -217,12 +304,30 @@ impl<'a> Search<'a> {
             }
             let cut = cuts.peek().copied().unwrap_or(reading.len());
             let mut add = |mut node: Node<'a>| {
+                let node_reading = &reading[node.start..node.end];
                 if let Some(boosts) = options.history_boosts.filter(|boosts| !boosts.is_empty()) {
-                    let key = (
-                        reading[node.start..node.end].to_owned(),
-                        node.surface.as_ref().to_owned(),
-                    );
+                    let key = (node_reading.to_owned(), node.surface.as_ref().to_owned());
                     node.word_cost += i64::from(boosts.get(&key).copied().unwrap_or_default());
+                }
+                if single_kana.is_some() && node.start == 0 && node.end == reading.len() {
+                    let explicitly_overridden = options
+                        .history_boosts
+                        .and_then(|boosts| {
+                            boosts.get(&(node_reading.to_owned(), node.surface.as_ref().to_owned()))
+                        })
+                        .is_some()
+                        || options.dynamic_entries.iter().any(|entry| {
+                            entry.reading == node_reading && entry.surface == node.surface.as_ref()
+                        });
+                    if !explicitly_overridden && node.surface.as_ref() != reading {
+                        if !node.surface.is_empty()
+                            && node.surface.bytes().all(|byte| byte.is_ascii_digit())
+                        {
+                            node.word_cost += SINGLE_KANA_DIGIT_PENALTY;
+                        } else {
+                            node.word_cost += SINGLE_KANA_NON_LITERAL_PENALTY;
+                        }
+                    }
                 }
                 let first = search.states.len();
                 active_progress.clear();
@@ -251,6 +356,18 @@ impl<'a> Search<'a> {
                 }
                 ending_at[node.end].extend(first..search.states.len());
             };
+
+            if single_kana.is_some() && start == 0 {
+                add(Node {
+                    start: 0,
+                    end: reading.len(),
+                    surface: Cow::Borrowed(reading),
+                    lid: 0,
+                    rid: 0,
+                    word_cost: SINGLE_KANA_LITERAL_COST,
+                    is_unknown: false,
+                });
+            }
 
             lexicon.visit_prefix_matches(&reading[start..cut], &mut |len, entry| {
                 if len != 0 && len <= cut - start && reading.is_char_boundary(start + len) {

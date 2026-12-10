@@ -1390,6 +1390,61 @@ fn trailing_punctuation_class(ch: char) -> Option<u8> {
     }
 }
 
+fn strip_trailing_sentence_punctuation(mut text: &str) -> &str {
+    while let Some(ch) = text.chars().next_back() {
+        if !matches!(ch, '。' | '！' | '？' | '、' | '.' | '!' | '?' | ',') {
+            break;
+        }
+        text = &text[..text.len() - ch.len_utf8()];
+    }
+    text
+}
+
+const PROTECTED_KANA_WORDS: &[&str] = &[
+    "はい",
+    "いいえ",
+    "いえ",
+    "うん",
+    "ううん",
+    "そう",
+    "こう",
+    "どう",
+    "ああ",
+    "まあ",
+    "ねえ",
+    "ほら",
+    "あの",
+    "その",
+    "この",
+    "どの",
+    "これ",
+    "それ",
+    "あれ",
+    "どれ",
+    "ここ",
+    "そこ",
+    "どこ",
+    "ほんと",
+    "あと",
+    "も",
+    "に",
+    "は",
+    "が",
+    "を",
+    "で",
+    "と",
+    "の",
+    "へ",
+    "や",
+    "か",
+    "な",
+    "よ",
+    "ね",
+    "わ",
+    "だ",
+    "た",
+];
+
 fn sanitize_neural_surface(reading: &str, lattice_draft: &str, candidate: &str) -> Option<String> {
     let mut surface = candidate.trim().to_owned();
     if surface.is_empty() {
@@ -1427,6 +1482,24 @@ fn sanitize_neural_surface(reading: &str, lattice_draft: &str, candidate: &str) 
                 || ('\u{30a1}'..='\u{30ff}').contains(&ch)
                 || ch == 'ー'
         });
+    let base_reading = strip_trailing_sentence_punctuation(reading);
+    let base_lattice = strip_trailing_sentence_punctuation(lattice_draft);
+    let base_surface = strip_trailing_sentence_punctuation(&surface);
+    if PROTECTED_KANA_WORDS.contains(&base_reading)
+        && base_lattice == base_reading
+        && base_surface != base_lattice
+    {
+        return None;
+    }
+    if matches!(base_reading, "まじ" | "まじで")
+        && matches!(base_lattice, "マジ" | "まじ" | "マジで" | "まじで")
+        && base_surface.contains("本気")
+    {
+        return None;
+    }
+    if reading_is_pure_kana && reading_chars == 1 && surface != reading {
+        return None;
+    }
     if reading_is_pure_kana
         && reading_chars == 1
         && surface.chars().any(|ch| ch.is_ascii_alphanumeric())
@@ -4153,6 +4226,80 @@ mod tests {
             kotoha_session_free(session);
             kotoha_engine_free(engine);
         }
+    }
+
+    #[test]
+    fn neural_guard_preserves_aizuchi_demonstratives_and_single_kana() {
+        for (reading, lattice, surface) in [
+            ("はい", "はい", "配"),
+            ("はい", "はい", "灰"),
+            ("はい", "はい", "杯"),
+            ("はい。", "はい。", "配。"),
+            ("うん", "うん", "運"),
+            ("そう", "そう", "双"),
+            ("ほんと", "ほんと", "本と"),
+            ("あと", "あと", "跡"),
+            ("それ", "それ", "ソレ"),
+            ("あれ", "あれ", "アレ"),
+            ("まじで", "まじで", "本気で"),
+            ("まじ", "マジ", "本気"),
+            ("も", "も", "藻"),
+            ("に", "に", "2"),
+            ("か", "か", "化"),
+        ] {
+            assert_eq!(
+                sanitize_neural_surface(reading, lattice, surface),
+                None,
+                "{reading} must not become {surface}"
+            );
+        }
+        assert_eq!(
+            sanitize_neural_surface("はい", "はい", "はい"),
+            Some("はい".to_owned())
+        );
+        assert_eq!(
+            sanitize_neural_surface("きょう", "今日", "今日"),
+            Some("今日".to_owned())
+        );
+    }
+
+    #[test]
+    fn ffi_commit_learning_skips_uncorrected_noise_but_keeps_corrections() {
+        let path = fixture_path();
+        let history = temp_path("learning", "sqlite");
+        let engine = engine_for(&path, Some(history.clone()));
+        let session = session_for(engine);
+        set_app(session, "test-app");
+
+        unsafe {
+            let session = &mut *session;
+            session.record_commit("に", "2", false);
+            session.record_commit("はい。", "配。", false);
+            session.record_commit("。", "。", false);
+            session.record_commit("r", "r", false);
+            let context = session.context.as_mut().expect("context");
+            assert_eq!(context.history().entry_count().expect("count"), 0);
+
+            session.record_commit("に", "2", true);
+            let context = session.context.as_mut().expect("context");
+            assert_eq!(context.history().entry_count().expect("count"), 1);
+            let snapshot = context.build_snapshot("に").expect("snapshot");
+            assert_eq!(snapshot.dynamic_entries[0].surface, "2");
+            assert!(
+                snapshot
+                    .history_boosts
+                    .contains_key(&("に".to_owned(), "2".to_owned()))
+            );
+        }
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(&history);
+        let _ = fs::remove_file(history.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(history.with_extension("sqlite-shm"));
     }
 
     #[test]
