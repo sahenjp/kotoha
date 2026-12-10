@@ -19,9 +19,10 @@ pkgdesc='Japanese input method for Fcitx5: Rust-Mozc lattice with an optional lo
 arch=('x86_64')
 url='https://github.com/kotoha-ime/kotoha'
 license=('MIT')
-depends=('fcitx5' 'llama-cpp' 'sqlite')
+depends=('fcitx5' 'llama-cpp' 'sqlite' 'libglvnd')
 makedepends=('rust' 'cargo' 'cmake' 'ninja' 'gcc')
-optdepends=('wl-clipboard: opt-in Wayland clipboard RAG')
+optdepends=('wl-clipboard: opt-in Wayland clipboard RAG'
+            'noto-fonts-cjk: Japanese UI font for kotoha-settings')
 install=kotoha-ime.install
 options=(!lto)
 source=()

@@ -36,8 +36,11 @@ pub(crate) fn session_options_from_config(config: &KotohaConfig) -> SessionOptio
     }
 }
 
-pub(crate) fn config_file_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
+pub(crate) fn config_file_fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
+    std::fs::metadata(path).ok().and_then(|metadata| {
+        metadata
+            .modified()
+            .ok()
+            .map(|mtime| (mtime, metadata.len()))
+    })
 }

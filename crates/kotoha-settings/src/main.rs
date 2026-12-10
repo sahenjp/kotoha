@@ -1,21 +1,42 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 
 use eframe::egui;
 use kotoha_settings::{CliOptions, check_json, usage};
 
+#[cfg(windows)]
+unsafe extern "system" {
+    fn AttachConsole(dw_process_id: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
 fn main() -> eframe::Result<()> {
     let options = match CliOptions::parse(std::env::args()) {
         Ok(options) => options,
         Err(error) => {
+            attach_parent_console();
             eprintln!("{error}\n\n{}", usage());
             std::process::exit(2);
         }
     };
     if options.help {
+        attach_parent_console();
         println!("{}", usage());
         return Ok(());
     }
     if options.check {
+        attach_parent_console();
         println!("{}", check_json(options.config.clone()));
         return Ok(());
     }

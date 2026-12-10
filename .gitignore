@@ -9,3 +9,4 @@ __pycache__/
 *.sqlite*
 .pytest_cache/
 ml/results/
+/dist/

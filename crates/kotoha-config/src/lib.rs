@@ -1,6 +1,8 @@
 //! Shared, zero-bloat runtime configuration for every Kotoha frontend.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +28,7 @@ pub const IN_MEMORY_HISTORY: &str = ":memory:";
 
 const CONFIG_FILE: &str = "config.json";
 const DICT_FILE: &str = "mozc.kdict";
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// How the neural stage formats its prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -346,13 +349,37 @@ impl KotohaConfig {
     }
 
     /// Loads one explicit configuration file, then applies environment overrides.
+    ///
+    /// Returns `Ok(None)` when the file does not exist. I/O and JSON parse
+    /// failures are reported so callers can protect a corrupt user file instead
+    /// of silently replacing it with defaults.
+    pub fn try_load_from_path(path: &Path) -> Result<Option<Self>, String> {
+        let contents = match std::fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let config =
+            Self::from_json(&contents).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Some(
+            config
+                .with_env_overrides(env_lookup)
+                .expand_home(env_lookup),
+        ))
+    }
+
+    /// Loads one explicit configuration file, then applies environment overrides.
+    /// Invalid or unreadable files fall back to defaults for compatibility with
+    /// legacy callers; new interactive callers should use [`Self::try_load_from_path`].
     pub fn load_from_path(path: &Path) -> Self {
-        let mut config = std::fs::read_to_string(path)
+        Self::try_load_from_path(path)
             .ok()
-            .and_then(|contents| Self::from_json(&contents).ok())
-            .unwrap_or_default();
-        config = config.with_env_overrides(env_lookup);
-        config.expand_home(env_lookup)
+            .flatten()
+            .unwrap_or_else(|| {
+                Self::default()
+                    .with_env_overrides(env_lookup)
+                    .expand_home(env_lookup)
+            })
     }
 
     /// Loads the configuration file, then applies environment overrides.
@@ -396,8 +423,9 @@ impl KotohaConfig {
     }
 
     /// Writes pretty JSON atomically through a same-directory temporary file
-    /// and rename. Windows falls back to a direct write when the target file
-    /// cannot be replaced atomically.
+    /// and rename. Unknown keys already present in a valid JSON object are
+    /// preserved for forward compatibility. Windows falls back to a direct
+    /// write when the target file cannot be replaced atomically.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path
             .parent()
@@ -405,19 +433,59 @@ impl KotohaConfig {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let json = self.to_pretty_json();
+        let mut sanitized = self.clone();
+        sanitized.sanitize();
+        let serialized =
+            serde_json::to_value(&sanitized).expect("configuration serialization is infallible");
+        let json = match std::fs::read_to_string(path)
+            .ok()
+            .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
+        {
+            Some(serde_json::Value::Object(mut existing)) => {
+                if let serde_json::Value::Object(known) = serialized {
+                    for (key, value) in known {
+                        existing.insert(key, value);
+                    }
+                }
+                serde_json::to_string_pretty(&serde_json::Value::Object(existing))
+                    .expect("configuration serialization is infallible")
+            }
+            _ => serde_json::to_string_pretty(&serialized)
+                .expect("configuration serialization is infallible"),
+        };
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(CONFIG_FILE);
-        let temporary = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
-        std::fs::write(&temporary, json.as_bytes())?;
+        let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temporary =
+            path.with_file_name(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+        let write_result = (|| {
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(unix)]
+            if let Ok(metadata) = std::fs::metadata(path) {
+                std::fs::set_permissions(&temporary, metadata.permissions())?;
+            }
+            Ok::<(), std::io::Error>(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
         match std::fs::rename(&temporary, path) {
             Ok(()) => Ok(()),
             Err(rename_error) => {
                 #[cfg(windows)]
                 {
-                    if std::fs::write(path, json.as_bytes()).is_ok() {
+                    let direct_write = (|| {
+                        let mut file = std::fs::File::create(path)?;
+                        file.write_all(json.as_bytes())?;
+                        file.sync_all()
+                    })();
+                    if direct_write.is_ok() {
                         let _ = std::fs::remove_file(&temporary);
                         return Ok(());
                     }
@@ -608,9 +676,9 @@ impl KotohaConfig {
 
     /// Clamps numeric ranges and rejects impossible scheduler values by
     /// restoring safe defaults.
-    fn sanitize(&mut self) {
+    pub fn sanitize(&mut self) {
         self.max_candidates = self.max_candidates.clamp(3, 18);
-        self.neural_max_context_chars = self.neural_max_context_chars.min(120);
+        self.neural_max_context_chars = self.neural_max_context_chars.min(128);
         if self.ngl < 0 {
             self.ngl = Self::default().ngl;
         }
@@ -641,7 +709,7 @@ impl KotohaConfig {
     }
 
     /// Expands a leading `~` in path fields against `HOME` or `USERPROFILE`.
-    fn expand_home(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
+    pub fn expand_home(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
         self.dict_path = self.dict_path.map(|path| expand_tilde_with(path, &lookup));
         self.model_path = self.model_path.map(|path| expand_tilde_with(path, &lookup));
         self.history_db_path = self.history_db_path.map(|path| {
@@ -887,7 +955,7 @@ mod tests {
         assert_eq!(config.ngl, 99);
         assert_eq!(config.threads, 4);
         assert_eq!(config.max_candidates, 18);
-        assert_eq!(config.neural_max_context_chars, 120);
+        assert_eq!(config.neural_max_context_chars, 128);
     }
 
     #[test]
@@ -1147,6 +1215,79 @@ mod tests {
         let loaded =
             KotohaConfig::from_json(&std::fs::read_to_string(&path).expect("read")).expect("parse");
         assert_eq!(loaded.max_candidates, 7);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn try_load_from_path_distinguishes_missing_corrupt_and_valid_files() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-config-try-load-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let missing = root.join("missing.json");
+        assert_eq!(
+            KotohaConfig::try_load_from_path(&missing).expect("missing is not an error"),
+            None
+        );
+
+        let corrupt = root.join("corrupt.json");
+        std::fs::write(&corrupt, "{ half-written").expect("write corrupt fixture");
+        assert!(KotohaConfig::try_load_from_path(&corrupt).is_err());
+
+        let valid = root.join("valid.json");
+        std::fs::write(&valid, r#"{"max_candidates": 7}"#).expect("write valid fixture");
+        let loaded = KotohaConfig::try_load_from_path(&valid)
+            .expect("valid JSON loads")
+            .expect("file exists");
+        assert_eq!(loaded.max_candidates, 7);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_to_preserves_unknown_forward_compatible_keys() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-config-unknown-keys-{}", std::process::id()));
+        let path = root.join("config.json");
+        std::fs::create_dir_all(&root).expect("create fixture");
+        std::fs::write(
+            &path,
+            r#"{
+                "future_option": 42,
+                "max_candidates": 5
+            }"#,
+        )
+        .expect("write fixture");
+
+        let mut config = KotohaConfig::load_from_path(&path);
+        config.romaji_www_literal = false;
+        config.save_to(&path).expect("save");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        assert_eq!(json["future_option"], 42);
+        assert_eq!(json["romaji_www_literal"], false);
+        assert_eq!(json["max_candidates"], 5);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_preserves_existing_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("kotoha-config-permissions-{}", std::process::id()));
+        let path = root.join("config.json");
+        std::fs::create_dir_all(&root).expect("create fixture");
+        std::fs::write(&path, "{}").expect("write fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("set fixture permissions");
+
+        KotohaConfig::default().save_to(&path).expect("save");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(root);
     }
 }

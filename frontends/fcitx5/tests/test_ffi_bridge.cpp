@@ -251,7 +251,7 @@ int main(int argc, char **argv) {
                     "auto_commit_on_sentence_end": false,
                     "auto_commit_on_focus_out": false,
                     "shift_space_fullwidth": false,
-                    "max_candidates": 3
+                    "max_candidates": 12
                 })";
             }
             view = viewFrom(kotoha_session_reload_config(session));
@@ -264,8 +264,8 @@ int main(int argc, char **argv) {
                   fail("reload_config did not adopt auto_commit_on_focus_out=false");
             ok &= !view.shiftSpaceFullwidth ||
                   fail("reload_config did not adopt shift_space_fullwidth=false");
-            ok &= view.maxCandidates == 3 ||
-                  fail("reload_config did not adopt max_candidates=3");
+            ok &= view.maxCandidates == 12 ||
+                  fail("reload_config did not adopt max_candidates=12");
             std::remove(configPath.get());
         }
     }

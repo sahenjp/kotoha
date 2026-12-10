@@ -54,7 +54,7 @@ public:
         autoCommitOnSentenceEnd_ = view.autoCommitOnSentenceEnd;
         autoCommitOnFocusOut_ = view.autoCommitOnFocusOut;
         shiftSpaceFullwidth_ = view.shiftSpaceFullwidth;
-        candidatePageSize_ = view.maxCandidates;
+        candidatePageSize_ = std::min(view.maxCandidates, size_t{9});
     }
 
     /// Candidate state used by page-aware number keys and PageUp/PageDown.
@@ -476,7 +476,7 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
 
     if (!view.candidates.empty()) {
         auto candidates = std::make_unique<fcitx::CommonCandidateList>();
-        const size_t pageSize = std::clamp(view.maxCandidates, size_t{3}, size_t{9});
+        const size_t pageSize = std::min(view.maxCandidates, size_t{9});
         candidates->setPageSize(static_cast<int>(pageSize));
         std::vector<std::string> labels;
         for (size_t i = 1; i <= pageSize; ++i) {

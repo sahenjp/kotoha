@@ -190,13 +190,31 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
         .or_else(kotoha_config::config_path)
 }
 
-pub fn load_config(explicit: Option<&Path>) -> (KotohaConfig, Option<PathBuf>, bool) {
+/// Loads the selected configuration while preserving parse errors for interactive
+/// callers. The returned configuration is a safe defaults-plus-environment copy
+/// when the file is corrupt; `error` tells the caller not to save over it.
+pub fn try_load_config(
+    explicit: Option<&Path>,
+) -> (KotohaConfig, Option<PathBuf>, bool, Option<String>) {
     let path = resolve_config_path(explicit);
     let Some(path) = path else {
-        return (KotohaConfig::load(), None, false);
+        return (KotohaConfig::load(), None, false, None);
     };
-    let existed = path.is_file();
-    (KotohaConfig::load_from_path(&path), Some(path), existed)
+    match KotohaConfig::try_load_from_path(&path) {
+        Ok(Some(config)) => (config, Some(path), true, None),
+        Ok(None) => (KotohaConfig::load_from_path(&path), Some(path), false, None),
+        Err(error) => (
+            KotohaConfig::load_from_path(&path),
+            Some(path.clone()),
+            path.is_file(),
+            Some(error),
+        ),
+    }
+}
+
+pub fn load_config(explicit: Option<&Path>) -> (KotohaConfig, Option<PathBuf>, bool) {
+    let (config, path, existed, _) = try_load_config(explicit);
+    (config, path, existed)
 }
 
 /// Recursively discovers files with an extension, bounded so model folders do
@@ -355,7 +373,7 @@ pub fn first_existing_font() -> Option<PathBuf> {
     font_candidates().into_iter().find(|path| path.is_file())
 }
 
-pub fn open_configured_dict(config: &KotohaConfig) -> Option<(PathBuf, CompiledDict)> {
+fn configured_dict_candidates(config: &KotohaConfig) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path) = &config.dict_path {
         candidates.push(path.clone());
@@ -363,11 +381,28 @@ pub fn open_configured_dict(config: &KotohaConfig) -> Option<(PathBuf, CompiledD
         candidates.extend(config.dict_candidates());
         candidates.extend(discover_files_with_ext(&dict_search_roots(), "kdict", 1, 8));
     }
-    candidates.into_iter().find_map(|path| {
-        CompiledDict::open(&path)
-            .ok()
-            .map(|dict| (path.clone(), dict))
-    })
+    candidates
+}
+
+/// Best-effort dictionary path used to key the sandbox cache. Existing files
+/// win; otherwise the first candidate gives deletion a stable key.
+pub fn configured_dict_path(config: &KotohaConfig) -> Option<PathBuf> {
+    let candidates = configured_dict_candidates(config);
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+pub fn open_configured_dict(config: &KotohaConfig) -> Option<(PathBuf, CompiledDict)> {
+    configured_dict_candidates(config)
+        .into_iter()
+        .find_map(|path| {
+            CompiledDict::open(&path)
+                .ok()
+                .map(|dict| (path.clone(), dict))
+        })
 }
 
 pub fn discovered_models() -> Vec<PathBuf> {
@@ -380,7 +415,7 @@ pub fn discovered_dicts() -> Vec<PathBuf> {
 
 pub fn check_json(config_path: Option<PathBuf>) -> String {
     let path_ref = config_path.as_deref();
-    let (config, resolved, existed) = load_config(path_ref);
+    let (config, resolved, existed, load_error) = try_load_config(path_ref);
     let font = first_existing_font();
     let dict = open_configured_dict(&config);
     let models = discovered_models();
@@ -392,6 +427,7 @@ pub fn check_json(config_path: Option<PathBuf>) -> String {
     serde_json::json!({
         "config_path": resolved.as_ref().map(|path| path.display().to_string()),
         "config_exists": existed,
+        "config_error": load_error,
         "font": font.as_ref().map(|path| path.display().to_string()),
         "dictionary": dict.as_ref().map(|(path, _)| path.display().to_string()),
         "models": models.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
@@ -455,6 +491,25 @@ mod tests {
         assert!(!loaded.romaji_www_literal);
         config = loaded.clone();
         assert_eq!(config, loaded);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn try_load_config_reports_corrupt_json_without_erasing_it() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-settings-corrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let path = root.join("config.json");
+        std::fs::write(&path, "{ half-written").expect("write corrupt fixture");
+
+        let (_, resolved, existed, error) = try_load_config(Some(&path));
+        assert_eq!(resolved, Some(path.clone()));
+        assert!(existed);
+        assert!(error.is_some());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("original remains"),
+            "{ half-written"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

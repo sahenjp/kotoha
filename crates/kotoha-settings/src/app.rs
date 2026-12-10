@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
@@ -10,8 +11,8 @@ use kotoha_config::{CompositionStyle, KotohaConfig, PromptFormatSetting, ThemeMo
 use kotoha_dict::CompiledDict;
 
 use kotoha_settings::{
-    discovered_dicts, discovered_models, evaluate_sandbox, first_existing_font, load_config,
-    open_configured_dict,
+    configured_dict_path, discovered_dicts, discovered_models, evaluate_sandbox,
+    first_existing_font, open_configured_dict, try_load_config,
 };
 
 #[derive(Clone, Copy)]
@@ -28,6 +29,7 @@ struct Palette {
     selected_border: Color32,
     ok: Color32,
     warn: Color32,
+    scrollbar: Color32,
 }
 
 impl Palette {
@@ -44,6 +46,7 @@ impl Palette {
         selected_border: Color32::from_rgb(0xC5, 0xD4, 0xE6),
         ok: Color32::from_rgb(0x2E, 0x6B, 0x46),
         warn: Color32::from_rgb(0x8A, 0x5A, 0x19),
+        scrollbar: Color32::from_rgb(0xD4, 0xD2, 0xCC),
     };
 
     const DARK: Self = Self {
@@ -59,6 +62,7 @@ impl Palette {
         selected_border: Color32::from_rgb(0x3B, 0x4B, 0x61),
         ok: Color32::from_rgb(0x7A, 0xB8, 0x94),
         warn: Color32::from_rgb(0xD0, 0xA2, 0x61),
+        scrollbar: Color32::from_rgb(0x3E, 0x3E, 0x45),
     };
 }
 
@@ -99,6 +103,8 @@ pub struct SettingsApp {
     saved_config: KotohaConfig,
     config_path: PathBuf,
     config_existed: bool,
+    load_error: Option<String>,
+    overwrite_armed: bool,
     tab: Tab,
     status: String,
     status_is_error: bool,
@@ -109,7 +115,7 @@ pub struct SettingsApp {
     dicts: Vec<PathBuf>,
     font_path: Option<PathBuf>,
     sandbox_input: String,
-    sandbox_dict_key: Option<Option<PathBuf>>,
+    sandbox_dict_key: Option<(PathBuf, Option<(SystemTime, u64)>)>,
     sandbox_dict: Option<(PathBuf, CompiledDict)>,
     applied_dark: Option<bool>,
 }
@@ -117,7 +123,7 @@ pub struct SettingsApp {
 impl SettingsApp {
     pub fn new(cc: &eframe::CreationContext<'_>, explicit_config: Option<PathBuf>) -> Self {
         let font_path = install_japanese_font(&cc.egui_ctx);
-        let (config, resolved, existed) = load_config(explicit_config.as_deref());
+        let (config, resolved, existed, load_error) = try_load_config(explicit_config.as_deref());
         let config_path = resolved.unwrap_or_else(|| PathBuf::from("config.json"));
         let mut app = Self {
             model_text: config
@@ -135,6 +141,8 @@ impl SettingsApp {
             config,
             config_path,
             config_existed: existed,
+            load_error,
+            overwrite_armed: false,
             tab: Tab::Input,
             status: String::new(),
             status_is_error: false,
@@ -195,7 +203,7 @@ impl SettingsApp {
         visuals.widgets.noninteractive.weak_bg_fill = palette.surface;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.hairline);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.ink);
-        visuals.widgets.inactive.bg_fill = palette.inset;
+        visuals.widgets.inactive.bg_fill = palette.scrollbar;
         visuals.widgets.inactive.weak_bg_fill = palette.inset;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.hairline);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.ink);
@@ -216,6 +224,10 @@ impl SettingsApp {
             style.spacing.button_padding = Vec2::new(10.0, 5.0);
             style.spacing.interact_size = Vec2::new(24.0, 24.0);
             style.spacing.text_edit_width = 340.0;
+            style.spacing.scroll = egui::style::ScrollStyle::solid();
+            style.spacing.scroll.bar_width = 6.0;
+            style.spacing.scroll.bar_inner_margin = 16.0;
+            style.spacing.scroll.bar_outer_margin = 4.0;
             style.text_styles.insert(
                 TextStyle::Heading,
                 FontId::new(18.0, FontFamily::Proportional),
@@ -237,8 +249,18 @@ impl SettingsApp {
     }
 
     fn save(&mut self) {
+        if self.load_error.is_some() {
+            self.status = "読み込みエラーを解消するまで保存できません".to_owned();
+            self.status_is_error = true;
+            return;
+        }
+        self.config.sanitize();
         match self.config.save_to(&self.config_path) {
-            Ok(()) => self.mark_saved(format!("保存しました: {}", self.config_path.display())),
+            Ok(()) => {
+                self.config_existed = true;
+                self.overwrite_armed = false;
+                self.mark_saved(format!("保存しました: {}", self.config_path.display()));
+            }
             Err(error) => {
                 self.status = format!("保存に失敗しました: {error}");
                 self.status_is_error = true;
@@ -247,26 +269,55 @@ impl SettingsApp {
     }
 
     fn sandbox_dict(&mut self) -> Option<(&PathBuf, &CompiledDict)> {
-        let key = Some(self.config.dict_path.clone());
+        let key =
+            configured_dict_path(&self.config).map(|path| (path.clone(), file_fingerprint(&path)));
         if self.sandbox_dict_key != key {
             self.sandbox_dict = open_configured_dict(&self.config);
-            self.sandbox_dict_key = key;
+            self.sandbox_dict_key = self
+                .sandbox_dict
+                .as_ref()
+                .map(|(path, _)| (path.clone(), file_fingerprint(path)))
+                .or(key);
         }
         self.sandbox_dict.as_ref().map(|(path, dict)| (path, dict))
     }
 
     fn reload(&mut self) {
-        self.config = KotohaConfig::load_from_path(&self.config_path);
-        self.saved_config = self.config.clone();
-        self.sync_path_text();
-        self.config_existed = self.config_path.is_file();
-        self.status = "設定を再読み込みしました".to_owned();
-        self.status_is_error = false;
+        match KotohaConfig::try_load_from_path(&self.config_path) {
+            Ok(Some(config)) => {
+                self.config = config;
+                self.saved_config = self.config.clone();
+                self.sync_path_text();
+                self.config_existed = true;
+                self.load_error = None;
+                self.overwrite_armed = false;
+                self.status = "設定を再読み込みしました".to_owned();
+                self.status_is_error = false;
+            }
+            Ok(None) => {
+                self.config = KotohaConfig::load_from_path(&self.config_path);
+                self.saved_config = self.config.clone();
+                self.sync_path_text();
+                self.config_existed = false;
+                self.load_error = None;
+                self.overwrite_armed = false;
+                self.status = "設定ファイルがないため既定値を読み込みました".to_owned();
+                self.status_is_error = false;
+            }
+            Err(error) => {
+                self.config_existed = self.config_path.is_file();
+                self.load_error = Some(error.clone());
+                self.status = format!("再読み込みに失敗しました: {error}");
+                self.status_is_error = true;
+            }
+        }
     }
 
     fn reset_defaults(&mut self) {
         self.config = KotohaConfig::default();
         self.sync_path_text();
+        self.load_error = None;
+        self.overwrite_armed = true;
         self.status = "既定値に戻しました（保存すると反映されます）".to_owned();
         self.status_is_error = false;
     }
@@ -360,7 +411,14 @@ impl SettingsApp {
                 self.reload();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let save = ui.add_enabled(self.dirty(), egui::Button::new("保存 (Ctrl+S)"));
+                let save = ui.add_enabled(
+                    save_enabled(
+                        self.dirty(),
+                        self.load_error.as_deref(),
+                        self.overwrite_armed,
+                    ),
+                    egui::Button::new("保存 (Ctrl+S)"),
+                );
                 if save.clicked() {
                     self.save();
                 }
@@ -375,6 +433,13 @@ impl SettingsApp {
                     palette.ok
                 };
                 ui.label(RichText::new(state).color(color));
+                if !self.config_existed && self.load_error.is_none() {
+                    ui.label(
+                        RichText::new("設定ファイル未作成")
+                            .color(palette.muted)
+                            .size(11.5),
+                    );
+                }
                 if !self.status.is_empty() {
                     let color = if self.status_is_error {
                         palette.warn
@@ -406,10 +471,20 @@ impl SettingsApp {
             });
         });
         ui.add_space(8.0);
+        if let Some(error) = self.load_error.clone() {
+            warning_banner(
+                ui,
+                palette,
+                &format!(
+                    "設定ファイルの読み込みに失敗しました: {error}（元のファイルは保護されています）"
+                ),
+            );
+            ui.add_space(8.0);
+        }
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_max_width(720.0);
+                ui.set_max_width(ui.available_width().min(720.0));
                 match self.tab {
                     Tab::Input => self.input_tab(ui, palette),
                     Tab::AutoCommit => self.auto_commit_tab(ui, palette),
@@ -532,7 +607,7 @@ impl SettingsApp {
             "候補数",
             "候補窓に並べる最大件数です。",
             &mut self.config.max_candidates,
-            1..=20,
+            3..=18,
         );
     }
 
@@ -780,7 +855,7 @@ impl eframe::App for SettingsApp {
             self.applied_dark = Some(dark);
         }
         let save_pressed = ctx.input(|input| input.modifiers.command && input.key_pressed(Key::S));
-        if save_pressed {
+        if save_pressed && self.load_error.is_none() {
             self.save();
         }
         let palette = self.palette(ctx);
@@ -813,6 +888,30 @@ impl eframe::App for SettingsApp {
             )
             .show(ctx, |ui| self.central(ui, palette));
     }
+}
+
+fn file_fingerprint(path: &std::path::Path) -> Option<(SystemTime, u64)> {
+    std::fs::metadata(path).ok().and_then(|metadata| {
+        metadata
+            .modified()
+            .ok()
+            .map(|mtime| (mtime, metadata.len()))
+    })
+}
+
+fn save_enabled(dirty: bool, load_error: Option<&str>, overwrite_armed: bool) -> bool {
+    (dirty || overwrite_armed) && load_error.is_none()
+}
+
+fn warning_banner(ui: &mut Ui, palette: Palette, text: &str) {
+    Frame::default()
+        .fill(palette.inset)
+        .stroke(Stroke::new(1.0_f32, palette.warn))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(palette.warn).size(12.0));
+        });
 }
 
 fn install_japanese_font(ctx: &egui::Context) -> Option<PathBuf> {
@@ -852,10 +951,7 @@ fn hairline(ui: &mut Ui, palette: Palette) {
     let rect = ui.available_rect_before_wrap();
     let y = rect.top() + 2.0;
     ui.painter().line_segment(
-        [
-            Pos2::new(rect.left(), y),
-            Pos2::new((rect.left() + 680.0).min(rect.right()), y),
-        ],
+        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
         Stroke::new(1.0_f32, palette.hairline),
     );
     ui.allocate_space(Vec2::new(1.0, 4.0));
@@ -866,22 +962,31 @@ fn setting_row(
     palette: Palette,
     title: &str,
     description: &str,
+    control_width: f32,
     control: impl FnOnce(&mut Ui),
 ) {
     ui.add_space(5.0);
+    let row_width = ui.available_width();
+    let label_width = (row_width - control_width - 20.0).max(180.0);
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(Vec2::new(235.0, 48.0), Layout::top_down(Align::Min), |ui| {
-            ui.label(RichText::new(title).color(palette.ink).size(13.0));
-            ui.label(RichText::new(description).color(palette.muted).size(11.0));
+        ui.allocate_ui_with_layout(
+            Vec2::new(label_width, 48.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.label(RichText::new(title).color(palette.ink).size(13.0));
+                ui.label(RichText::new(description).color(palette.muted).size(11.0));
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            control(ui);
         });
-        control(ui);
     });
     ui.add_space(5.0);
     hairline(ui, palette);
 }
 
 fn toggle_row(ui: &mut Ui, palette: Palette, title: &str, description: &str, value: &mut bool) {
-    setting_row(ui, palette, title, description, |ui| {
+    setting_row(ui, palette, title, description, 40.0, |ui| {
         toggle(ui, palette, value);
     });
 }
@@ -931,9 +1036,14 @@ fn segmented_row<T: Copy + PartialEq>(
     items: &[(&str, T)],
     value: &mut T,
 ) {
-    setting_row(ui, palette, title, description, |ui| {
+    let control_width = items
+        .iter()
+        .map(|(label, _)| (label.chars().count() as f32 * 12.0 + 24.0).clamp(52.0, 116.0))
+        .sum::<f32>()
+        + items.len().saturating_sub(1) as f32 * 4.0;
+    setting_row(ui, palette, title, description, control_width, |ui| {
         ui.horizontal(|ui| {
-            for (index, (label, item)) in items.iter().enumerate() {
+            for (index, (label, item)) in items.iter().rev().enumerate() {
                 let width = (label.chars().count() as f32 * 12.0 + 24.0).clamp(52.0, 116.0);
                 let (rect, response) =
                     ui.allocate_exact_size(Vec2::new(width, 27.0), Sense::click());
@@ -989,7 +1099,7 @@ fn number_row<Num: egui::emath::Numeric>(
     value: &mut Num,
     range: std::ops::RangeInclusive<Num>,
 ) {
-    setting_row(ui, palette, title, description, |ui| {
+    setting_row(ui, palette, title, description, 86.0, |ui| {
         ui.add(egui::DragValue::new(value).range(range).speed(1.0));
     });
 }
@@ -1022,7 +1132,7 @@ fn path_row(
     text: &mut String,
     status: PathStatus,
 ) {
-    setting_row(ui, palette, title, description, |ui| {
+    setting_row(ui, palette, title, description, 330.0, |ui| {
         ui.vertical(|ui| {
             ui.add(
                 TextEdit::singleline(text)
@@ -1102,4 +1212,38 @@ fn segment_chip(ui: &mut Ui, palette: Palette, reading: &str, surface: &str) {
                 );
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_settings_load_disables_save_until_explicit_recovery() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-settings-save-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let path = root.join("config.json");
+        std::fs::write(&path, "{ half-written").expect("write corrupt fixture");
+
+        let (_, resolved, existed, load_error) = try_load_config(Some(&path));
+        assert_eq!(resolved, Some(path.clone()));
+        assert!(existed);
+        assert!(load_error.is_some());
+        assert!(!save_enabled(true, load_error.as_deref(), false));
+        assert!(!save_enabled(false, None, false));
+        assert!(
+            save_enabled(false, None, true),
+            "resetting defaults arms an intentional overwrite even when values already match"
+        );
+        assert!(
+            save_enabled(true, None, false),
+            "only an explicit successful reload or reset clears the guard"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("original remains"),
+            "{ half-written"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

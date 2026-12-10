@@ -25,6 +25,7 @@ if (Test-Path $settings) { Copy-Item $settings $InstallDir -Force }
 $configDir = Join-Path $env:APPDATA 'kotoha'
 $configPath = Join-Path $configDir 'config.json'
 New-Item -ItemType Directory -Force $configDir | Out-Null
+$configWasCreated = $false
 if (-not (Test-Path $configPath)) {
     $example = Join-Path $SourceDir 'config.json.example'
     if (Test-Path $example) {
@@ -32,14 +33,22 @@ if (-not (Test-Path $configPath)) {
     } else {
         '{}' | Set-Content -Encoding UTF8 $configPath
     }
+    $configWasCreated = $true
 }
 
-# The current FFI uses XDG-style lookup even on Windows. These per-user
-# overrides make the installed Windows locations explicit for new processes.
 $dictPath = Join-Path $InstallDir 'mozc.kdict'
-[Environment]::SetEnvironmentVariable('KOTOHA_CONFIG_PATH', $configPath, 'User')
-[Environment]::SetEnvironmentVariable('KOTOHA_DICT_PATH', $dictPath, 'User')
-[Environment]::SetEnvironmentVariable('KOTOHA_HISTORY_DB', (Join-Path $configDir 'history.db'), 'User')
+$defaultInstallDir = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'kotoha'))
+$resolvedInstallDir = [IO.Path]::GetFullPath($InstallDir)
+if ($configWasCreated -and
+    -not $resolvedInstallDir.Equals($defaultInstallDir, [StringComparison]::OrdinalIgnoreCase)) {
+    $configObject = Get-Content -Raw $configPath | ConvertFrom-Json
+    if ($configObject.PSObject.Properties['dict_path']) {
+        $configObject.dict_path = $dictPath
+    } else {
+        $configObject | Add-Member -NotePropertyName dict_path -NotePropertyValue $dictPath
+    }
+    $configObject | ConvertTo-Json -Depth 16 | Set-Content -Encoding UTF8 $configPath
+}
 
 $dll = Join-Path $InstallDir 'kotoha_tsf.dll'
 & regsvr32.exe /s $dll

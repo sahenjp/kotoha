@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use config::{
-    config_file_mtime, resolve_prompt_format, romaji_options_from_config,
+    config_file_fingerprint, resolve_prompt_format, romaji_options_from_config,
     session_options_from_config,
 };
 
@@ -89,7 +89,7 @@ pub struct KotohaSession {
     composition_style: CompositionStyle,
     config: KotohaConfig,
     config_path: Option<PathBuf>,
-    config_mtime: Option<SystemTime>,
+    config_fingerprint: Option<(SystemTime, u64)>,
     last_config_check: Instant,
     cached_neural: Option<(String, String)>,
     whole_candidates: Vec<String>,
@@ -239,11 +239,15 @@ impl KotohaSession {
             .watch_config
             .then(kotoha_config::config_path)
             .flatten();
-        let config_mtime = config_path.as_deref().and_then(config_file_mtime);
+        let config_fingerprint = config_path.as_deref().and_then(config_file_fingerprint);
         let config = if engine.watch_config
             && let Some(path) = config_path.as_deref()
         {
-            KotohaConfig::load_from_path(path)
+            match KotohaConfig::try_load_from_path(path) {
+                Ok(Some(config)) => config,
+                Ok(None) => default_config_with_env(),
+                Err(_) => engine.config.clone(),
+            }
         } else {
             engine.config.clone()
         };
@@ -273,7 +277,7 @@ impl KotohaSession {
             composition_style: config.composition_style,
             config,
             config_path,
-            config_mtime,
+            config_fingerprint,
             last_config_check: Instant::now(),
             cached_neural: None,
             whole_candidates: Vec::new(),
@@ -323,13 +327,22 @@ impl KotohaSession {
         let Some(path) = self.config_path.clone() else {
             return false;
         };
-        let mtime = config_file_mtime(&path);
-        if mtime == self.config_mtime {
+        let fingerprint = config_file_fingerprint(&path);
+        if fingerprint == self.config_fingerprint {
             return false;
         }
-        self.config_mtime = mtime;
-        self.apply_runtime_config(KotohaConfig::load_from_path(&path));
-        true
+        self.config_fingerprint = fingerprint;
+        match KotohaConfig::try_load_from_path(&path) {
+            Ok(Some(config)) => {
+                self.apply_runtime_config(config);
+                true
+            }
+            Ok(None) => {
+                self.apply_runtime_config(default_config_with_env());
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     /// Throttled config-file watcher. The 500 ms ceiling keeps one stat call
@@ -1249,6 +1262,12 @@ fn warn_once(message: impl FnOnce() -> String) {
 
 fn env_lookup(key: &str) -> Option<String> {
     std::env::var(key).ok()
+}
+
+fn default_config_with_env() -> KotohaConfig {
+    KotohaConfig::default()
+        .with_env_overrides(env_lookup)
+        .expand_home(env_lookup)
 }
 
 /// `KOTOHA_HISTORY_DB`, then the configuration file, else
@@ -4015,7 +4034,7 @@ mod tests {
         {
             let session_mut = unsafe { &mut *session };
             session_mut.config_path = Some(config_file.clone());
-            session_mut.config_mtime = None;
+            session_mut.config_fingerprint = None;
             session_mut.last_config_check = Instant::now()
                 .checked_sub(Duration::from_millis(600))
                 .unwrap();
@@ -4035,6 +4054,58 @@ mod tests {
             kotoha_session_free(session);
             kotoha_engine_free(engine);
         }
+    }
+
+    #[test]
+    fn corrupt_config_reload_leaves_runtime_config_untouched() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        let config_file = temp_path("corrupt-live-config", "json");
+        fs::write(
+            &config_file,
+            r#"{"max_candidates": 4, "auto_commit_on_focus_out": false}"#,
+        )
+        .expect("valid config fixture writes");
+
+        {
+            let session_mut = unsafe { &mut *session };
+            session_mut.config_path = Some(config_file.clone());
+            session_mut.config_fingerprint = None;
+            assert!(session_mut.reload_config());
+            assert_eq!(session_mut.config.max_candidates, 4);
+            assert!(!session_mut.config.auto_commit_on_focus_out);
+
+            let before = session_mut.config.clone();
+            fs::write(
+                &config_file,
+                "{ half-written json with a deliberately different length {}",
+            )
+            .expect("corrupt config fixture writes");
+            assert!(
+                !session_mut.reload_config(),
+                "corrupt JSON is reported as no successful reload"
+            );
+            assert_eq!(
+                session_mut.config, before,
+                "corrupt JSON leaves the live runtime configuration untouched"
+            );
+
+            fs::remove_file(&config_file).expect("remove config fixture");
+            assert!(session_mut.reload_config());
+            assert_eq!(
+                session_mut.config.max_candidates,
+                KotohaConfig::default().max_candidates,
+                "deleting the watched file cleanly restores defaults"
+            );
+        }
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(config_file);
+        let _ = fs::remove_file(path);
     }
 
     #[test]

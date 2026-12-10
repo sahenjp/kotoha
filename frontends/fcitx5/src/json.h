@@ -389,7 +389,7 @@ inline SessionViewData parseSessionView(std::string_view json) {
         }
         if (const auto *value = prefs->get("max_candidates")) {
             const auto parsed = static_cast<int>(value->number(9));
-            out.maxCandidates = static_cast<size_t>(parsed < 3 ? 3 : (parsed > 9 ? 9 : parsed));
+            out.maxCandidates = static_cast<size_t>(parsed < 3 ? 3 : (parsed > 18 ? 18 : parsed));
         }
     }
     if (const auto *candidates = root.get("candidates")) {
