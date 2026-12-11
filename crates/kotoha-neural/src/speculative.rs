@@ -15,6 +15,7 @@ pub(crate) const ZENZ_SAFE_WINDOW_TOKENS: usize = 176;
 pub(crate) const ZENZ_MAX_CONTEXT_CHARS: usize = 48;
 pub(crate) const ZENZ_MAX_CHUNK_CHARS: usize = 48;
 const MIN_PUNCTUATION_CHUNK_CHARS: usize = 12;
+const EXACT_DYNAMIC_ENTRY_FAST_PATH_MAX_COST: i16 = 2500;
 
 #[derive(Debug, Clone)]
 pub struct SpeculativeConversion {
@@ -122,6 +123,14 @@ impl<'a> SpeculativeConverter<'a> {
 
         let draft =
             self.lattice_draft(input.reading, effective_prefix_constraint(options), options);
+        if has_exact_high_priority_dynamic_entry(input.reading, options)
+            && let Some(initial_draft) = draft.as_ref()
+        {
+            return Ok(SpeculativeConversion::without_inference(
+                initial_draft.surface.clone(),
+                started,
+            ));
+        }
         let lattice_surface = draft.as_ref().map_or("", |path| path.surface.as_str());
         let mut conversion = if unconstrained
             && should_bypass_neural(input.reading, input.context, lattice_surface)
@@ -662,6 +671,19 @@ fn effective_prefix_constraint<'a>(options: &ConvertOptions<'a>) -> Option<&'a s
         .filter(|prefix| !prefix.is_empty())
 }
 
+fn has_exact_high_priority_dynamic_entry(reading: &str, options: &ConvertOptions<'_>) -> bool {
+    options.dynamic_entries.iter().any(|entry| {
+        let history_boosted = options.history_boosts.is_some_and(|boosts| {
+            boosts.iter().any(|((boost_reading, boost_surface), _)| {
+                boost_reading == &entry.reading && boost_surface == &entry.surface
+            })
+        });
+        entry.reading == reading
+            && entry.cost <= EXACT_DYNAMIC_ENTRY_FAST_PATH_MAX_COST
+            && (entry.cost >= 0 || !history_boosted)
+    })
+}
+
 fn should_convert_in_chunks(
     input: PromptInput<'_>,
     format: PromptFormat,
@@ -830,7 +852,7 @@ fn byte_index_after_chars(text: &str, chars: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kotoha_core::{DynamicEntry, MemoryLexicon};
+    use kotoha_core::{DynamicEntry, HistoryBoosts, MemoryLexicon};
 
     #[test]
     fn reading_fidelity_rejects_truncation_and_costly_splits() {
@@ -997,6 +1019,84 @@ mod tests {
         );
         assert_eq!(capped_completion_budget("あ", usize::MAX, true), 1);
         assert_eq!(capped_completion_budget("あ", 237, false), 16);
+    }
+
+    #[test]
+    fn exact_high_priority_dynamic_entry_requires_exact_reading_and_low_cost() {
+        let mut options = ConvertOptions::default();
+        options.dynamic_entries.push(DynamicEntry {
+            reading: "てえてえ".to_owned(),
+            surface: "てぇてぇ".to_owned(),
+            lid: 1,
+            rid: 1,
+            cost: 2500,
+        });
+
+        assert!(has_exact_high_priority_dynamic_entry("てえてえ", &options));
+        assert!(!has_exact_high_priority_dynamic_entry("てえて", &options));
+        assert!(!has_exact_high_priority_dynamic_entry(
+            "てえてええ",
+            &options
+        ));
+
+        options.dynamic_entries[0].cost = 2501;
+        assert!(!has_exact_high_priority_dynamic_entry("てえてえ", &options));
+        options.dynamic_entries[0].cost = -2_000;
+        assert!(has_exact_high_priority_dynamic_entry("てえてえ", &options));
+
+        let boosts = HistoryBoosts::from([(("てえてえ".to_owned(), "てぇてぇ".to_owned()), -500)]);
+        options.history_boosts = Some(&boosts);
+        options.dynamic_entries[0].cost = 2500;
+        assert!(has_exact_high_priority_dynamic_entry("てえてえ", &options));
+        options.dynamic_entries[0].cost = -2_000;
+        assert!(!has_exact_high_priority_dynamic_entry("てえてえ", &options));
+    }
+
+    #[test]
+    fn exact_high_priority_dynamic_entry_skips_neural_inference() {
+        let model = std::env::var_os("KOTOHA_TEST_GGUF")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from("/usr/lib/mozkey-ibg/models/zenz-v3.2-small-Q5_K_M.gguf")
+            });
+        if !model.is_file() {
+            eprintln!(
+                "SKIP exact_high_priority_dynamic_entry_skips_neural_inference: missing model"
+            );
+            return;
+        }
+
+        let mut engine = LlamaEngine::new(crate::engine::LlamaEngineConfig::new(model))
+            .expect("open llama model");
+        let lexicon = MemoryLexicon::new();
+        let reading = "てえてえ";
+        let mut options = ConvertOptions::default();
+        options.dynamic_entries.push(DynamicEntry {
+            reading: reading.to_owned(),
+            surface: "てぇてぇ".to_owned(),
+            lid: 1,
+            rid: 1,
+            cost: 2500,
+        });
+
+        let conversion = SpeculativeConverter::new(&mut engine, &lexicon, PromptFormat::ZenzV3)
+            .convert_with_metadata(
+                PromptInput::new(reading, ""),
+                PromptFormat::ZenzV3,
+                &options,
+            )
+            .expect("dynamic-entry conversion");
+
+        println!(
+            "BENCH dynamic_fast_path_us={:.3} surface={:?}",
+            conversion.latency.as_secs_f64() * 1_000_000.0,
+            conversion.surface
+        );
+        assert_eq!(conversion.surface, "てぇてぇ");
+        assert_eq!(conversion.rounds, 0);
+        assert_eq!(conversion.verify_calls, 0);
+        assert_eq!(conversion.total_evaluated_tokens, 0);
+        assert!(!conversion.used_oov_fallback);
     }
 
     #[test]
