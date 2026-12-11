@@ -1,6 +1,7 @@
 pub mod dict;
 mod engine;
 mod ffi;
+pub mod guard;
 pub mod hybrid;
 pub mod prompt;
 pub mod rescorer;

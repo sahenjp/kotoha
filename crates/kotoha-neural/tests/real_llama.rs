@@ -98,14 +98,14 @@ fn real_llama_speculative_rescorer_and_cache() {
         let repeated = speculative_convert(&mut engine, &lexicon, reading, context);
 
         println!(
-            "BENCH reading={reading} greedy_ms={:.3} speculative_ms={:.3} rounds={} verify_calls={} greedy={:?} speculative={:?} repeated_cache_hit={} oov={}",
+            "BENCH reading={reading} greedy_ms={:.3} speculative_ms={:.3} rounds={} verify_calls={} greedy={:?} speculative={:?} repeated_us={:.3} oov={}",
             greedy_latency.as_secs_f64() * 1000.0,
             speculative.latency.as_secs_f64() * 1000.0,
             speculative.rounds,
             speculative.verify_calls,
             greedy_surface,
             speculative.surface,
-            repeated.max_cached_prefix_tokens,
+            repeated.latency.as_secs_f64() * 1_000_000.0,
             speculative.used_oov_fallback,
         );
 
@@ -118,13 +118,27 @@ fn real_llama_speculative_rescorer_and_cache() {
             "1-pass verified speculative conversion must preserve greedy neural output"
         );
         assert!(speculative.verify_calls <= MAX_ROUNDS);
-        assert!(
-            repeated.max_cached_prefix_tokens > 0,
-            "repeated conversion must reuse a nonzero prefix KV cache"
-        );
+        assert_eq!(repeated.surface, speculative.surface);
+        assert_eq!((repeated.rounds, repeated.verify_calls), (0, 0));
+        assert_eq!(repeated.total_evaluated_tokens, 0);
+        engine.clear_conversion_cache();
+        let uncached = speculative_convert(&mut engine, &lexicon, reading, context);
+        assert_eq!(uncached.surface, greedy_surface);
+        assert!(uncached.verify_calls > 0);
     }
 
     let mut engine = LlamaEngine::new(engine_config(model)).expect("open llama model");
+    for reading in ["あ", "ん", "はい", "おやすみなさい", "ASCII-123"] {
+        let bypassed = speculative_convert(&mut engine, &lexicon, reading, "");
+        println!(
+            "BENCH reading={reading} bypass_us={:.3} surface={:?}",
+            bypassed.latency.as_secs_f64() * 1_000_000.0,
+            bypassed.surface
+        );
+        assert_eq!(bypassed.surface, reading);
+        assert_eq!((bypassed.rounds, bypassed.verify_calls), (0, 0));
+    }
+
     let reading = "きょうはいいてんきです";
     let mut rescorer = LatticeRescorer::new(&mut engine, &lexicon, PromptFormat::ZenzV3);
     let rescored = rescorer.rescore(reading, "", 20).expect("rescore lattice");

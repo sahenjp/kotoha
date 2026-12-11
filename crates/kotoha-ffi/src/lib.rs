@@ -2,6 +2,13 @@
 
 mod config;
 
+#[cfg(not(feature = "neural"))]
+// The guard is pure Rust and is also used for candidate presentation without llama.cpp.
+#[path = "../../kotoha-neural/src/guard.rs"]
+mod guard;
+#[cfg(not(feature = "neural"))]
+use guard::{sanitize_neural_surface, should_bypass_neural};
+
 #[cfg(unix)]
 use std::ffi::c_long;
 use std::ffi::{CStr, CString, c_char, c_int};
@@ -30,6 +37,8 @@ use kotoha_core::{
 };
 use kotoha_dict::{CompiledDict, DictError};
 #[cfg(feature = "neural")]
+use kotoha_neural::guard::{sanitize_neural_surface, should_bypass_neural};
+#[cfg(feature = "neural")]
 use kotoha_neural::{
     LlamaEngine, LlamaEngineConfig, PromptFormat, PromptInput, SpeculativeConverter,
 };
@@ -47,7 +56,6 @@ enum PromptFormat {
 #[derive(Debug)]
 struct LlamaEngine;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use config::{
     config_file_fingerprint, resolve_prompt_format, romaji_options_from_config,
@@ -549,6 +557,13 @@ impl KotohaSession {
         if view.mode != SessionMode::Selecting || view.reading.is_empty() {
             return;
         }
+        if should_bypass_neural(
+            &view.reading,
+            &snapshot.left_context,
+            self.lattice_draft(&view),
+        ) {
+            return;
+        }
         let dict = Arc::clone(&self.dict);
         let lexicon = ContextLexicon::new_with_datetime(
             dict.as_ref(),
@@ -567,33 +582,26 @@ impl KotohaSession {
         let mut converter = SpeculativeConverter::new(&mut guard, &lexicon, self.prompt_format)
             .with_max_rounds(NEURAL_MAX_ROUNDS)
             .with_max_context_chars(self.config.neural_max_context_chars);
-        let conversion = if self.prompt_format == PromptFormat::KotohaZenz {
-            let rag = NeuralRequest::format_rag(snapshot, self.prompt_format);
-            let input = PromptInput::new(&view.reading, &snapshot.left_context).with_metadata(
-                neural_app_domain(self.prompt_format, snapshot.app_domain),
-                &rag,
-            );
-            converter.convert_with_metadata(input, self.prompt_format, &ConvertOptions::default())
+        if lexicon.has_runtime_entries_for(&view.reading) {
+            converter = converter.without_conversion_cache();
+        }
+        let rag = if self.prompt_format == PromptFormat::KotohaZenz {
+            NeuralRequest::format_rag(snapshot, self.prompt_format)
         } else {
-            converter.convert(&view.reading, &snapshot.left_context)
+            String::new()
         };
-        match conversion {
+        let app_domain = if self.prompt_format == PromptFormat::KotohaV1 {
+            // Preserve the synchronous KotohaV1 prompt's default domain.
+            ""
+        } else {
+            neural_app_domain(self.prompt_format, snapshot.app_domain)
+        };
+        let input =
+            PromptInput::new(&view.reading, &snapshot.left_context).with_metadata(app_domain, &rag);
+        match converter.convert_with_metadata(input, self.prompt_format, &ConvertOptions::default())
+        {
             Ok(conversion) => {
-                let lattice_draft = view
-                    .segments
-                    .iter()
-                    .map(|segment| segment.surface.as_str())
-                    .collect::<String>();
-                let Some(surface) =
-                    sanitize_neural_surface(&view.reading, &lattice_draft, &conversion.surface)
-                else {
-                    warn_once(|| {
-                        "neural conversion failed the sanity guard; keeping the lattice result"
-                            .to_owned()
-                    });
-                    return;
-                };
-                if !self.adopt_neural_surface(view.revision, surface) {
+                if !self.adopt_neural_surface(view.revision, conversion.surface) {
                     warn_once(|| "neural draft was stale; keeping the lattice result".to_owned());
                 }
             }
@@ -607,6 +615,12 @@ impl KotohaSession {
 
     #[cfg(not(feature = "neural"))]
     fn apply_neural(&mut self, _snapshot: &ContextSnapshot) {}
+
+    fn lattice_draft<'a>(&'a self, view: &'a SessionView) -> &'a str {
+        self.whole_candidates
+            .first()
+            .map_or(&view.display_text, String::as_str)
+    }
 
     /// Adopts a neural surface. Exact-reading surfaces that can be aligned are
     /// installed as native bunsetsu segments; unalignable surfaces keep the
@@ -1161,6 +1175,17 @@ impl<'a> ContextLexicon<'a> {
             },
         }
     }
+
+    #[cfg(feature = "neural")]
+    fn has_runtime_entries_for(&self, reading: &str) -> bool {
+        !self.snapshot.history_boosts.is_empty()
+            || self
+                .snapshot
+                .dynamic_entries
+                .iter()
+                .chain(&self.date_entries)
+                .any(|entry| !entry.reading.is_empty() && reading.contains(&entry.reading))
+    }
 }
 
 impl Lexicon for ContextLexicon<'_> {
@@ -1361,187 +1386,6 @@ fn push_unique(candidates: &mut Vec<String>, candidate: String) {
     }
 }
 
-fn predominantly_japanese(text: &str) -> bool {
-    let total = text.chars().count();
-    if total == 0 {
-        return false;
-    }
-    let japanese = text
-        .chars()
-        .filter(|ch| {
-            ('\u{3040}'..='\u{30ff}').contains(ch)
-                || ('\u{3400}'..='\u{9fff}').contains(ch)
-                || ('\u{f900}'..='\u{faff}').contains(ch)
-        })
-        .count();
-    japanese * 2 >= total
-}
-
-/// Rejects neural output that cannot plausibly be a conversion of `reading`.
-/// The lattice draft is the reference length for ordinary kanji compression;
-/// the guard only drops obvious corruption, never a merely different choice.
-fn trailing_punctuation_class(ch: char) -> Option<u8> {
-    match ch {
-        '!' | '！' => Some(0),
-        '?' | '？' => Some(1),
-        ',' | '、' | '，' => Some(2),
-        '.' | '。' | '．' => Some(3),
-        _ => None,
-    }
-}
-
-fn strip_trailing_sentence_punctuation(mut text: &str) -> &str {
-    while let Some(ch) = text.chars().next_back() {
-        if !matches!(ch, '。' | '！' | '？' | '、' | '.' | '!' | '?' | ',') {
-            break;
-        }
-        text = &text[..text.len() - ch.len_utf8()];
-    }
-    text
-}
-
-const PROTECTED_KANA_WORDS: &[&str] = &[
-    "はい",
-    "いいえ",
-    "いえ",
-    "うん",
-    "ううん",
-    "そう",
-    "こう",
-    "どう",
-    "ああ",
-    "まあ",
-    "ねえ",
-    "ほら",
-    "あの",
-    "その",
-    "この",
-    "どの",
-    "これ",
-    "それ",
-    "あれ",
-    "どれ",
-    "ここ",
-    "そこ",
-    "どこ",
-    "ほんと",
-    "あと",
-    "も",
-    "に",
-    "は",
-    "が",
-    "を",
-    "で",
-    "と",
-    "の",
-    "へ",
-    "や",
-    "か",
-    "な",
-    "よ",
-    "ね",
-    "わ",
-    "だ",
-    "た",
-];
-
-fn sanitize_neural_surface(reading: &str, lattice_draft: &str, candidate: &str) -> Option<String> {
-    let mut surface = candidate.trim().to_owned();
-    if surface.is_empty() {
-        return None;
-    }
-    if surface
-        .chars()
-        .any(|ch| ch == '\u{FFFD}' || ('\u{E000}'..='\u{F8FF}').contains(&ch) || ch.is_control())
-    {
-        return None;
-    }
-
-    let reading_punctuation = reading
-        .chars()
-        .next_back()
-        .and_then(trailing_punctuation_class);
-    while let Some(last) = surface.chars().last() {
-        let Some(class) = trailing_punctuation_class(last) else {
-            break;
-        };
-        if reading_punctuation == Some(class) {
-            break;
-        }
-        surface.pop();
-    }
-    surface = surface.trim_end().to_owned();
-    if surface.is_empty() {
-        return None;
-    }
-
-    let reading_chars = reading.chars().count();
-    let reading_is_pure_kana = !reading.is_empty()
-        && reading.chars().all(|ch| {
-            ('\u{3041}'..='\u{309f}').contains(&ch)
-                || ('\u{30a1}'..='\u{30ff}').contains(&ch)
-                || ch == 'ー'
-        });
-    let base_reading = strip_trailing_sentence_punctuation(reading);
-    let base_lattice = strip_trailing_sentence_punctuation(lattice_draft);
-    let base_surface = strip_trailing_sentence_punctuation(&surface);
-    if PROTECTED_KANA_WORDS.contains(&base_reading)
-        && base_lattice == base_reading
-        && base_surface != base_lattice
-    {
-        return None;
-    }
-    if matches!(base_reading, "まじ" | "まじで")
-        && matches!(base_lattice, "マジ" | "まじ" | "マジで" | "まじで")
-        && base_surface.contains("本気")
-    {
-        return None;
-    }
-    if reading_is_pure_kana && reading_chars == 1 && surface != reading {
-        return None;
-    }
-    if reading_is_pure_kana
-        && reading_chars == 1
-        && surface.chars().any(|ch| ch.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    if reading_is_pure_kana
-        && reading_chars <= 3
-        && !lattice_draft.chars().any(|ch| ch.is_ascii_alphabetic())
-        && surface
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch.is_ascii_whitespace())
-    {
-        return None;
-    }
-    if reading.ends_with("えん")
-        && reading.chars().next().is_some_and(|ch| ch.is_ascii_digit())
-        && surface.to_ascii_lowercase().ends_with("yen")
-    {
-        return None;
-    }
-    if reading_chars >= 3 && predominantly_japanese(reading) {
-        let surface_chars = surface.chars().count();
-        let lattice_chars = lattice_draft.chars().count();
-        if surface_chars > reading_chars.saturating_add(4)
-            && surface_chars
-                > lattice_chars
-                    .saturating_mul(2)
-                    .max(reading_chars.saturating_add(4))
-        {
-            return None;
-        }
-        if reading_chars >= 6
-            && surface_chars * 4 < reading_chars
-            && !surface.chars().any(|ch| ch.is_ascii_alphanumeric())
-        {
-            return None;
-        }
-    }
-    Some(surface)
-}
-
 fn whole_presentation_candidates(
     presentation: &NeuralPresentation,
     whole_candidates: &[String],
@@ -1690,44 +1534,51 @@ fn candidate_index(view: &SessionView) -> Option<usize> {
         .position(|candidate| candidate == &segment.surface)
 }
 
+#[derive(Serialize)]
+struct SessionViewPayload<'a> {
+    #[serde(flatten)]
+    view: &'a SessionView,
+    passthrough: bool,
+    composing: bool,
+    is_password_field: bool,
+    candidate_index: Option<usize>,
+    runtime_prefs: RuntimePrefsPayload,
+}
+
+#[derive(Serialize)]
+struct RuntimePrefsPayload {
+    auto_commit_on_candidate_pick: bool,
+    auto_commit_on_sentence_end: bool,
+    auto_commit_on_focus_out: bool,
+    shift_space_fullwidth: bool,
+    max_candidates: usize,
+}
+
 fn view_json(session: &KotohaSession, passthrough: bool) -> serde_json::Result<String> {
     let view = if passthrough {
         LiveSession::new().view()
     } else {
         session.decorated_view()
     };
-    let mut value = serde_json::to_value(&view)?;
-    if let Value::Object(object) = &mut value {
-        object.insert("passthrough".to_owned(), Value::Bool(passthrough));
-        object.insert(
-            "composing".to_owned(),
-            Value::Bool(view.mode != SessionMode::Direct),
-        );
-        object.insert(
-            "is_password_field".to_owned(),
-            Value::Bool(session.is_passthrough_focus()),
-        );
-        let candidate_index = if view.mode == SessionMode::LiveComposing {
+    let config = &session.config;
+    serde_json::to_string(&SessionViewPayload {
+        view: &view,
+        passthrough,
+        composing: view.mode != SessionMode::Direct,
+        is_password_field: session.is_passthrough_focus(),
+        candidate_index: if view.mode == SessionMode::LiveComposing {
             None
         } else {
             candidate_index(&view)
-        };
-        object.insert(
-            "candidate_index".to_owned(),
-            candidate_index.map_or(Value::Null, |index| Value::from(index as u64)),
-        );
-        object.insert(
-            "runtime_prefs".to_owned(),
-            serde_json::json!({
-                "auto_commit_on_candidate_pick": session.config.auto_commit_on_candidate_pick,
-                "auto_commit_on_sentence_end": session.config.auto_commit_on_sentence_end,
-                "auto_commit_on_focus_out": session.config.auto_commit_on_focus_out,
-                "shift_space_fullwidth": session.config.shift_space_fullwidth,
-                "max_candidates": session.config.max_candidates,
-            }),
-        );
-    }
-    serde_json::to_string(&value)
+        },
+        runtime_prefs: RuntimePrefsPayload {
+            auto_commit_on_candidate_pick: config.auto_commit_on_candidate_pick,
+            auto_commit_on_sentence_end: config.auto_commit_on_sentence_end,
+            auto_commit_on_focus_out: config.auto_commit_on_focus_out,
+            shift_space_fullwidth: config.shift_space_fullwidth,
+            max_candidates: config.max_candidates,
+        },
+    })
 }
 
 fn string_or_null(result: serde_json::Result<String>) -> *mut c_char {
@@ -2383,22 +2234,24 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
         if session.cached_neural_surface(&view.reading).is_some() {
             return ptr::null_mut();
         }
-        let id = session.next_request_id;
-        let Some(next_id) = id.checked_add(1) else {
-            return ptr::null_mut();
-        };
         let snapshot = session
             .last_snapshot
             .as_deref()
             .filter(|_| !session.is_sensitive());
+        let context = snapshot.map_or("", |snapshot| snapshot.left_context.as_str());
+        if should_bypass_neural(&view.reading, context, session.lattice_draft(&view)) {
+            return ptr::null_mut();
+        }
+        let id = session.next_request_id;
+        let Some(next_id) = id.checked_add(1) else {
+            return ptr::null_mut();
+        };
         let domain = snapshot.map_or(AppDomain::General, |snapshot| snapshot.app_domain);
         let app_domain = neural_app_domain(session.prompt_format, domain);
         let request = NeuralRequest {
             revision: id,
             reading: view.reading,
-            context: snapshot
-                .map(|snapshot| snapshot.left_context.clone())
-                .unwrap_or_default(),
+            context: context.to_owned(),
             app_domain: app_domain.to_owned(),
             rag: snapshot
                 .map(|snapshot| NeuralRequest::format_rag(snapshot, session.prompt_format))
@@ -2472,29 +2325,21 @@ pub unsafe extern "C" fn kotoha_engine_infer_neural(
         let mut converter = SpeculativeConverter::new(&mut guard, &lexicon, engine.prompt_format)
             .with_max_rounds(NEURAL_MAX_ROUNDS)
             .with_max_context_chars(request.neural_max_context_chars);
+        if lexicon.has_runtime_entries_for(&request.reading) {
+            converter = converter.without_conversion_cache();
+        }
         let input = PromptInput::new(&request.reading, &request.context)
             .with_metadata(&request.app_domain, &request.rag);
-        let lattice_draft = Lattice::new()
-            .convert_nbest(&lexicon, &request.reading, 1, ConvertOptions::default())
-            .first()
-            .map(|path| path.surface.clone())
-            .unwrap_or_default();
         match converter.convert_with_metadata(
             input,
             engine.prompt_format,
             &ConvertOptions::default(),
         ) {
-            Ok(conversion) => {
-                let Some(surface) =
-                    sanitize_neural_surface(&request.reading, &lattice_draft, &conversion.surface)
-                else {
-                    return ptr::null_mut();
-                };
-                string_or_null(serde_json::to_string(&NeuralResult {
-                    revision: request.revision,
-                    surface: &surface,
-                }))
-            }
+            Ok(conversion) if conversion.surface.is_empty() => ptr::null_mut(),
+            Ok(conversion) => string_or_null(serde_json::to_string(&NeuralResult {
+                revision: request.revision,
+                surface: &conversion.surface,
+            })),
             Err(error) => {
                 warn(format_args!(
                     "async neural conversion failed ({error}); keeping the lattice result"
@@ -3684,6 +3529,86 @@ mod tests {
     }
 
     #[test]
+    fn prepare_neural_skips_literal_greetings_only_without_left_context() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+
+        unsafe { type_text(session, "a") };
+        unsafe { take_json(kotoha_session_convert_fast(session)) };
+        assert!(unsafe { kotoha_session_prepare_neural(session) }.is_null());
+        unsafe { take_json(kotoha_session_reset(session)) };
+
+        let view = unsafe { type_text(session, "konnnichiha") };
+        assert_eq!(view["reading"], "こんにちは");
+        assert!(unsafe { kotoha_session_prepare_neural(session) }.is_null());
+        unsafe { take_json(kotoha_session_reset(session)) };
+
+        let app = CString::new("editor").unwrap();
+        let left = CString::new("彼は言った。").unwrap();
+        unsafe { kotoha_session_set_context(session, app.as_ptr(), left.as_ptr(), false) };
+        unsafe { type_text(session, "konnnichiha") };
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        assert_eq!(request["context"], "彼は言った。");
+        assert_eq!(request["revision"], 1);
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn session_view_payload_matches_legacy_json_schema() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        let assert_legacy_view = |passthrough| {
+            let session = unsafe { &*session };
+            let view = if passthrough {
+                LiveSession::new().view()
+            } else {
+                session.decorated_view()
+            };
+            let mut expected = serde_json::to_value(&view).unwrap();
+            expected["passthrough"] = passthrough.into();
+            expected["composing"] = (view.mode != SessionMode::Direct).into();
+            expected["is_password_field"] = session.is_passthrough_focus().into();
+            expected["candidate_index"] =
+                serde_json::json!(if view.mode == SessionMode::LiveComposing {
+                    None
+                } else {
+                    candidate_index(&view)
+                });
+            expected["runtime_prefs"] = serde_json::json!({
+                "auto_commit_on_candidate_pick": session.config.auto_commit_on_candidate_pick,
+                "auto_commit_on_sentence_end": session.config.auto_commit_on_sentence_end,
+                "auto_commit_on_focus_out": session.config.auto_commit_on_focus_out,
+                "shift_space_fullwidth": session.config.shift_space_fullwidth,
+                "max_candidates": session.config.max_candidates,
+            });
+            let actual: Value =
+                serde_json::from_str(&view_json(session, passthrough).unwrap()).unwrap();
+            assert_eq!(actual, expected);
+        };
+        assert_legacy_view(false);
+        unsafe { type_text(session, "kyou") };
+        assert_legacy_view(false);
+        unsafe { take_json(kotoha_session_convert_fast(session)) };
+        assert_legacy_view(false);
+        let app = CString::new("login").unwrap();
+        unsafe { kotoha_session_set_context(session, app.as_ptr(), c"".as_ptr(), true) };
+        assert_legacy_view(true);
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn convert_fast_and_escape_keep_the_typed_text() {
         let path = fixture_path();
         let engine = engine_for(&path, None);
@@ -3796,6 +3721,10 @@ mod tests {
         assert_eq!(
             sanitize_neural_surface("うわ!", "うわ！", "うわ！"),
             Some("うわ！".to_owned())
+        );
+        assert_eq!(
+            sanitize_neural_surface("こんばんは？", "こんばんは？", "こんばんは。？"),
+            Some("こんばんは？".to_owned())
         );
         assert_eq!(
             sanitize_neural_surface("へいせいさんじゅういちねん", "平成31年", "H31"),

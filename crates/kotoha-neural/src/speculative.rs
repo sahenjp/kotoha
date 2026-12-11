@@ -1,9 +1,11 @@
 use std::time::{Duration, Instant};
 
-use kotoha_core::{ConvertOptions, Lattice, Lexicon};
+use kotoha_core::{ConvertOptions, Lattice, LatticePath, Lexicon};
 
 use crate::engine::{LlamaEngine, Result};
+use crate::guard::{is_kana, sanitize_neural_surface, should_bypass_neural};
 use crate::prompt::{PromptFormat, PromptInput};
+use crate::rescorer::LatticeRescorer;
 
 /// Total prompt+output token budget for Zenz-family GPT-2 models, below the
 /// empirically measured context cliff where unrelated earlier text leaks out.
@@ -26,12 +28,28 @@ pub struct SpeculativeConversion {
     pub latency: Duration,
 }
 
+impl SpeculativeConversion {
+    fn without_inference(surface: String, started: Instant) -> Self {
+        Self {
+            surface,
+            rounds: 0,
+            verify_calls: 0,
+            used_oov_fallback: false,
+            exhausted_rounds: false,
+            total_evaluated_tokens: 0,
+            max_cached_prefix_tokens: 0,
+            latency: started.elapsed(),
+        }
+    }
+}
+
 pub struct SpeculativeConverter<'a> {
     pub engine: &'a mut LlamaEngine,
     pub lexicon: &'a dyn Lexicon,
     pub prompt_format: PromptFormat,
     pub max_rounds: usize,
     pub max_context_chars: usize,
+    cache_enabled: bool,
 }
 
 impl<'a> SpeculativeConverter<'a> {
@@ -46,6 +64,7 @@ impl<'a> SpeculativeConverter<'a> {
             prompt_format,
             max_rounds: 4,
             max_context_chars: ZENZ_MAX_CONTEXT_CHARS,
+            cache_enabled: true,
         }
     }
 
@@ -57,6 +76,12 @@ impl<'a> SpeculativeConverter<'a> {
     /// Caps the left context fed to the model (default 48, maximum 120).
     pub fn with_max_context_chars(mut self, max_context_chars: usize) -> Self {
         self.max_context_chars = max_context_chars.min(120);
+        self
+    }
+
+    /// Disables caching for lexicons that embed variable entries outside ConvertOptions.
+    pub fn without_conversion_cache(mut self) -> Self {
+        self.cache_enabled = false;
         self
     }
 
@@ -74,46 +99,135 @@ impl<'a> SpeculativeConverter<'a> {
         format: PromptFormat,
         options: &ConvertOptions<'_>,
     ) -> Result<SpeculativeConversion> {
-        let capped_context;
-        let input =
-            if uses_zenz_window(format) && input.context.chars().count() > self.max_context_chars {
-                capped_context =
-                    trim_context_suffix_chars(input.context, self.max_context_chars).to_owned();
-                PromptInput {
-                    context: &capped_context,
-                    ..input
-                }
-            } else {
-                input
-            };
-        let est_out = estimated_output_tokens(input.reading);
-        let initial_prompt_tokens = self.engine.tokenize_prompt(input, format)?;
-        if !uses_zenz_window(format)
-            || initial_prompt_tokens.len() + est_out <= ZENZ_SAFE_WINDOW_TOKENS
-        {
-            return self.convert_single_chunk_with_prompt(
+        let started = Instant::now();
+        let unconstrained =
+            options.prefix_constraint.is_none() && options.forced_boundaries.is_empty();
+        let cacheable = self.cache_enabled
+            && unconstrained
+            && options.max_nbest == usize::MAX
+            && options.dynamic_entries.is_empty()
+            && options
+                .history_boosts
+                .is_none_or(|boosts| boosts.is_empty());
+        if cacheable
+            && let Some(surface) = self.engine.cached_conversion(
                 input,
                 format,
-                options,
-                initial_prompt_tokens,
-            );
+                self.max_rounds,
+                self.max_context_chars,
+            )
+        {
+            return Ok(SpeculativeConversion::without_inference(surface, started));
         }
 
-        let trimmed = self.trim_context_to_safe_window(input, format, est_out)?;
-        if trimmed != input.context {
-            let conversion_input = PromptInput {
-                context: &trimmed,
-                ..input
-            };
-            let prompt_tokens = self.engine.tokenize_prompt(conversion_input, format)?;
-            return self.convert_after_window_check(
-                conversion_input,
+        let draft =
+            self.lattice_draft(input.reading, effective_prefix_constraint(options), options);
+        let lattice_surface = draft.as_ref().map_or("", |path| path.surface.as_str());
+        let mut conversion = if unconstrained
+            && should_bypass_neural(input.reading, input.context, lattice_surface)
+        {
+            SpeculativeConversion::without_inference(
+                draft.map_or_else(|| input.reading.to_owned(), |path| path.surface),
+                started,
+            )
+        } else {
+            let (prepared_input, prompt_tokens) = self.prepare_prompt(input, format)?;
+            let mut conversion = self.convert_after_window_check(
+                prepared_input,
                 format,
                 options,
+                draft.as_ref(),
                 prompt_tokens,
+            )?;
+            conversion.surface = self.guarded_surface(
+                prepared_input,
+                format,
+                options,
+                draft.as_ref(),
+                &conversion.surface,
             );
+            conversion
+        };
+        if cacheable {
+            self.engine
+                .cache_conversion(input, format, &conversion.surface);
         }
-        self.convert_after_window_check(input, format, options, initial_prompt_tokens)
+        conversion.latency = started.elapsed();
+        Ok(conversion)
+    }
+
+    fn lattice_draft(
+        &self,
+        reading: &str,
+        prefix_constraint: Option<&str>,
+        options: &ConvertOptions<'_>,
+    ) -> Option<LatticePath> {
+        Lattice::new()
+            .convert_nbest(
+                self.lexicon,
+                reading,
+                1,
+                ConvertOptions {
+                    prefix_constraint,
+                    ..options.clone()
+                },
+            )
+            .pop()
+    }
+
+    fn guarded_surface(
+        &mut self,
+        input: PromptInput<'_>,
+        format: PromptFormat,
+        options: &ConvertOptions<'_>,
+        draft: Option<&LatticePath>,
+        raw_surface: &str,
+    ) -> String {
+        let lattice_surface = draft.map_or("", |path| path.surface.as_str());
+        let Some(surface) = sanitize_neural_surface(input.reading, lattice_surface, raw_surface)
+        else {
+            return lattice_surface.to_owned();
+        };
+        if let Some(draft) = draft
+            && surface != lattice_surface
+            && !surface.bytes().any(|byte| byte.is_ascii_alphabetic())
+            && is_unfaithful_surface(self.lexicon, input.reading, options, draft, &surface)
+        {
+            return LatticeRescorer::new(self.engine, self.lexicon, format)
+                .rescore_with_metadata(input, format, 12, options)
+                .ok()
+                .and_then(|result| {
+                    result.candidates.iter().find_map(|candidate| {
+                        sanitize_neural_surface(input.reading, lattice_surface, &candidate.surface)
+                    })
+                })
+                .unwrap_or_else(|| lattice_surface.to_owned());
+        }
+        surface
+    }
+
+    fn prepare_prompt<'input>(
+        &self,
+        mut input: PromptInput<'input>,
+        format: PromptFormat,
+    ) -> Result<(PromptInput<'input>, Vec<i32>)> {
+        let zenz_window = uses_zenz_window(format);
+        if zenz_window {
+            input.context = trim_context_suffix_chars(input.context, self.max_context_chars);
+        }
+        let mut tokens = self.engine.tokenize_prompt(input, format)?;
+        let est_out = estimated_output_tokens(input.reading);
+        if zenz_window
+            && !input.context.is_empty()
+            && tokens.len() + est_out > ZENZ_SAFE_WINDOW_TOKENS
+        {
+            let trimmed_context = self.trim_context_to_safe_window(input, format, est_out)?;
+            if trimmed_context != input.context {
+                input.context = trimmed_context;
+                tokens = self.engine.tokenize_prompt(input, format)?;
+            }
+        }
+        Ok((input, tokens))
     }
 
     fn convert_after_window_check(
@@ -121,9 +235,13 @@ impl<'a> SpeculativeConverter<'a> {
         input: PromptInput<'_>,
         format: PromptFormat,
         options: &ConvertOptions<'_>,
+        draft: Option<&LatticePath>,
         prompt_tokens: Vec<i32>,
     ) -> Result<SpeculativeConversion> {
-        if prompt_tokens.len() + estimated_output_tokens(input.reading) > ZENZ_SAFE_WINDOW_TOKENS {
+        if uses_zenz_window(format)
+            && prompt_tokens.len() + estimated_output_tokens(input.reading)
+                > ZENZ_SAFE_WINDOW_TOKENS
+        {
             let empty_ctx_prompt_tokens = if input.context.is_empty() {
                 prompt_tokens.len()
             } else {
@@ -148,7 +266,7 @@ impl<'a> SpeculativeConverter<'a> {
                 }
             }
         }
-        self.convert_single_chunk_with_prompt(input, format, options, prompt_tokens)
+        self.convert_single_chunk_with_prompt(input, format, options, draft, prompt_tokens)
     }
 
     fn convert_chunked(
@@ -185,10 +303,7 @@ impl<'a> SpeculativeConverter<'a> {
                 dynamic_entries: options.dynamic_entries.clone(),
                 max_nbest: options.max_nbest,
             };
-            let mut context = format!("{}{}", input.context, surface);
-            if uses_zenz_window(format) {
-                context = trim_context_suffix_chars(&context, self.max_context_chars).to_owned();
-            }
+            let context = format!("{}{}", input.context, surface);
             let chunk_input = PromptInput {
                 reading: chunk,
                 context: &context,
@@ -229,8 +344,19 @@ impl<'a> SpeculativeConverter<'a> {
         format: PromptFormat,
         options: &ConvertOptions<'_>,
     ) -> Result<SpeculativeConversion> {
-        let prompt_tokens = self.engine.tokenize_prompt(input, format)?;
-        self.convert_single_chunk_with_prompt(input, format, options, prompt_tokens)
+        let draft =
+            self.lattice_draft(input.reading, effective_prefix_constraint(options), options);
+        let (input, prompt_tokens) = self.prepare_prompt(input, format)?;
+        let mut conversion = self.convert_single_chunk_with_prompt(
+            input,
+            format,
+            options,
+            draft.as_ref(),
+            prompt_tokens,
+        )?;
+        conversion.surface =
+            self.guarded_surface(input, format, options, draft.as_ref(), &conversion.surface);
+        Ok(conversion)
     }
 
     fn convert_single_chunk_with_prompt(
@@ -238,25 +364,11 @@ impl<'a> SpeculativeConverter<'a> {
         input: PromptInput<'_>,
         format: PromptFormat,
         options: &ConvertOptions<'_>,
-        mut prompt_tokens: Vec<i32>,
+        initial_draft: Option<&LatticePath>,
+        prompt_tokens: Vec<i32>,
     ) -> Result<SpeculativeConversion> {
         let started = Instant::now();
         let zenz_window = uses_zenz_window(format);
-        let est_out = estimated_output_tokens(input.reading);
-
-        if zenz_window
-            && prompt_tokens.len() + est_out > ZENZ_SAFE_WINDOW_TOKENS
-            && !input.context.is_empty()
-        {
-            let trimmed_context = self.trim_context_to_safe_window(input, format, est_out)?;
-            if trimmed_context != input.context {
-                let trimmed_input = PromptInput {
-                    context: &trimmed_context,
-                    ..input
-                };
-                prompt_tokens = self.engine.tokenize_prompt(trimmed_input, format)?;
-            }
-        }
 
         let stop_tokens = self.engine.stop_tokens_for_prompt(format)?;
         let completion_budget =
@@ -270,17 +382,16 @@ impl<'a> SpeculativeConverter<'a> {
 
         for round in 0..self.max_rounds {
             rounds = round + 1;
-            let paths = Lattice::new().convert_nbest(
-                self.lexicon,
-                input.reading,
-                1,
-                ConvertOptions {
-                    prefix_constraint: prefix_constraint.as_deref(),
-                    ..options.clone()
-                },
-            );
+            let round_draft;
+            let draft = if round == 0 {
+                initial_draft
+            } else {
+                round_draft =
+                    self.lattice_draft(input.reading, prefix_constraint.as_deref(), options);
+                round_draft.as_ref()
+            };
 
-            let Some(draft) = paths.first().filter(|draft| !draft.surface.is_empty()) else {
+            let Some(draft) = draft.filter(|draft| !draft.surface.is_empty()) else {
                 let surface = self.neural_completion(
                     &prompt_tokens,
                     prefix_constraint.as_deref().unwrap_or_default(),
@@ -332,7 +443,6 @@ impl<'a> SpeculativeConverter<'a> {
                     self.engine.eos_token(),
                 )
             {
-                strip_trailing_replacement_chars(&mut accepted_text);
                 return Ok(SpeculativeConversion {
                     surface: accepted_text,
                     rounds,
@@ -356,7 +466,7 @@ impl<'a> SpeculativeConverter<'a> {
                 && (text.contains('\u{FFFD}')
                     || self.engine.tokenize_with_options(&text, false, true)? != accepted_tokens);
             if stopped || needs_token_prefix {
-                let mut surface = if needs_token_prefix {
+                let surface = if needs_token_prefix {
                     self.complete_tokens(
                         &prompt_tokens,
                         accepted_tokens,
@@ -365,10 +475,8 @@ impl<'a> SpeculativeConverter<'a> {
                         format,
                     )?
                 } else {
-                    strip_trailing_replacement_chars(&mut text);
                     text
                 };
-                strip_trailing_replacement_chars(&mut surface);
                 return Ok(SpeculativeConversion {
                     surface,
                     rounds,
@@ -423,12 +531,12 @@ impl<'a> SpeculativeConverter<'a> {
         })
     }
 
-    fn trim_context_to_safe_window(
-        &mut self,
-        input: PromptInput<'_>,
+    fn trim_context_to_safe_window<'input>(
+        &self,
+        input: PromptInput<'input>,
         format: PromptFormat,
         output_tokens: usize,
-    ) -> Result<String> {
+    ) -> Result<&'input str> {
         let context_chars = input.context.chars().count();
         let mut low = 0_usize;
         let mut high = context_chars;
@@ -446,7 +554,7 @@ impl<'a> SpeculativeConverter<'a> {
                 high = mid - 1;
             }
         }
-        Ok(trim_context_suffix_chars(input.context, low).to_owned())
+        Ok(trim_context_suffix_chars(input.context, low))
     }
 
     fn subdivide_chunks_to_safe_window<'chunk>(
@@ -512,8 +620,35 @@ impl<'a> SpeculativeConverter<'a> {
         }
         let mut surface = self.engine.detokenize(&prefix_tokens)?;
         format.truncate_at_stop(&mut surface);
-        strip_trailing_replacement_chars(&mut surface);
         Ok(surface)
+    }
+}
+
+fn is_unfaithful_surface(
+    lexicon: &dyn Lexicon,
+    reading: &str,
+    options: &ConvertOptions<'_>,
+    draft: &LatticePath,
+    surface: &str,
+) -> bool {
+    let paths = Lattice::new().convert_nbest(
+        lexicon,
+        reading,
+        1,
+        ConvertOptions {
+            prefix_constraint: Some(surface),
+            ..options.clone()
+        },
+    );
+    let reading_chars = reading.chars().count();
+    if let Some(path) = paths.first().filter(|path| path.surface == surface) {
+        let max_allowed_delta = 4_800 + 250 * reading_chars.saturating_sub(10) as i64;
+        !path.nodes.iter().any(|node| node.is_unknown)
+            && path.total_cost > draft.total_cost + max_allowed_delta
+    } else {
+        let surface_chars = surface.chars().count();
+        (surface.chars().all(is_kana) && surface_chars != reading_chars)
+            || surface_chars * 10 < draft.surface.chars().count() * 8
     }
 }
 
@@ -582,12 +717,6 @@ fn estimated_output_tokens(reading: &str) -> usize {
 
 pub(crate) fn is_terminal_token(token: i32, stop_tokens: &[i32], eos_token: i32) -> bool {
     token < 0 || stop_tokens.contains(&token) || token == eos_token
-}
-
-pub(crate) fn strip_trailing_replacement_chars(text: &mut String) {
-    while text.ends_with('\u{FFFD}') {
-        text.pop();
-    }
 }
 
 pub(crate) fn trim_context_suffix_chars(context: &str, max_chars: usize) -> &str {
@@ -704,6 +833,57 @@ mod tests {
     use kotoha_core::{DynamicEntry, MemoryLexicon};
 
     #[test]
+    fn reading_fidelity_rejects_truncation_and_costly_splits() {
+        let mut lexicon = MemoryLexicon::new();
+        let options = ConvertOptions::default();
+        let reading = "はしをつかう";
+        lexicon.insert(reading, "橋を使う", 1, 1, 10);
+        lexicon.insert(reading, "箸を使う", 1, 1, 595);
+        lexicon.insert(reading, "は紙を使う", 1, 1, 5564);
+        let lattice = Lattice::new();
+        let draft = lattice
+            .convert_nbest(&lexicon, reading, 1, options.clone())
+            .pop()
+            .unwrap();
+        assert!(!is_unfaithful_surface(
+            &lexicon,
+            reading,
+            &options,
+            &draft,
+            "箸を使う"
+        ));
+        assert!(is_unfaithful_surface(
+            &lexicon,
+            reading,
+            &options,
+            &draft,
+            "は紙を使う"
+        ));
+
+        for (reading, draft_surface, truncated) in [
+            (
+                "すももももももものうち",
+                "すももももももものうち",
+                "すもももももものうち",
+            ),
+            (
+                "きしゃのきしゃがきしゃできしゃした",
+                "記者の記者が記者で帰社した",
+                "記者の記者が帰社した",
+            ),
+        ] {
+            lexicon.insert(reading, draft_surface, 1, 1, 10);
+            let draft = lattice
+                .convert_nbest(&lexicon, reading, 1, options.clone())
+                .pop()
+                .unwrap();
+            assert!(is_unfaithful_surface(
+                &lexicon, reading, &options, &draft, truncated
+            ));
+        }
+    }
+
+    #[test]
     fn completion_budget_is_twice_reading_length_with_floor() {
         assert_eq!(completion_budget(""), 16);
         assert_eq!(completion_budget("きょう"), 16);
@@ -716,16 +896,6 @@ mod tests {
         assert!(is_terminal_token(3, &[], 3));
         assert!(is_terminal_token(120, &[120], 3));
         assert!(!is_terminal_token(577, &[120], 3));
-    }
-
-    #[test]
-    fn strip_trailing_replacement_chars_only_removes_the_suffix() {
-        let mut text = "壱\u{FFFD}弐\u{FFFD}\u{FFFD}".to_owned();
-        strip_trailing_replacement_chars(&mut text);
-        assert_eq!(text, "壱\u{FFFD}弐");
-        let mut clean = "壱弐".to_owned();
-        strip_trailing_replacement_chars(&mut clean);
-        assert_eq!(clean, "壱弐");
     }
 
     #[test]

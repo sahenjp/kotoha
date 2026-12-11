@@ -1,5 +1,8 @@
+use std::cell::OnceCell;
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::ffi;
 use crate::prompt::{PromptFormat, PromptInput};
@@ -61,6 +64,55 @@ pub struct VerifyDraftResult {
 pub struct LlamaEngine {
     handle: *mut std::ffi::c_void,
     config: LlamaEngineConfig,
+    stop_tokens: [OnceCell<Arc<[i32]>>; 3],
+    conversion_cache: ConversionCache,
+}
+
+const CONVERSION_CACHE_CAPACITY: usize = 512;
+
+struct CachedConversion {
+    format: PromptFormat,
+    app_domain: String,
+    rag: String,
+    context: String,
+    reading: String,
+    surface: String,
+}
+
+#[derive(Default)]
+struct ConversionCache {
+    entries: VecDeque<CachedConversion>,
+    limits: Option<(usize, usize)>,
+}
+
+impl ConversionCache {
+    fn get(&mut self, input: PromptInput<'_>, format: PromptFormat) -> Option<String> {
+        let index = self.entries.iter().position(|entry| {
+            entry.format == format
+                && entry.reading == input.reading
+                && entry.context == input.context
+                && entry.app_domain == input.app_domain
+                && entry.rag == input.rag
+        })?;
+        let entry = self.entries.remove(index)?;
+        let surface = entry.surface.clone();
+        self.entries.push_front(entry);
+        Some(surface)
+    }
+
+    fn insert(&mut self, input: PromptInput<'_>, format: PromptFormat, surface: &str) {
+        if self.entries.len() == CONVERSION_CACHE_CAPACITY {
+            self.entries.pop_back();
+        }
+        self.entries.push_front(CachedConversion {
+            format,
+            app_domain: input.app_domain.to_owned(),
+            rag: input.rag.to_owned(),
+            context: input.context.to_owned(),
+            reading: input.reading.to_owned(),
+            surface: surface.to_owned(),
+        });
+    }
 }
 
 unsafe impl Send for LlamaEngine {}
@@ -86,7 +138,12 @@ impl LlamaEngine {
         if handle.is_null() {
             return Err(NeuralError::OpenModel(path));
         }
-        Ok(Self { handle, config })
+        Ok(Self {
+            handle,
+            config,
+            stop_tokens: Default::default(),
+            conversion_cache: ConversionCache::default(),
+        })
     }
 
     pub fn from_model_path(path: impl AsRef<Path>) -> Result<Self> {
@@ -95,6 +152,35 @@ impl LlamaEngine {
 
     pub fn config(&self) -> &LlamaEngineConfig {
         &self.config
+    }
+
+    /// Clears cached surfaces, for example after replacing or editing the lexicon.
+    pub fn clear_conversion_cache(&mut self) {
+        self.conversion_cache.entries.clear();
+    }
+
+    pub(crate) fn cached_conversion(
+        &mut self,
+        input: PromptInput<'_>,
+        format: PromptFormat,
+        max_rounds: usize,
+        max_context_chars: usize,
+    ) -> Option<String> {
+        let limits = Some((max_rounds, max_context_chars));
+        if self.conversion_cache.limits != limits {
+            self.clear_conversion_cache();
+            self.conversion_cache.limits = limits;
+        }
+        self.conversion_cache.get(input, format)
+    }
+
+    pub(crate) fn cache_conversion(
+        &mut self,
+        input: PromptInput<'_>,
+        format: PromptFormat,
+        surface: &str,
+    ) {
+        self.conversion_cache.insert(input, format, surface);
     }
 
     pub fn eos_token(&self) -> i32 {
@@ -229,7 +315,22 @@ impl LlamaEngine {
         Ok(out)
     }
 
-    pub(crate) fn stop_tokens_for_prompt(&self, format: PromptFormat) -> Result<Vec<i32>> {
+    pub(crate) fn stop_tokens_for_prompt(&self, format: PromptFormat) -> Result<Arc<[i32]>> {
+        let index = match format {
+            PromptFormat::ZenzV3 => 0,
+            PromptFormat::KotohaZenz => 1,
+            PromptFormat::KotohaV1 => 2,
+        };
+        let cache = &self.stop_tokens[index];
+        if let Some(tokens) = cache.get() {
+            return Ok(Arc::clone(tokens));
+        }
+        let tokens: Arc<[i32]> = self.tokenize_prompt_stops(format)?.into();
+        let _ = cache.set(Arc::clone(&tokens));
+        Ok(tokens)
+    }
+
+    fn tokenize_prompt_stops(&self, format: PromptFormat) -> Result<Vec<i32>> {
         if format == PromptFormat::ZenzV3 {
             return self.stop_tokens_for_strings(format.stop_strings());
         }
@@ -387,6 +488,54 @@ fn check_rc(rc: i32) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{CONVERSION_CACHE_CAPACITY, ConversionCache, PromptFormat, PromptInput};
+
+    #[test]
+    fn conversion_cache_keys_include_all_prompt_fields() {
+        let mut cache = ConversionCache::default();
+        let format = PromptFormat::KotohaV1;
+        let input = PromptInput::new("はし", "食事").with_metadata("chat", "箸");
+        cache.insert(input, format, "箸");
+        for different_input in [
+            PromptInput {
+                reading: "はじ",
+                ..input
+            },
+            PromptInput {
+                context: "川",
+                ..input
+            },
+            PromptInput {
+                app_domain: "generic",
+                ..input
+            },
+            PromptInput {
+                rag: "橋", ..input
+            },
+        ] {
+            assert!(cache.get(different_input, format).is_none());
+        }
+        assert!(cache.get(input, PromptFormat::KotohaZenz).is_none());
+        assert_eq!(cache.get(input, format).as_deref(), Some("箸"));
+    }
+
+    #[test]
+    fn conversion_cache_evicts_the_least_recently_used_surface() {
+        let mut cache = ConversionCache::default();
+        let format = PromptFormat::ZenzV3;
+        for index in 0..CONVERSION_CACHE_CAPACITY {
+            let reading = index.to_string();
+            cache.insert(PromptInput::new(&reading, ""), format, &reading);
+        }
+
+        let oldest = PromptInput::new("0", "");
+        assert_eq!(cache.get(oldest, format).as_deref(), Some("0"));
+        cache.insert(PromptInput::new("new", ""), format, "new");
+        assert_eq!(cache.entries.len(), CONVERSION_CACHE_CAPACITY);
+        assert!(cache.get(PromptInput::new("1", ""), format).is_none());
+        assert_eq!(cache.get(oldest, format).as_deref(), Some("0"));
+    }
+
     fn adjusted_prefix_lcp(cached: &[i32], target: &[i32], n_prompt: usize) -> usize {
         let raw = cached
             .iter()
