@@ -132,6 +132,8 @@ pub fn session_options(config: &KotohaConfig) -> SessionOptions {
         },
         hiragana_backspace: config.hiragana_backspace,
         enable_kototok_segmentation: config.enable_kototok_segmentation,
+        enable_typo_correction: config.enable_typo_correction,
+        enable_embedding_prediction: config.enable_embedding_prediction,
     }
 }
 
