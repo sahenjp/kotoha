@@ -85,6 +85,8 @@ char *kotoha_session_move_cursor(KotohaSession *session, int32_t delta_chars);
 char *kotoha_session_cursor_home(KotohaSession *session);
 char *kotoha_session_cursor_end(KotohaSession *session);
 char *kotoha_session_delete(KotohaSession *session);
+/* Accepts the Tab suggestion into the preedit. Returns NULL when unavailable. */
+char *kotoha_session_tab_complete(KotohaSession *session);
 char *kotoha_session_convert(KotohaSession *session);
 /*
  * Conversion without the blocking neural verifier. Call it from the UI thread,

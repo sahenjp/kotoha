@@ -319,6 +319,7 @@ struct SessionViewData {
     std::string reading;
     std::string pendingRomaji;
     std::string displayText;
+    std::string tabCompletion;
     std::vector<SessionSegmentView> segments;
     std::vector<std::string> candidates;
     bool autoCommitOnCandidatePick = true;
@@ -340,6 +341,7 @@ inline SessionViewData parseSessionView(std::string_view json) {
     out.reading = jsonString(root, "reading");
     out.pendingRomaji = jsonString(root, "pending_romaji");
     out.displayText = jsonString(root, "display_text");
+    out.tabCompletion = jsonString(root, "tab_completion");
     if (const auto *value = root.get("passthrough")) {
         out.passthrough = value->boolean();
     }

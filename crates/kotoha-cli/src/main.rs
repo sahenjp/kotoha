@@ -11,6 +11,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use hybrid::VerifiedSpan;
 use hybrid::{ContextHints, HistoryPair};
 use kotoha_config::KotohaConfig;
+use kotoha_context::{ContextManager, SpecialDictOptions};
 use kotoha_core::{
     ConvertOptions, HistoryBoosts, Lattice, LatticePath, Lexicon, LiveSession, kata_to_hira,
     segment_path,
@@ -183,7 +184,7 @@ enum Commands {
         /// Defaults to 0.0 for `rescore` compatibility and 0.35 for `hybrid`.
         #[arg(long, allow_negative_numbers = true, value_parser = parse_lattice_weight)]
         lattice_weight: Option<f32>,
-        /// Fuse the multi-tier context engine (history, interference guard, app domain).
+        /// Enable context history, user dictionaries, and optional conversion dictionaries.
         #[arg(long)]
         use_context: bool,
         #[arg(value_name = "READING")]
@@ -271,6 +272,7 @@ struct PipelineOptions {
 struct Pipeline<'a> {
     lexicon: &'a dyn Lexicon,
     options: PipelineOptions,
+    context: Option<ContextManager>,
     #[cfg(feature = "neural")]
     engine: Option<LlamaEngine>,
 }
@@ -298,9 +300,14 @@ impl<'a> Pipeline<'a> {
         if options.mode.is_neural() {
             return Err("kotoha-cli was built without the neural feature".into());
         }
+        let context = options
+            .use_context
+            .then(open_conversion_context)
+            .transpose()?;
         Ok(Self {
             lexicon,
             options,
+            context,
             #[cfg(feature = "neural")]
             engine,
         })
@@ -316,18 +323,22 @@ impl<'a> Pipeline<'a> {
 
     /// Resolves the context tiers, or `None` without `--use-context`.
     fn hints(
-        &self,
+        &mut self,
         request: &ConversionRequest<'_>,
     ) -> Result<Option<ContextHints>, Box<dyn Error>> {
-        if !self.options.use_context {
+        let Some(context) = self.context.as_mut() else {
             return Ok(None);
-        }
-        Ok(Some(ContextHints::resolve(
+        };
+        let mut hints = ContextHints::resolve(
             request.reading,
             request.context,
             request.app_domain,
             request.history,
-        )?))
+        )?;
+        context.set_focus("", None, Some(request.context), false);
+        let snapshot = context.build_snapshot(&normalize_reading(request.reading))?;
+        hints.merge_dynamic_entries(snapshot.dynamic_entries);
+        Ok(Some(hints))
     }
 
     /// Merges `--use-history` boosts with the accepted history boosts.
@@ -353,7 +364,7 @@ impl<'a> Pipeline<'a> {
 
     /// Lattice paths with the context tiers applied.
     fn lattice_paths(
-        &self,
+        &mut self,
         request: &ConversionRequest<'_>,
         nbest: usize,
     ) -> Result<Vec<LatticePath>, Box<dyn Error>> {
@@ -503,6 +514,31 @@ impl<'a> Pipeline<'a> {
             error: None,
         })
     }
+}
+
+fn open_conversion_context() -> Result<ContextManager, Box<dyn Error>> {
+    let config = KotohaConfig::load();
+    let lookup = |key: &str| std::env::var(key).ok();
+    let mut context = ContextManager::in_memory()?;
+    // Explicit per-request history remains isolated to ContextHints.
+    context.set_history_enabled(false);
+    context.set_special_dict_options(SpecialDictOptions {
+        seiyuu_aliases: config.enable_seiyuu_aliases,
+        slang_conversions: config.enable_slang_conversions,
+        otaku_correction: config.enable_otaku_correction,
+    });
+    context.set_convenience_conversions_enabled(config.enable_convenience_conversions);
+    context.configure_model_aliases(
+        config.enable_ai_model_aliases,
+        kotoha_config::ai_models_cache_path(lookup),
+        false,
+    );
+    if let Some(path) = config.user_dict_path(lookup)
+        && let Err(error) = context.load_user_dict(&path)
+    {
+        eprintln!("kotoha-cli: could not load user dictionary: {error}");
+    }
+    Ok(context)
 }
 
 #[cfg(feature = "neural")]

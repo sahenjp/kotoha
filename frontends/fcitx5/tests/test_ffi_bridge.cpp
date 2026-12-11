@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -52,7 +53,6 @@ std::string commitText(char *json) {
 } // namespace
 
 int main(int argc, char **argv) {
-    setenv("KOTOHA_CONFIG_PATH", "/tmp/kotoha-ffi-bridge-no-config.json", 1);
     setenv("KOTOHA_HISTORY_DB", ":memory:", 1);
     setenv("KOTOHA_COMPOSITION_STYLE", "mozc", 1);
     unsetenv("KOTOHA_MODEL_PATH");
@@ -64,6 +64,12 @@ int main(int argc, char **argv) {
     if (path.empty()) {
         return fail("missing test dictionary path") ? 0 : 1;
     }
+    const std::string configFile = (std::filesystem::current_path() / "test_ffi_bridge.config.json").string();
+    {
+        std::ofstream out(configFile);
+        out << R"({"auto_fetch_ai_models": false})";
+    }
+    setenv("KOTOHA_CONFIG_PATH", configFile.c_str(), 1);
 
     char *error = nullptr;
     KotohaEngine *engine = kotoha_engine_new(path.c_str(), &error);
@@ -72,6 +78,7 @@ int main(int argc, char **argv) {
         kotoha_string_free(error);
         return fail("kotoha_engine_new: " + message) ? 0 : 1;
     }
+
     KotohaSession *session = kotoha_session_new(engine);
     if (!session) {
         kotoha_engine_free(engine);
@@ -140,6 +147,15 @@ int main(int argc, char **argv) {
         ok &= predictionCommit == "よろしくお願いします" ||
               fail("prediction commit mismatch: " + predictionCommit);
     }
+
+    view = viewFrom(kotoha_session_reset(session));
+    view = typeAscii(session, "ohayou");
+    ok &= view.tabCompletion == "おはようございます" || fail("Tab hint was not parsed");
+    view = viewFrom(kotoha_session_tab_complete(session));
+    ok &= view.mode == "LiveComposing" && view.displayText == "おはようございます" ||
+          fail("Tab did not accept the hint into the preedit");
+    ok &= commitText(kotoha_session_commit(session)) == "おはようございます" ||
+          fail("Tab completion did not commit");
 
     // Default composition style: the preedit is live auto-converted text, while
     // the popup still offers exact alternatives and predictive completions.
@@ -242,11 +258,12 @@ int main(int argc, char **argv) {
         FfiString configPath(kotoha_default_config_path(), &kotoha_string_free);
         ok &= static_cast<bool>(configPath) || fail("kotoha_default_config_path returned null");
         if (configPath) {
-            ok &= std::string(configPath.get()) == "/tmp/kotoha-ffi-bridge-no-config.json" ||
+            ok &= std::string(configPath.get()) == configFile ||
                   fail("unexpected default config path: " + std::string(configPath.get()));
             {
                 std::ofstream out(configPath.get());
                 out << R"({
+                    "auto_fetch_ai_models": false,
                     "auto_commit_on_candidate_pick": false,
                     "auto_commit_on_sentence_end": false,
                     "auto_commit_on_focus_out": false,

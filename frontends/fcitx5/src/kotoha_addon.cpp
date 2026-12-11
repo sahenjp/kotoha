@@ -473,6 +473,9 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
     preedit.setCursor(static_cast<int>(cursor));
     panel.setPreedit(preedit);
     panel.setClientPreedit(preedit);
+    if (view.mode == "LiveComposing" && !view.tabCompletion.empty()) {
+        panel.setAuxDown(fcitx::Text("Tab: " + view.tabCompletion));
+    }
 
     if (!view.candidates.empty()) {
         auto candidates = std::make_unique<fcitx::CommonCandidateList>();
@@ -884,24 +887,19 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         return;
     }
 
+    if (sym == FcitxKey_Tab && !shift && !blockingModifier(key)) {
+        if (composing) {
+            finishView(this, state, keyEvent, ic,
+                       FfiString(kotoha_session_tab_complete(session), &kotoha_string_free));
+        }
+        return;
+    }
+
     if ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && composing &&
         !blockingModifier(key)) {
         if (state->selecting()) {
-            const bool backward = shift || sym == FcitxKey_ISO_Left_Tab;
-            FfiString json(backward ? kotoha_session_prev_candidate(session)
-                                    : kotoha_session_next_candidate(session),
-                           &kotoha_string_free);
-            finishView(this, state, keyEvent, ic, std::move(json));
-        } else if (!shift && sym == FcitxKey_Tab) {
-            const bool wasSelecting = state->selecting();
-            FfiString json(state->lastCandidateCount() > 0
-                               ? kotoha_session_select_candidate(session, 0)
-                               : kotoha_session_convert_fast(session),
-                           &kotoha_string_free);
-            if (finishView(this, state, keyEvent, ic, std::move(json)) && !wasSelecting &&
-                state->selecting()) {
-                dispatchNeural(ic);
-            }
+            finishView(this, state, keyEvent, ic,
+                       FfiString(kotoha_session_prev_candidate(session), &kotoha_string_free));
         } else {
             keyEvent.filterAndAccept();
         }

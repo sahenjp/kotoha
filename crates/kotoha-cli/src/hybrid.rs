@@ -84,9 +84,19 @@ impl ContextHints {
             .map(|hit| format!("{}={}", hit.reading, hit.surface))
             .collect::<Vec<_>>()
             .join("; ");
-        let mut dynamic_entries = domain_dynamic_entries(domain);
-        for entry in hits.dynamic_entries {
-            match dynamic_entries.iter_mut().find(|existing| {
+        let mut hints = Self {
+            dynamic_entries: domain_dynamic_entries(domain),
+            history_boosts: hits.history_boosts,
+            spans,
+            rag_context,
+        };
+        hints.merge_dynamic_entries(hits.dynamic_entries);
+        Ok(hints)
+    }
+
+    pub fn merge_dynamic_entries(&mut self, entries: Vec<DynamicEntry>) {
+        for entry in entries {
+            match self.dynamic_entries.iter_mut().find(|existing| {
                 existing.reading == entry.reading && existing.surface == entry.surface
             }) {
                 Some(existing) => {
@@ -94,15 +104,9 @@ impl ContextHints {
                         *existing = entry;
                     }
                 }
-                None => dynamic_entries.push(entry),
+                None => self.dynamic_entries.push(entry),
             }
         }
-        Ok(Self {
-            dynamic_entries,
-            history_boosts: hits.history_boosts,
-            spans,
-            rag_context,
-        })
     }
 }
 

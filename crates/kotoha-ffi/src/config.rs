@@ -33,6 +33,8 @@ pub(crate) fn session_options_from_config(config: &KotohaConfig) -> SessionOptio
         romaji: romaji_options_from_config(config),
         hiragana_backspace: config.hiragana_backspace,
         enable_kototok_segmentation: config.enable_kototok_segmentation,
+        enable_typo_correction: config.enable_typo_correction,
+        enable_embedding_prediction: config.enable_embedding_prediction,
     }
 }
 

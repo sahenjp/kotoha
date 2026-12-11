@@ -102,6 +102,54 @@ fn config_command(config_path: &Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn convert_context_uses_configured_dictionaries() {
+    let (root, dict) = compile_fixture();
+    let config = root.join("config.json");
+    let user_dict = root.join("personal.json");
+    fs::write(
+        &user_dict,
+        json!([{"reading": "こじんじしょ", "surface": "個人登録テスト"}]).to_string(),
+    )
+    .unwrap();
+    fs::write(&config, json!({"user_dict_path": user_dict}).to_string()).unwrap();
+    let convert = |reading| {
+        let output = Command::new(binary())
+            .args(["convert", "--dict"])
+            .arg(&dict)
+            .args(["--use-context", "--", reading])
+            .env("KOTOHA_CONFIG_PATH", &config)
+            .env("XDG_CACHE_HOME", &root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (reading, surface) in [
+        ("=12*34", "408"),
+        ("どやこんが", "水瀬いのり"),
+        ("じゃくしゃだんせい", "弱者男性"),
+        ("ふにゃおす", "ふにゃおす"),
+        ("こじんじしょ", "個人登録テスト"),
+    ] {
+        assert_eq!(convert(reading).trim_end(), surface);
+    }
+    assert!(convert("なう").starts_with("なう("));
+    assert!(convert("るいずこぴぺ").starts_with("ルイズ！ルイズ！"));
+    for (reading, family) in [("sol", "Sol"), ("opus", "Opus"), ("hydrogen", "Hydrogen")] {
+        assert!(convert(reading).contains(family));
+    }
+
+    fs::write(
+        &config,
+        r#"{"enable_convenience_conversions":false,"enable_ai_model_aliases":false}"#,
+    )
+    .unwrap();
+    assert_eq!(convert("=12*34").trim_end(), "=12*34");
+    assert_eq!(convert("sol").trim_end(), "sol");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn config_commands_get_set_and_reset_roundtrip() {
     let root = test_dir("config");
     let config_path = root.join("config.json");
@@ -608,6 +656,9 @@ fn convert_hybrid_mode_accepts_lattice_weight_on_cpu() {
         "hybrid convert failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8(output.stdout).expect("utf8").trim(), "今日");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("utf8").trim(),
+        "今日"
+    );
     fs::remove_dir_all(root).expect("cleanup");
 }
