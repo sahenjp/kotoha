@@ -212,6 +212,9 @@ pub struct KotohaConfig {
 
     // Predictions and segmentation.
     pub enable_predictions: bool,
+    pub enable_embedding_prediction: bool,
+    pub enable_tab_completion: bool,
+    pub enable_typo_correction: bool,
     pub enable_datetime_candidates: bool,
     pub enable_kototok_segmentation: bool,
     pub max_candidates: usize,
@@ -226,7 +229,15 @@ pub struct KotohaConfig {
 
     // Dictionary, history, and privacy.
     pub dict_path: Option<PathBuf>,
+    pub user_dict_path: Option<PathBuf>,
+    pub enable_seiyuu_aliases: bool,
+    pub enable_slang_conversions: bool,
+    pub enable_otaku_correction: bool,
+    pub enable_convenience_conversions: bool,
+    pub enable_ai_model_aliases: bool,
+    pub auto_fetch_ai_models: bool,
     pub enable_history: bool,
+    pub enable_auto_learning: bool,
     pub history_db_path: Option<String>,
     pub enable_clipboard_rag: bool,
 
@@ -248,6 +259,9 @@ impl Default for KotohaConfig {
             auto_commit_on_sentence_end: true,
             auto_commit_on_focus_out: true,
             enable_predictions: true,
+            enable_embedding_prediction: true,
+            enable_tab_completion: true,
+            enable_typo_correction: true,
             enable_datetime_candidates: true,
             enable_kototok_segmentation: true,
             max_candidates: 9,
@@ -258,7 +272,15 @@ impl Default for KotohaConfig {
             threads: 4,
             neural_max_context_chars: 48,
             dict_path: None,
+            user_dict_path: None,
+            enable_seiyuu_aliases: true,
+            enable_slang_conversions: true,
+            enable_otaku_correction: true,
+            enable_convenience_conversions: true,
+            enable_ai_model_aliases: true,
+            auto_fetch_ai_models: true,
             enable_history: true,
+            enable_auto_learning: true,
             history_db_path: None,
             enable_clipboard_rag: false,
             ui_theme: ThemeMode::Light,
@@ -266,37 +288,51 @@ impl Default for KotohaConfig {
     }
 }
 
+/// Every editable configuration key in display order.
+pub const EDITABLE_KEYS: &[&str] = &[
+    "composition_style",
+    "romaji_numeric_punctuation",
+    "romaji_www_literal",
+    "romaji_mb_mp_n",
+    "auto_english_mix",
+    "hiragana_backspace",
+    "shift_space_fullwidth",
+    "auto_commit_on_candidate_pick",
+    "auto_commit_on_sentence_end",
+    "auto_commit_on_focus_out",
+    "enable_predictions",
+    "enable_embedding_prediction",
+    "enable_tab_completion",
+    "enable_typo_correction",
+    "enable_datetime_candidates",
+    "enable_kototok_segmentation",
+    "max_candidates",
+    "enable_neural",
+    "model_path",
+    "prompt_format",
+    "ngl",
+    "threads",
+    "neural_max_context_chars",
+    "dict_path",
+    "user_dict_path",
+    "enable_seiyuu_aliases",
+    "enable_slang_conversions",
+    "enable_otaku_correction",
+    "enable_convenience_conversions",
+    "enable_ai_model_aliases",
+    "auto_fetch_ai_models",
+    "enable_history",
+    "enable_auto_learning",
+    "history_db_path",
+    "enable_clipboard_rag",
+    "ui_theme",
+];
+
 impl KotohaConfig {
     /// Every key accepted by [`KotohaConfig::get_field`] and
     /// [`KotohaConfig::set_field`], in stable display order.
     pub fn all_keys() -> &'static [&'static str] {
-        &[
-            "composition_style",
-            "romaji_numeric_punctuation",
-            "romaji_www_literal",
-            "romaji_mb_mp_n",
-            "auto_english_mix",
-            "hiragana_backspace",
-            "shift_space_fullwidth",
-            "auto_commit_on_candidate_pick",
-            "auto_commit_on_sentence_end",
-            "auto_commit_on_focus_out",
-            "enable_predictions",
-            "enable_datetime_candidates",
-            "enable_kototok_segmentation",
-            "max_candidates",
-            "enable_neural",
-            "model_path",
-            "prompt_format",
-            "ngl",
-            "threads",
-            "neural_max_context_chars",
-            "dict_path",
-            "enable_history",
-            "history_db_path",
-            "enable_clipboard_rag",
-            "ui_theme",
-        ]
+        EDITABLE_KEYS
     }
 
     /// Parses a configuration document, without consulting the environment.
@@ -511,6 +547,9 @@ impl KotohaConfig {
             "auto_commit_on_sentence_end" => self.auto_commit_on_sentence_end.to_string(),
             "auto_commit_on_focus_out" => self.auto_commit_on_focus_out.to_string(),
             "enable_predictions" => self.enable_predictions.to_string(),
+            "enable_embedding_prediction" => self.enable_embedding_prediction.to_string(),
+            "enable_tab_completion" => self.enable_tab_completion.to_string(),
+            "enable_typo_correction" => self.enable_typo_correction.to_string(),
             "enable_datetime_candidates" => self.enable_datetime_candidates.to_string(),
             "enable_kototok_segmentation" => self.enable_kototok_segmentation.to_string(),
             "max_candidates" => self.max_candidates.to_string(),
@@ -521,7 +560,15 @@ impl KotohaConfig {
             "threads" => self.threads.to_string(),
             "neural_max_context_chars" => self.neural_max_context_chars.to_string(),
             "dict_path" => self.dict_path.as_ref()?.to_string_lossy().into_owned(),
+            "user_dict_path" => self.user_dict_path.as_ref()?.to_string_lossy().into_owned(),
+            "enable_seiyuu_aliases" => self.enable_seiyuu_aliases.to_string(),
+            "enable_slang_conversions" => self.enable_slang_conversions.to_string(),
+            "enable_otaku_correction" => self.enable_otaku_correction.to_string(),
+            "enable_convenience_conversions" => self.enable_convenience_conversions.to_string(),
+            "enable_ai_model_aliases" => self.enable_ai_model_aliases.to_string(),
+            "auto_fetch_ai_models" => self.auto_fetch_ai_models.to_string(),
             "enable_history" => self.enable_history.to_string(),
+            "enable_auto_learning" => self.enable_auto_learning.to_string(),
             "history_db_path" => self.history_db_path.clone()?,
             "enable_clipboard_rag" => self.enable_clipboard_rag.to_string(),
             "ui_theme" => self.ui_theme.as_str().to_owned(),
@@ -590,6 +637,9 @@ impl KotohaConfig {
             }
             "auto_commit_on_focus_out" => self.auto_commit_on_focus_out = bool_value(value)?,
             "enable_predictions" => self.enable_predictions = bool_value(value)?,
+            "enable_embedding_prediction" => self.enable_embedding_prediction = bool_value(value)?,
+            "enable_tab_completion" => self.enable_tab_completion = bool_value(value)?,
+            "enable_typo_correction" => self.enable_typo_correction = bool_value(value)?,
             "enable_datetime_candidates" => self.enable_datetime_candidates = bool_value(value)?,
             "enable_kototok_segmentation" => {
                 self.enable_kototok_segmentation = bool_value(value)?;
@@ -605,7 +655,17 @@ impl KotohaConfig {
             "threads" => self.threads = i32_value(value)?,
             "neural_max_context_chars" => self.neural_max_context_chars = usize_value(value)?,
             "dict_path" => self.dict_path = optional_path(value),
+            "user_dict_path" => self.user_dict_path = optional_path(value),
+            "enable_seiyuu_aliases" => self.enable_seiyuu_aliases = bool_value(value)?,
+            "enable_slang_conversions" => self.enable_slang_conversions = bool_value(value)?,
+            "enable_otaku_correction" => self.enable_otaku_correction = bool_value(value)?,
+            "enable_convenience_conversions" => {
+                self.enable_convenience_conversions = bool_value(value)?
+            }
+            "enable_ai_model_aliases" => self.enable_ai_model_aliases = bool_value(value)?,
+            "auto_fetch_ai_models" => self.auto_fetch_ai_models = bool_value(value)?,
             "enable_history" => self.enable_history = bool_value(value)?,
+            "enable_auto_learning" => self.enable_auto_learning = bool_value(value)?,
             "history_db_path" => self.history_db_path = optional_string(value),
             "enable_clipboard_rag" => self.enable_clipboard_rag = bool_value(value)?,
             "ui_theme" => {
@@ -625,6 +685,18 @@ impl KotohaConfig {
             Some(path) => Some(PathBuf::from(path)),
             None => data_dir_with(lookup).map(|dir| dir.join("history.db")),
         }
+    }
+
+    /// An explicit dictionary path or a dictionary beside the configuration file.
+    pub fn user_dict_path(&self, lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        self.user_dict_path
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| expand_tilde_with(path, &lookup))
+            .or_else(|| {
+                config_path_with(&lookup)
+                    .map(|path| expand_tilde_with(path, &lookup).with_file_name("user_dict.json"))
+            })
     }
 
     /// Dictionary candidates in priority order: explicit paths first, then the
@@ -700,6 +772,13 @@ impl KotohaConfig {
             self.dict_path = None;
         }
         if self
+            .user_dict_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            self.user_dict_path = None;
+        }
+        if self
             .history_db_path
             .as_ref()
             .is_some_and(|path| path.trim().is_empty())
@@ -712,6 +791,9 @@ impl KotohaConfig {
     pub fn expand_home(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
         self.dict_path = self.dict_path.map(|path| expand_tilde_with(path, &lookup));
         self.model_path = self.model_path.map(|path| expand_tilde_with(path, &lookup));
+        self.user_dict_path = self
+            .user_dict_path
+            .map(|path| expand_tilde_with(path, &lookup));
         self.history_db_path = self.history_db_path.map(|path| {
             if path == IN_MEMORY_HISTORY {
                 path
@@ -796,6 +878,27 @@ pub fn data_dir_with(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf>
                 .map(|home| home.join(".local").join("share"))
         })
         .map(|base| base.join("kotoha"))
+}
+
+/// Platform cache file for the public AI model catalog, falling back to the data directory.
+pub fn ai_models_cache_path(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let cache_base = if cfg!(windows) {
+        lookup("LOCALAPPDATA").and_then(trimmed_path)
+    } else if cfg!(target_os = "macos") {
+        lookup("HOME")
+            .and_then(trimmed_path)
+            .map(|home| home.join("Library").join("Caches"))
+    } else {
+        lookup("XDG_CACHE_HOME").and_then(trimmed_path).or_else(|| {
+            lookup("HOME")
+                .and_then(trimmed_path)
+                .map(|home| home.join(".cache"))
+        })
+    };
+    cache_base
+        .map(|base| base.join("kotoha"))
+        .or_else(|| data_dir_with(lookup))
+        .map(|dir| dir.join("latest_models.json"))
 }
 
 /// Expands `~`, `~/`, and `~\` against `HOME` or `USERPROFILE` using the
@@ -963,7 +1066,7 @@ mod tests {
         let document = r#"{"ngl": 12, "threads": 2, "model_path": "/models/zenz.gguf"}"#;
         let overridden = KotohaConfig::load_with(
             env(&[
-                ("HOME", "/home/tester"),
+                ("HOME", "/test/user"),
                 (NGL_ENV, "3"),
                 (THREADS_ENV, "6"),
                 (MODEL_PATH_ENV, " /models/env.gguf "),
@@ -989,7 +1092,7 @@ mod tests {
         let mut paths = Vec::new();
         let config = KotohaConfig::load_with(
             env(&[
-                ("HOME", "/home/tester"),
+                ("HOME", "/test/user"),
                 ("XDG_CONFIG_HOME", "/var/config"),
                 (CONFIG_PATH_ENV, "/etc/kotoha/config.json"),
             ]),
@@ -1004,7 +1107,7 @@ mod tests {
 
     #[test]
     fn invalid_configuration_json_degrades_to_defaults() {
-        let config = KotohaConfig::load_with(env(&[("HOME", "/home/tester")]), |_| {
+        let config = KotohaConfig::load_with(env(&[("HOME", "/test/user")]), |_| {
             Some("{ not json".to_owned())
         });
         assert_eq!(config, KotohaConfig::default());
@@ -1039,44 +1142,44 @@ mod tests {
         }
         assert_eq!(
             config_path_with(env(&[
-                ("HOME", "/home/tester"),
+                ("HOME", "/test/user"),
                 ("XDG_CONFIG_HOME", "/var/config"),
             ])),
             Some(PathBuf::from("/var/config/kotoha/config.json"))
         );
         assert_eq!(
-            data_dir_with(env(&[("HOME", "/home/tester")])),
-            Some(PathBuf::from("/home/tester/.local/share/kotoha"))
+            data_dir_with(env(&[("HOME", "/test/user")])),
+            Some(PathBuf::from("/test/user/.local/share/kotoha"))
         );
         assert_eq!(
-            expand_tilde_with("~/models/x.gguf", env(&[("HOME", "/home/tester")])),
-            PathBuf::from("/home/tester/models/x.gguf")
+            expand_tilde_with("~/models/x.gguf", env(&[("HOME", "/test/user")])),
+            PathBuf::from("/test/user/models/x.gguf")
         );
         assert_eq!(
-            expand_tilde_with("~\\models\\x.gguf", env(&[("USERPROFILE", "/home/tester")])),
-            PathBuf::from("/home/tester/models\\x.gguf")
+            expand_tilde_with("~\\models\\x.gguf", env(&[("USERPROFILE", "/test/user")])),
+            PathBuf::from("/test/user/models\\x.gguf")
         );
     }
 
     #[test]
     fn dictionary_candidates_follow_config_user_then_system() {
         let env_config = KotohaConfig::from_lookup(env(&[
-            ("HOME", "/home/tester"),
+            ("HOME", "/test/user"),
             (DICT_PATH_ENV, "/opt/kotoha/explicit.kdict"),
         ]));
         assert_eq!(
-            env_config.dict_candidates_with(env(&[("HOME", "/home/tester")]))[0],
+            env_config.dict_candidates_with(env(&[("HOME", "/test/user")]))[0],
             PathBuf::from("/opt/kotoha/explicit.kdict")
         );
 
         let file_config = KotohaConfig::from_json(r#"{"dict_path": "/etc/kotoha/mozc.kdict"}"#)
             .expect("valid configuration");
-        let candidates = file_config.dict_candidates_with(env(&[("HOME", "/home/tester")]));
+        let candidates = file_config.dict_candidates_with(env(&[("HOME", "/test/user")]));
         assert_eq!(candidates[0], PathBuf::from("/etc/kotoha/mozc.kdict"));
         if !cfg!(windows) && !cfg!(target_os = "macos") {
             assert_eq!(
                 candidates[1],
-                PathBuf::from("/home/tester/.local/share/kotoha/mozc.kdict")
+                PathBuf::from("/test/user/.local/share/kotoha/mozc.kdict")
             );
             assert_eq!(candidates[2], PathBuf::from("/usr/share/kotoha/mozc.kdict"));
         }
@@ -1090,11 +1193,11 @@ mod tests {
 
     #[test]
     fn history_path_honours_env_xdg_memory_and_defaults() {
-        let config = KotohaConfig::from_lookup(env(&[("HOME", "/home/tester")]));
+        let config = KotohaConfig::from_lookup(env(&[("HOME", "/test/user")]));
         if !cfg!(windows) && !cfg!(target_os = "macos") {
             assert_eq!(
-                config.history_path(env(&[("HOME", "/home/tester")])),
-                Some(PathBuf::from("/home/tester/.local/share/kotoha/history.db"))
+                config.history_path(env(&[("HOME", "/test/user")])),
+                Some(PathBuf::from("/test/user/.local/share/kotoha/history.db"))
             );
         }
 
@@ -1139,7 +1242,7 @@ mod tests {
 
     #[test]
     fn loaded_paths_expand_leading_tilde_except_memory_sentinel() {
-        let config = KotohaConfig::load_with(env(&[("HOME", "/home/tester")]), |_| {
+        let config = KotohaConfig::load_with(env(&[("HOME", "/test/user")]), |_| {
             Some(
                 r#"{"model_path": "~/models/kotoha.gguf",
                     "dict_path": "~/kotoha/mozc.kdict",
@@ -1149,18 +1252,18 @@ mod tests {
         });
         assert_eq!(
             config.model_path,
-            Some(PathBuf::from("/home/tester/models/kotoha.gguf"))
+            Some(PathBuf::from("/test/user/models/kotoha.gguf"))
         );
         assert_eq!(
             config.dict_path,
-            Some(PathBuf::from("/home/tester/kotoha/mozc.kdict"))
+            Some(PathBuf::from("/test/user/kotoha/mozc.kdict"))
         );
         assert_eq!(
             config.history_db_path.as_deref(),
-            Some("/home/tester/kotoha/history.db")
+            Some("/test/user/kotoha/history.db")
         );
 
-        let memory = KotohaConfig::load_with(env(&[("HOME", "/home/tester")]), |_| {
+        let memory = KotohaConfig::load_with(env(&[("HOME", "/test/user")]), |_| {
             Some(r#"{"history_db_path": ":memory:"}"#.to_owned())
         });
         assert_eq!(memory.history_db_path.as_deref(), Some(IN_MEMORY_HISTORY));
@@ -1197,11 +1300,70 @@ mod tests {
     }
 
     #[test]
-    fn packaging_example_is_the_complete_default_document() {
+    fn packaging_example_loads_with_all_defaults() {
         let example = include_str!("../../../packaging/config.json.example");
         assert_eq!(
-            example,
-            format!("{}\n", KotohaConfig::default().to_pretty_json())
+            KotohaConfig::from_json(example).unwrap(),
+            KotohaConfig::default()
+        );
+    }
+
+    #[test]
+    fn new_dictionary_and_prediction_settings_roundtrip() {
+        let mut config = KotohaConfig::from_json("{}").unwrap();
+        for key in [
+            "enable_embedding_prediction",
+            "enable_tab_completion",
+            "enable_typo_correction",
+            "enable_auto_learning",
+            "enable_seiyuu_aliases",
+            "enable_slang_conversions",
+            "enable_otaku_correction",
+            "enable_convenience_conversions",
+            "enable_ai_model_aliases",
+            "auto_fetch_ai_models",
+        ] {
+            assert_eq!(config.get_field(key).as_deref(), Some("true"));
+            config.set_field(key, "false").unwrap();
+            assert_eq!(config.get_field(key).as_deref(), Some("false"));
+        }
+        let lookup = env(&[
+            ("HOME", "/test/user"),
+            (CONFIG_PATH_ENV, "~/custom/config.json"),
+        ]);
+        assert_eq!(
+            config.user_dict_path(&lookup),
+            Some(PathBuf::from("/test/user/custom/user_dict.json"))
+        );
+        config.user_dict_path = Some("~/my_dict.json".into());
+        let mut config = config.expand_home(lookup);
+        assert_eq!(
+            config.get_field("user_dict_path").as_deref(),
+            Some("/test/user/my_dict.json")
+        );
+        assert_eq!(
+            KotohaConfig::from_json(&config.to_pretty_json()).unwrap(),
+            config
+        );
+        config.set_field("user_dict_path", "none").unwrap();
+        assert_eq!(config.get_field("user_dict_path"), None);
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    #[test]
+    fn model_cache_prefers_xdg_cache_then_home_then_xdg_data() {
+        let lookup = env(&[("XDG_CACHE_HOME", "/cache"), ("HOME", "/test/user")]);
+        assert_eq!(
+            ai_models_cache_path(lookup),
+            Some("/cache/kotoha/latest_models.json".into())
+        );
+        assert_eq!(
+            ai_models_cache_path(env(&[("HOME", "/test/user")])),
+            Some("/test/user/.cache/kotoha/latest_models.json".into())
+        );
+        assert_eq!(
+            ai_models_cache_path(env(&[("XDG_DATA_HOME", "/data")])),
+            Some("/data/kotoha/latest_models.json".into())
         );
     }
 

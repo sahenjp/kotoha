@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 //! Kotoha's multi-tier local context engine.
 //!
-//! The engine fuses four independent sources of context into a single snapshot
+//! The engine fuses several sources of context into a single snapshot
 //! that the conversion pipeline can consume without knowing where a hint came
 //! from:
 //!
@@ -15,14 +15,19 @@
 //! - [`manager`]: the rolling session buffer and the unified
 //!   [`manager::ContextSnapshot`].
 //!
-//! Everything is local: no network access, no telemetry, and sensitive inputs
-//! short-circuit to a zero-leak snapshot.
+//! Personal data stays local and sensitive inputs short-circuit conversion hints.
+//! Only the public model catalog can be refreshed over the network.
 
 pub mod app_domain;
+mod atomic_file;
 pub mod clipboard;
+pub mod convenience;
 pub mod history;
 pub mod manager;
+pub mod model_aliases;
 mod proc;
+pub mod special_dict;
+pub mod user_dict;
 
 pub use app_domain::{
     AppDomain, AppDomainDetector, detect_hyprland_active_window, domain_dynamic_entries,
@@ -31,8 +36,18 @@ pub use clipboard::{
     ClipboardContext, ClipboardItem, ClipboardProvider, PrivacyGuard, SystemClipboardProvider,
     WlPasteProvider,
 };
-pub use history::{HistoryDb, HistoryMatch, HistoryQueryResult, MatchKind, RagHint};
+pub use convenience::convenience_candidates;
+pub use history::{
+    HistoryDb, HistoryMatch, HistoryQueryResult, LearnedEntry, MatchKind, PredictionCandidate,
+    RagHint,
+};
 pub use manager::{ContextManager, ContextSnapshot};
+pub use model_aliases::{
+    ModelAliasRegistry, ModelAliasSnapshot, refresh_from_openrouter,
+    spawn_background_refresh_if_stale,
+};
+pub use special_dict::{LOUISE_COPYPASTA, SpecialDictOptions, auto_correct_otaku_prose};
+pub use user_dict::{UserDict, UserDictEntry, UserDictError};
 
 /// Errors surfaced by the context engine.
 #[derive(Debug, thiserror::Error)]

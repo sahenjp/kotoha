@@ -1,25 +1,26 @@
 //! Unified context manager: the single entry point for conversion hints.
 //!
-//! [`ContextManager`] fuses four tiers into one [`ContextSnapshot`]:
-//!
-//! 1. the rolling session buffer (the text committed so far),
-//! 2. the personal history and correction database,
-//! 3. the active application domain and its curated lexicon,
-//! 4. the opt-in clipboard vocabulary.
+//! [`ContextManager`] merges session context, personal history, application
+//! vocabulary, dictionaries and opt-in clipboard terms into one [`ContextSnapshot`].
 //!
 //! A sensitive focus short-circuits everything: no hint is emitted and nothing
 //! is remembered, so a password field can never leak into the dictionary.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use kotoha_core::{DynamicEntry, HistoryBoosts};
 
-use crate::ContextError;
 use crate::app_domain::{AppDomain, AppDomainDetector, domain_dynamic_entries};
 use crate::clipboard::{ClipboardContext, ClipboardProvider, PrivacyGuard};
+use crate::convenience::{is_generated_conversion, is_legacy_datetime_reading};
 use crate::history::{
     HistoryDb, HistoryQueryResult, PredictionCandidate, RagHint, normalize_reading,
+};
+use crate::user_dict::USER_ENTRY_COST;
+use crate::{
+    ContextError, LOUISE_COPYPASTA, ModelAliasRegistry, SpecialDictOptions, UserDict,
+    UserDictError, convenience_candidates,
 };
 
 /// Rolling context window kept for affinity scoring and `<ctx_rag>` hints.
@@ -34,7 +35,7 @@ pub struct ContextSnapshot {
     pub app_domain: AppDomain,
     /// Text preceding the caret, already truncated to the session window.
     pub left_context: String,
-    /// Runtime lattice entries (history + domain), most valuable first.
+    /// Runtime lattice entries from dictionaries, utilities and contextual sources.
     pub dynamic_entries: Vec<DynamicEntry>,
     /// Word-cost adjustments for dictionary entries that already exist.
     pub history_boosts: HistoryBoosts,
@@ -88,6 +89,14 @@ impl ContextSnapshot {
 pub struct ContextManager {
     history: HistoryDb,
     history_enabled: bool,
+    enable_auto_learning: bool,
+    previous_surface: Option<String>,
+    user_dict: UserDict,
+    special_dict_options: SpecialDictOptions,
+    enable_convenience_conversions: bool,
+    enable_legacy_datetime_readings: bool,
+    enable_ai_model_aliases: bool,
+    model_aliases: ModelAliasRegistry,
     clipboard: ClipboardContext,
     left_context: String,
     max_context_chars: usize,
@@ -164,6 +173,14 @@ impl ContextManager {
         Self {
             history,
             history_enabled: true,
+            enable_auto_learning: true,
+            previous_surface: None,
+            user_dict: UserDict::default(),
+            special_dict_options: SpecialDictOptions::default(),
+            enable_convenience_conversions: true,
+            enable_legacy_datetime_readings: false,
+            enable_ai_model_aliases: true,
+            model_aliases: ModelAliasRegistry::default(),
             clipboard: ClipboardContext::new(),
             left_context: String::new(),
             max_context_chars: DEFAULT_MAX_CONTEXT_CHARS,
@@ -201,12 +218,28 @@ impl ContextManager {
             // the previous app must never bleed into this one.
             self.left_context.clear();
         }
+        if self.program != program
+            || self.window_title.as_deref() != window_title
+            || is_password_field
+            || surrounding_left
+                .filter(|left| !left.is_empty())
+                .is_some_and(|left| {
+                    self.previous_surface.as_ref().is_some_and(|previous| {
+                        !left.trim_end_matches([' ', '\t']).ends_with(previous)
+                    })
+                })
+        {
+            self.previous_surface = None;
+        }
         self.app_domain = AppDomainDetector::classify(program, window_title);
         self.program = program.to_owned();
         self.window_title = window_title.map(str::to_owned);
         self.surrounding = surrounding_left.unwrap_or_default().to_owned();
         self.is_sensitive =
             PrivacyGuard::is_sensitive(program, is_password_field, self.surrounding.as_str());
+        if self.is_sensitive {
+            self.previous_surface = None;
+        }
     }
 
     /// Re-evaluates the privacy verdict for the current focus without changing
@@ -217,6 +250,9 @@ impl ContextManager {
             is_password_field,
             self.surrounding.as_str(),
         );
+        if self.is_sensitive {
+            self.previous_surface = None;
+        }
     }
 
     /// Builds the merged snapshot for `reading`.
@@ -232,7 +268,7 @@ impl ContextManager {
             });
         }
         let left_context = self.combined_context();
-        let hits = if self.history_enabled {
+        let mut hits = if self.history_enabled {
             self.history.query_for_reading(
                 reading,
                 &left_context,
@@ -243,7 +279,41 @@ impl ContextManager {
             HistoryQueryResult::default()
         };
         let mut dynamic_entries = domain_dynamic_entries(self.app_domain);
-        for entry in hits.dynamic_entries {
+        self.user_dict.reload_if_changed();
+        let personal = self.user_dict.dynamic_entries_for(reading);
+        let has_personal_entry =
+            |reading: &str| personal.iter().any(|entry| entry.reading == reading);
+        for entry in &mut hits.dynamic_entries {
+            if has_personal_entry(&entry.reading) {
+                entry.cost = USER_ENTRY_COST + 1;
+            }
+        }
+        hits.history_boosts
+            .retain(|(reading, _), _| !has_personal_entry(reading));
+        hits.rag_hints
+            .retain(|hint| !has_personal_entry(&hint.reading));
+        let special = self.special_dict_options.lookup_candidates(reading);
+        let convenience = if self.enable_convenience_conversions
+            && (self.enable_legacy_datetime_readings || !is_legacy_datetime_reading(reading))
+        {
+            convenience_candidates(reading)
+        } else {
+            Vec::new()
+        };
+        let models = if self.enable_ai_model_aliases {
+            self.model_aliases.reload_if_changed();
+            self.model_aliases.lookup_candidates(reading)
+        } else {
+            Vec::new()
+        };
+        for entry in hits
+            .dynamic_entries
+            .into_iter()
+            .chain(personal)
+            .chain(special)
+            .chain(convenience)
+            .chain(models)
+        {
             match dynamic_entries.iter_mut().find(|existing| {
                 existing.reading == entry.reading && existing.surface == entry.surface
             }) {
@@ -288,6 +358,12 @@ impl ContextManager {
                 prediction.score += 1_000;
             }
             predictions.extend(learned);
+        }
+        for mut prediction in self.predict_next_words(&normalized, limit) {
+            if prediction.reading != normalized {
+                prediction.score += 2_000;
+                predictions.push(prediction);
+            }
         }
         for &(reading, surface, domain) in BUILTIN_PREDICTIONS {
             if !reading.starts_with(&normalized) || reading == normalized {
@@ -340,6 +416,20 @@ impl ContextManager {
         deduped
     }
 
+    /// Predicts continuations of the previous commit. An empty prefix returns all matches.
+    pub fn predict_next_words(&self, prefix: &str, limit: usize) -> Vec<PredictionCandidate> {
+        if self.is_sensitive || !self.history_enabled {
+            return Vec::new();
+        }
+        self.previous_surface
+            .as_deref()
+            .map_or_else(Vec::new, |previous| {
+                self.history
+                    .predict_next_words(previous, prefix, self.app_domain, limit)
+                    .unwrap_or_default()
+            })
+    }
+
     /// Records a committed conversion and extends the rolling buffer.
     ///
     /// A sensitive focus is a strict no-op: nothing reaches SQLite and nothing
@@ -354,14 +444,23 @@ impl ContextManager {
             return Ok(());
         }
         let context_before = self.combined_context();
-        if self.history_enabled {
-            self.history.record_commit(
+        if surface == LOUISE_COPYPASTA || is_generated_conversion(reading, surface) {
+            self.previous_surface = None;
+        } else if self.history_enabled && self.enable_auto_learning {
+            self.history.record_commit_after(
+                self.previous_surface.as_deref(),
                 reading,
                 surface,
                 self.app_domain,
                 &context_before,
                 was_corrected,
             )?;
+            let surface = surface.trim();
+            if !surface.is_empty() && !reading.trim().is_empty() {
+                self.previous_surface = (!surface.ends_with(['。', '！', '？', '.', '!', '?'])
+                    && surface.chars().count() <= self.max_context_chars)
+                    .then(|| surface.to_owned());
+            }
         }
         if !self.program.is_empty() {
             self.append_context(surface);
@@ -372,6 +471,66 @@ impl ContextManager {
     /// Enables or disables personal history lookup and persistence.
     pub fn set_history_enabled(&mut self, enabled: bool) {
         self.history_enabled = enabled;
+        if !enabled {
+            self.previous_surface = None;
+        }
+    }
+
+    /// Toggles learning from new commits. Existing history obeys `set_history_enabled`.
+    pub fn set_auto_learning_enabled(&mut self, enabled: bool) {
+        self.enable_auto_learning = enabled;
+        if !enabled {
+            self.previous_surface = None;
+        }
+    }
+
+    /// Installs a user dictionary, which the manager will check for external edits.
+    pub fn set_user_dict(&mut self, dict: UserDict) {
+        self.user_dict = dict;
+    }
+
+    /// Loads a user dictionary without replacing the current dictionary on error.
+    pub fn load_user_dict(&mut self, path: &Path) -> Result<(), UserDictError> {
+        self.set_user_dict(UserDict::load(path)?);
+        Ok(())
+    }
+
+    pub fn user_dict(&self) -> &UserDict {
+        &self.user_dict
+    }
+
+    pub fn user_dict_mut(&mut self) -> &mut UserDict {
+        &mut self.user_dict
+    }
+
+    pub fn set_special_dict_options(&mut self, options: SpecialDictOptions) {
+        self.special_dict_options = options;
+    }
+
+    pub fn set_convenience_conversions_enabled(&mut self, enabled: bool) {
+        self.enable_convenience_conversions = enabled;
+    }
+
+    /// Enables the readings also supplied by frontends with their own date lexicon.
+    pub fn set_datetime_candidates_enabled(&mut self, enabled: bool) {
+        self.enable_legacy_datetime_readings = enabled;
+    }
+
+    /// Configures the built-in model aliases, optional cache and periodic catalog refresh.
+    pub fn configure_model_aliases(
+        &mut self,
+        enabled: bool,
+        path: Option<PathBuf>,
+        auto_refresh: bool,
+    ) {
+        self.enable_ai_model_aliases = enabled;
+        self.model_aliases = if enabled {
+            path.map_or_else(ModelAliasRegistry::default, |path| {
+                ModelAliasRegistry::with_cache(path, auto_refresh)
+            })
+        } else {
+            ModelAliasRegistry::default()
+        };
     }
 
     /// Whether personal history lookup and persistence are enabled.
@@ -456,6 +615,7 @@ impl ContextManager {
     /// Clears the rolling buffer without touching the database.
     pub fn clear_context(&mut self) {
         self.left_context.clear();
+        self.previous_surface = None;
     }
 
     fn append_context(&mut self, text: &str) {
@@ -505,6 +665,141 @@ pub fn truncate_tail(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manager_learns_next_words_without_crossing_focus_or_learning_boundaries() {
+        let mut manager = ContextManager::in_memory().unwrap();
+        manager.set_focus("discord", Some("#general"), None, false);
+        manager.record_commit("ふじ", "富士", false).unwrap();
+        manager.set_focus("discord", Some("#general"), Some(""), false);
+        manager
+            .record_commit("ちょうじょう", "頂上", false)
+            .unwrap();
+        manager.record_commit("ふじ", "富士", false).unwrap();
+        assert_eq!(manager.predict_next_words("", 3)[0].surface, "頂上");
+        assert_eq!(manager.predict_prefix("ちょう", 3)[0].source, "bigram");
+        manager.set_focus("discord", Some("#other"), None, false);
+        assert!(manager.predict_next_words("", 3).is_empty());
+
+        manager.set_auto_learning_enabled(false);
+        manager.record_commit("ふじ", "富士", false).unwrap();
+        manager.record_commit("けしき", "景色", true).unwrap();
+        assert!(
+            manager
+                .history()
+                .list_entries("景色", 10)
+                .unwrap()
+                .is_empty()
+        );
+        manager.set_auto_learning_enabled(true);
+        manager.record_commit("ふじ", "富士", false).unwrap();
+        assert_eq!(manager.predict_next_words("", 3)[0].surface, "頂上");
+
+        manager.refresh_privacy(true);
+        assert!(manager.predict_next_words("", 3).is_empty());
+        manager.record_commit("ひみつ", "秘密", true).unwrap();
+        assert!(
+            manager
+                .history()
+                .list_entries("秘密", 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn snapshot_combines_dictionaries_and_convenience_with_feature_toggles() {
+        let mut manager = ContextManager::in_memory().unwrap();
+        assert_eq!(
+            manager
+                .user_dict_mut()
+                .import_mozc_tsv("あおい\t碧衣\t人名"),
+            1
+        );
+        assert!(
+            manager
+                .build_snapshot("あおいさん")
+                .unwrap()
+                .dynamic_entries
+                .iter()
+                .any(|entry| entry.surface == "碧衣" && entry.cost == 2000)
+        );
+        assert!(
+            manager
+                .build_snapshot("あやねる")
+                .unwrap()
+                .dynamic_entries
+                .iter()
+                .any(|entry| entry.surface == "佐倉綾音")
+        );
+        assert!(
+            manager
+                .build_snapshot("SOL")
+                .unwrap()
+                .dynamic_entries
+                .iter()
+                .any(|entry| entry.surface == "ChatGPT 6.2 Sol")
+        );
+        assert!(
+            manager
+                .build_snapshot("きょう")
+                .unwrap()
+                .dynamic_entries
+                .iter()
+                .all(|entry| !entry.surface.contains('/'))
+        );
+        manager.set_datetime_candidates_enabled(true);
+        assert!(
+            manager
+                .build_snapshot("きょう")
+                .unwrap()
+                .dynamic_entries
+                .iter()
+                .any(|entry| entry.surface.contains('/'))
+        );
+        assert!(
+            manager
+                .build_snapshot("=12*34")
+                .unwrap()
+                .dynamic_entries
+                .iter()
+                .any(|entry| entry.surface == "408")
+        );
+        manager
+            .record_commit("なう", "なう(2026/12/11 20:58:36)", true)
+            .unwrap();
+        assert!(
+            manager
+                .history()
+                .list_entries("なう", 10)
+                .unwrap()
+                .is_empty()
+        );
+        manager.set_convenience_conversions_enabled(false);
+        manager.configure_model_aliases(false, None, false);
+        assert!(
+            manager
+                .build_snapshot("なう")
+                .unwrap()
+                .dynamic_entries
+                .is_empty()
+        );
+        assert!(
+            manager
+                .build_snapshot("SOL")
+                .unwrap()
+                .dynamic_entries
+                .is_empty()
+        );
+        manager.set_focus("", None, None, true);
+        assert!(
+            manager
+                .build_snapshot("あおい")
+                .unwrap()
+                .dynamic_entries
+                .is_empty()
+        );
+    }
 
     #[test]
     fn truncation_keeps_the_tail_on_char_boundaries() {

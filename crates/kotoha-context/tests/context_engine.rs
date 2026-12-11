@@ -408,3 +408,47 @@ fn history_db_reports_its_own_state() {
     assert_eq!(db.correction_count("カナエ", "佳苗").expect("count"), 1);
     assert_eq!(db.correction_events("カナエ", "佳苗").expect("events"), 1);
 }
+
+#[test]
+fn utility_and_dictionary_entries_rank_in_the_lattice() {
+    let mut manager = ContextManager::in_memory().unwrap();
+    manager.set_datetime_candidates_enabled(true);
+    manager
+        .user_dict_mut()
+        .import_mozc_tsv("あおい\t碧衣\t人名");
+    manager.record_commit("あおい", "青い", true).unwrap();
+    manager
+        .record_commit("るいず", kotoha_context::LOUISE_COPYPASTA, true)
+        .unwrap();
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("なう", "ナウ", 0, 0, 6000);
+    lexicon.insert("きょう", "今日", 0, 0, 5000);
+    lexicon.insert("るいず", "ルイズ", 0, 0, 5000);
+    lexicon.insert("あおい", "青い", 0, 0, 5000);
+    let mut convert = |reading: &str| {
+        let snapshot = manager.build_snapshot(reading).unwrap();
+        Lattice::new().convert_nbest(
+            &lexicon,
+            reading,
+            4,
+            ConvertOptions {
+                dynamic_entries: snapshot.dynamic_entries,
+                history_boosts: Some(&snapshot.history_boosts),
+                ..ConvertOptions::default()
+            },
+        )
+    };
+    assert!(convert("なう")[0].surface.starts_with("なう("));
+    let today = convert("きょう");
+    assert_eq!(today[0].surface, "今日");
+    assert!(today[1].surface.contains('/'));
+    let louise = convert("るいず");
+    assert_eq!(louise[0].surface, "ルイズ");
+    assert_eq!(louise[1].surface, kotoha_context::LOUISE_COPYPASTA);
+    assert_eq!(
+        convert("るいずこぴぺ")[0].surface,
+        kotoha_context::LOUISE_COPYPASTA
+    );
+    assert_eq!(convert("あおい")[0].surface, "碧衣");
+    assert_eq!(convert("=12*34")[0].surface, "408");
+}

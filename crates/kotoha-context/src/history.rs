@@ -13,6 +13,7 @@
 //!    `ふくをあらい`. [`classify_match`] implements that judgement and
 //!    [`HistoryDb::query_for_reading`] applies it per occurrence.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -63,6 +64,16 @@ CREATE TABLE IF NOT EXISTS correction_events (
     created_epoch INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_correction_reading ON correction_events (reading_hira);
+CREATE TABLE IF NOT EXISTS word_bigrams (
+    prev_surface TEXT NOT NULL,
+    next_reading TEXT NOT NULL,
+    next_surface TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    count INTEGER NOT NULL,
+    last_used INTEGER NOT NULL,
+    PRIMARY KEY (prev_surface, next_reading, next_surface, domain)
+);
+CREATE INDEX IF NOT EXISTS idx_bigrams_next_entry ON word_bigrams (next_reading, next_surface);
 ";
 
 const UPSERT_ENTRY: &str = "
@@ -88,6 +99,14 @@ const INSERT_CORRECTION_EVENT: &str = "
 INSERT INTO correction_events (
     reading_hira, surface, app_domain, context_key, created_epoch
 ) VALUES (?1, ?2, ?3, ?4, ?5)
+";
+
+const UPSERT_BIGRAM: &str = "
+INSERT INTO word_bigrams (prev_surface, next_reading, next_surface, domain, count, last_used)
+VALUES (?1, ?2, ?3, ?4, 1, ?5)
+ON CONFLICT (prev_surface, next_reading, next_surface, domain) DO UPDATE SET
+    count = word_bigrams.count + 1,
+    last_used = excluded.last_used
 ";
 
 const SELECT_CANDIDATES: &str = "
@@ -121,7 +140,7 @@ pub struct RagHint {
     pub source: String,
 }
 
-/// A strictly longer sentence or phrase completion for predictive conversion.
+/// A phrase completion or next-word prediction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PredictionCandidate {
     /// Complete normalized hiragana reading of the prediction.
@@ -130,7 +149,7 @@ pub struct PredictionCandidate {
     pub surface: String,
     /// Confidence score; higher wins.
     pub score: i32,
-    /// Prediction tier (`"history"` or `"builtin"`).
+    /// Prediction tier (`"history"`, `"bigram"` or `"builtin"`).
     pub source: &'static str,
 }
 
@@ -193,6 +212,17 @@ pub struct HistoryQueryResult {
     pub suppressed: usize,
 }
 
+/// A learned conversion and its usage counts in one application domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearnedEntry {
+    pub reading: String,
+    pub surface: String,
+    pub domain: AppDomain,
+    pub commit_count: i64,
+    pub correction_count: i64,
+    pub last_used: i64,
+}
+
 /// SQLite-backed personal history.
 pub struct HistoryDb {
     conn: Connection,
@@ -244,6 +274,25 @@ impl HistoryDb {
         left_context: &str,
         was_corrected: bool,
     ) -> Result<(), ContextError> {
+        self.record_commit_after(
+            None,
+            reading,
+            surface,
+            app_domain,
+            left_context,
+            was_corrected,
+        )
+    }
+
+    pub(crate) fn record_commit_after(
+        &mut self,
+        previous_surface: Option<&str>,
+        reading: &str,
+        surface: &str,
+        app_domain: AppDomain,
+        left_context: &str,
+        was_corrected: bool,
+    ) -> Result<(), ContextError> {
         let reading_hira = normalize_reading(reading);
         let surface = surface.trim();
         if reading_hira.is_empty() || surface.is_empty() {
@@ -271,6 +320,15 @@ impl HistoryDb {
             tx.execute(
                 INSERT_CORRECTION_EVENT,
                 params![reading_hira, surface, app_domain.as_tag(), context_key, now],
+            )?;
+        }
+        if let Some(previous) = previous_surface
+            .map(str::trim)
+            .filter(|prev| !prev.is_empty())
+        {
+            tx.execute(
+                UPSERT_BIGRAM,
+                params![previous, reading_hira, surface, app_domain.as_tag(), now],
             )?;
         }
         tx.commit()?;
@@ -467,6 +525,141 @@ impl HistoryDb {
         });
         deduped.truncate(limit);
         Ok(deduped)
+    }
+
+    /// Records one usage of a next word following the previous committed surface.
+    pub fn record_bigram(
+        &mut self,
+        prev_surface: &str,
+        next_reading: &str,
+        next_surface: &str,
+        domain: AppDomain,
+    ) -> Result<(), ContextError> {
+        let previous = prev_surface.trim();
+        let reading = normalize_reading(next_reading);
+        let surface = next_surface.trim();
+        if previous.is_empty() || reading.is_empty() || surface.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            UPSERT_BIGRAM,
+            params![previous, reading, surface, domain.as_tag(), epoch_seconds()],
+        )?;
+        Ok(())
+    }
+
+    /// Finds next words for a previous surface, using an optional literal reading prefix.
+    pub fn predict_next_words(
+        &self,
+        prev_surface: &str,
+        reading_prefix: &str,
+        domain: AppDomain,
+        limit: usize,
+    ) -> Result<Vec<PredictionCandidate>, ContextError> {
+        let previous = prev_surface.trim();
+        if previous.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT next_reading, next_surface,
+                    4 * MIN(SUM(count), 64) + MAX(CASE domain WHEN ?3 THEN 8 WHEN 'general' THEN 1 ELSE 0 END)
+                        AS score
+             FROM word_bigrams
+             WHERE prev_surface = ?1 AND (?2 = '' OR instr(next_reading, ?2) = 1)
+             GROUP BY next_reading, next_surface
+             ORDER BY score DESC, MAX(last_used) DESC, next_surface, next_reading",
+        )?;
+        let rows = statement.query_map(
+            params![previous, normalize_reading(reading_prefix), domain.as_tag()],
+            |row| {
+                Ok(PredictionCandidate {
+                    reading: row.get(0)?,
+                    surface: row.get(1)?,
+                    score: row.get(2)?,
+                    source: "bigram",
+                })
+            },
+        )?;
+        let mut predictions = Vec::new();
+        let mut seen = HashSet::new();
+        for row in rows {
+            let candidate = row?;
+            if seen.insert(candidate.surface.clone()) {
+                predictions.push(candidate);
+                if predictions.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(predictions)
+    }
+
+    /// Lists learned entries filtered by a literal reading or surface substring.
+    pub fn list_entries(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<LearnedEntry>, ContextError> {
+        let mut statement = self.conn.prepare(
+            "SELECT reading_hira, surface, app_domain, commit_count, correction_count, last_seen_epoch
+             FROM history_entries
+             WHERE ?1 = '' OR instr(lower(reading_hira), ?1) > 0 OR instr(lower(surface), ?2) > 0
+             ORDER BY last_seen_epoch DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![
+                normalize_reading(query).to_ascii_lowercase(),
+                query.trim().to_ascii_lowercase(),
+                i64::try_from(limit).unwrap_or(i64::MAX),
+            ],
+            |row| {
+                let domain: String = row.get(2)?;
+                Ok(LearnedEntry {
+                    reading: row.get(0)?,
+                    surface: row.get(1)?,
+                    domain: AppDomain::from_tag(&domain),
+                    commit_count: row.get(3)?,
+                    correction_count: row.get(4)?,
+                    last_used: row.get(5)?,
+                })
+            },
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Removes a learned pair, its corrections and its next-word occurrences in every domain.
+    pub fn delete_entry(&mut self, reading: &str, surface: &str) -> Result<bool, ContextError> {
+        let reading = normalize_reading(reading);
+        let surface = surface.trim();
+        let tx = self.conn.transaction()?;
+        let entry = tx.execute(
+            "DELETE FROM history_entries WHERE reading_hira = ?1 AND surface = ?2",
+            params![reading, surface],
+        )?;
+        let corrections = tx.execute(
+            "DELETE FROM correction_events WHERE reading_hira = ?1 AND surface = ?2",
+            params![reading, surface],
+        )?;
+        let bigrams = tx.execute(
+            "DELETE FROM word_bigrams
+             WHERE (next_reading = ?1 AND next_surface = ?2)
+                OR (?3 > 0 AND prev_surface = ?2
+                    AND NOT EXISTS (SELECT 1 FROM history_entries WHERE surface = ?2))",
+            params![reading, surface, entry],
+        )?;
+        tx.commit()?;
+        Ok(entry + corrections + bigrams > 0)
+    }
+
+    /// Clears learned entries, corrections and next-word history. Returns the number of entries.
+    pub fn clear_all(&mut self) -> Result<usize, ContextError> {
+        let tx = self.conn.transaction()?;
+        let entries = tx.execute("DELETE FROM history_entries", [])?;
+        tx.execute("DELETE FROM correction_events", [])?;
+        tx.execute("DELETE FROM word_bigrams", [])?;
+        tx.commit()?;
+        Ok(entries)
     }
 
     fn candidates(&self, target: &str, limit: usize) -> Result<Vec<Candidate>, ContextError> {
@@ -879,6 +1072,71 @@ mod tests {
         db.record_commit("カナエ", "佳苗", AppDomain::Chat, "", true)
             .expect("record");
         db
+    }
+
+    #[test]
+    fn migrates_legacy_history_and_manages_bigram_data() {
+        let path = temp_path("bigrams");
+        let old_schema = SCHEMA
+            .split_once("CREATE TABLE IF NOT EXISTS word_bigrams")
+            .unwrap()
+            .0;
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(old_schema).unwrap();
+        conn.execute(
+            UPSERT_ENTRY,
+            params!["ちょうじょう", "頂上", "chat", "", 1, 10],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut db = HistoryDb::open(&path).unwrap();
+        let entries = db.list_entries("チョウ", 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].surface, "頂上");
+        assert_eq!(entries[0].domain, AppDomain::Chat);
+        assert_eq!(entries[0].correction_count, 1);
+        for (reading, surface, domain) in [
+            ("チョウジョウ", "頂上", AppDomain::Chat),
+            ("ちょうじょう", "頂上", AppDomain::General),
+            ("てっぺん", "頂上", AppDomain::General),
+            ("ちょうさ", "調査", AppDomain::Code),
+        ] {
+            db.record_bigram("富士", reading, surface, domain).unwrap();
+        }
+        let predictions = db
+            .predict_next_words("富士", "チョウ", AppDomain::Chat, 10)
+            .unwrap();
+        assert_eq!(predictions.len(), 2);
+        assert_eq!(predictions[0].surface, "頂上");
+        assert_eq!(predictions[0].score, 16);
+        assert_eq!(predictions[0].source, "bigram");
+        assert_eq!(
+            db.predict_next_words("富士", "", AppDomain::Chat, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(db.delete_entry("チョウジョウ", "頂上").unwrap());
+        assert!(!db.delete_entry("チョウジョウ", "頂上").unwrap());
+        assert_eq!(
+            db.predict_next_words("富士", "ちょう", AppDomain::Chat, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        db.record_commit("ちょうさ", "調査", AppDomain::Code, "", true)
+            .unwrap();
+        assert_eq!(db.correction_events("ちょうさ", "調査").unwrap(), 1);
+        assert_eq!(db.clear_all().unwrap(), 1);
+        assert_eq!(db.correction_events("ちょうさ", "調査").unwrap(), 0);
+        assert!(
+            db.predict_next_words("富士", "", AppDomain::Chat, 10)
+                .unwrap()
+                .is_empty()
+        );
+        drop(db);
+        cleanup(&path);
     }
 
     #[test]
