@@ -7,6 +7,8 @@ use std::fs::File;
 use std::path::Path;
 
 use bytemuck::{Pod, Zeroable};
+#[cfg(unix)]
+use memmap2::Advice;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
@@ -93,26 +95,168 @@ struct EdgeView {
 
 pub struct CompiledDict {
     backing: Backing,
-    header: format::Header,
+    trie_nodes_offset: usize,
+    trie_edges_offset: usize,
+    entries_offset: usize,
+    surfaces_offset: usize,
+    surfaces_len: usize,
+    connection_offset: usize,
+    boundary_prefix_offset: usize,
+    boundary_suffix_offset: usize,
+    segmenter_offset: usize,
+    segmenter_len: usize,
+    pos_size: usize,
+    entry_count: usize,
+    trie_node_count: usize,
+    trie_edge_count: usize,
+    surfaces_valid_utf8: bool,
 }
 
 impl CompiledDict {
     pub fn open(path: &Path) -> Result<Self, DictError> {
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
+        #[cfg(unix)]
+        let _ = mmap.advise(Advice::WillNeed);
         let header = validate_header(mmap.as_ref())?;
-        Ok(Self {
-            backing: Backing::Mmap(mmap),
-            header,
-        })
+        let dict = Self::from_validated(Backing::Mmap(mmap), &header)?;
+        #[cfg(unix)]
+        dict.warm_hot_pages();
+        Ok(dict)
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, DictError> {
         let header = validate_header(&bytes)?;
-        Ok(Self {
-            backing: Backing::Bytes(bytes),
-            header,
-        })
+        Self::from_validated(Backing::Bytes(bytes), &header)
+    }
+
+    fn from_validated(backing: Backing, header: &format::Header) -> Result<Self, DictError> {
+        fn usize_field(value: u64) -> Result<usize, DictError> {
+            usize::try_from(value).map_err(|_| DictError::InvalidFormatArithmetic)
+        }
+
+        let dict = Self {
+            backing,
+            trie_nodes_offset: usize_field(header.trie_nodes_offset)?,
+            trie_edges_offset: usize_field(header.trie_edges_offset)?,
+            entries_offset: usize_field(header.entries_offset)?,
+            surfaces_offset: usize_field(header.surfaces_offset)?,
+            surfaces_len: usize_field(header.surfaces_len)?,
+            connection_offset: usize_field(header.connection_offset)?,
+            boundary_prefix_offset: usize_field(header.boundary_prefix_offset)?,
+            boundary_suffix_offset: usize_field(header.boundary_suffix_offset)?,
+            segmenter_offset: usize_field(header.segmenter_offset)?,
+            segmenter_len: usize_field(header.segmenter_len)?,
+            pos_size: header.pos_size as usize,
+            entry_count: header.entry_count as usize,
+            trie_node_count: header.trie_node_count as usize,
+            trie_edge_count: header.trie_edge_count as usize,
+            surfaces_valid_utf8: true,
+        };
+        dict.validate_computed_sections()?;
+        Ok(dict)
+    }
+
+    fn validate_computed_sections(&self) -> Result<(), DictError> {
+        let len = self.bytes().len();
+        let sections = [
+            (
+                "trie_nodes",
+                self.trie_nodes_offset,
+                self.trie_node_count
+                    .checked_mul(TRIE_NODE_SIZE)
+                    .ok_or(DictError::InvalidFormatArithmetic)?,
+            ),
+            (
+                "trie_edges",
+                self.trie_edges_offset,
+                self.trie_edge_count
+                    .checked_mul(TRIE_EDGE_SIZE)
+                    .ok_or(DictError::InvalidFormatArithmetic)?,
+            ),
+            (
+                "entries",
+                self.entries_offset,
+                self.entry_count
+                    .checked_mul(PACKED_ENTRY_SIZE)
+                    .ok_or(DictError::InvalidFormatArithmetic)?,
+            ),
+            ("surfaces", self.surfaces_offset, self.surfaces_len),
+            (
+                "connection",
+                self.connection_offset,
+                self.pos_size
+                    .checked_mul(self.pos_size)
+                    .and_then(|square| square.checked_mul(2))
+                    .ok_or(DictError::InvalidFormatArithmetic)?,
+            ),
+            (
+                "boundary_prefix",
+                self.boundary_prefix_offset,
+                self.pos_size
+                    .checked_mul(2)
+                    .ok_or(DictError::InvalidFormatArithmetic)?,
+            ),
+            (
+                "boundary_suffix",
+                self.boundary_suffix_offset,
+                self.pos_size
+                    .checked_mul(2)
+                    .ok_or(DictError::InvalidFormatArithmetic)?,
+            ),
+            ("segmenter", self.segmenter_offset, self.segmenter_len),
+        ];
+        for (name, offset, section_len) in sections {
+            let Some(end) = offset.checked_add(section_len) else {
+                return Err(DictError::InvalidFormatArithmetic);
+            };
+            if end > len {
+                return Err(DictError::SectionOutOfBounds(name));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn warm_hot_pages(&self) {
+        fn touch_section(bytes: &[u8], offset: usize, len: usize) {
+            let Some(end) = offset.checked_add(len).filter(|&end| end <= bytes.len()) else {
+                return;
+            };
+            let mut cursor = offset;
+            while cursor < end {
+                std::hint::black_box(bytes[cursor]);
+                let Some(next) = cursor.checked_add(4096) else {
+                    break;
+                };
+                cursor = next;
+            }
+            if end > offset {
+                std::hint::black_box(bytes[end - 1]);
+            }
+        }
+
+        let Some(pos_square) = self.pos_size.checked_mul(self.pos_size) else {
+            return;
+        };
+        let sections = [
+            (
+                self.trie_nodes_offset,
+                self.trie_node_count.saturating_mul(TRIE_NODE_SIZE),
+            ),
+            (
+                self.trie_edges_offset,
+                self.trie_edge_count.saturating_mul(TRIE_EDGE_SIZE),
+            ),
+            (self.connection_offset, pos_square.saturating_mul(2)),
+            (self.boundary_prefix_offset, self.pos_size.saturating_mul(2)),
+            (self.boundary_suffix_offset, self.pos_size.saturating_mul(2)),
+            (self.segmenter_offset, self.segmenter_len),
+        ];
+        let bytes = self.bytes();
+        for (offset, len) in sections {
+            touch_section(bytes, offset, len);
+        }
     }
 
     fn bytes(&self) -> &[u8] {
@@ -189,7 +333,7 @@ impl CompiledDict {
         let Some(child_end) = child_start.checked_add(child_len) else {
             return Vec::new();
         };
-        if child_end > self.header.trie_edge_count as usize {
+        if child_end > self.trie_edge_count {
             return Vec::new();
         }
 
@@ -240,7 +384,7 @@ impl CompiledDict {
             let Some(end) = start.checked_add(len) else {
                 continue;
             };
-            if end > self.header.trie_edge_count as usize {
+            if end > self.trie_edge_count {
                 continue;
             }
             for edge_index in start..end {
@@ -288,111 +432,98 @@ impl CompiledDict {
     }
 
     pub fn connection_cost(&self, left_rid: u16, right_lid: u16) -> i32 {
-        let pos_size = self.pos_size();
+        let pos_size = self.pos_size;
         if usize::from(left_rid) >= pos_size || usize::from(right_lid) >= pos_size {
             return i32::MAX;
         }
-        let Some(index) = usize::from(left_rid)
-            .checked_mul(pos_size)
-            .and_then(|row| row.checked_add(usize::from(right_lid)))
-        else {
-            return i32::MAX;
-        };
-        let Some(offset) = usize::try_from(self.header.connection_offset)
-            .ok()
-            .and_then(|base| base.checked_add(index.checked_mul(2)?))
-        else {
-            return i32::MAX;
-        };
-        read_i16(self.bytes(), offset).map_or(i32::MAX, i32::from)
+        let index = usize::from(left_rid) * pos_size + usize::from(right_lid);
+        let offset = self.connection_offset + index * 2;
+        let bytes = self.bytes();
+        i32::from(i16::from_le_bytes([bytes[offset], bytes[offset + 1]]))
     }
 
     pub fn boundary_prefix_cost(&self, lid: u16) -> i32 {
-        self.boundary_cost(lid, self.header.boundary_prefix_offset)
+        self.boundary_cost(lid, self.boundary_prefix_offset)
     }
 
     pub fn boundary_suffix_cost(&self, rid: u16) -> i32 {
-        self.boundary_cost(rid, self.header.boundary_suffix_offset)
+        self.boundary_cost(rid, self.boundary_suffix_offset)
     }
 
     pub fn is_segment_boundary(&self, left_rid: u16, right_lid: u16) -> bool {
-        let pos_size = self.pos_size();
+        let pos_size = self.pos_size;
         if usize::from(left_rid) >= pos_size || usize::from(right_lid) >= pos_size {
             return true;
         }
-        let Some(index) = usize::from(left_rid)
-            .checked_mul(pos_size)
-            .and_then(|row| row.checked_add(usize::from(right_lid)))
-        else {
-            return true;
-        };
-        let Some(start) = usize::try_from(self.header.segmenter_offset).ok() else {
-            return true;
-        };
-        let Some(len) = usize::try_from(self.header.segmenter_len).ok() else {
-            return true;
-        };
-        let Some(bits) = slice_at(self.bytes(), start, len) else {
+        let index = usize::from(left_rid) * pos_size + usize::from(right_lid);
+        let Some(bits) = slice_at(self.bytes(), self.segmenter_offset, self.segmenter_len) else {
             return true;
         };
         get_bit(bits, index).unwrap_or(true)
     }
 
     pub fn pos_size(&self) -> usize {
-        self.header.pos_size as usize
+        self.pos_size
     }
 
     pub fn entry_count(&self) -> usize {
-        self.header.entry_count as usize
+        self.entry_count
     }
 
-    fn boundary_cost(&self, id: u16, section_offset: u64) -> i32 {
-        if usize::from(id) >= self.pos_size() {
+    fn boundary_cost(&self, id: u16, section_offset: usize) -> i32 {
+        if usize::from(id) >= self.pos_size {
             return 0;
         }
-        let Some(offset) = usize::try_from(section_offset)
-            .ok()
-            .and_then(|base| base.checked_add(usize::from(id) * 2))
-        else {
-            return 0;
-        };
-        read_i16(self.bytes(), offset).map_or(0, i32::from)
+        let offset = section_offset + usize::from(id) * 2;
+        let bytes = self.bytes();
+        i32::from(i16::from_le_bytes([bytes[offset], bytes[offset + 1]]))
     }
 
     fn node(&self, index: usize) -> Option<NodeView> {
-        if index >= self.header.trie_node_count as usize {
+        if index >= self.trie_node_count {
             return None;
         }
-        let base = usize::try_from(self.header.trie_nodes_offset).ok()?;
-        let offset = base.checked_add(index.checked_mul(TRIE_NODE_SIZE)?)?;
+        let offset = self.trie_nodes_offset + index * TRIE_NODE_SIZE;
         let bytes = self.bytes();
         Some(NodeView {
             child_start: read_u32(bytes, offset)?,
-            child_len: read_u32(bytes, offset.checked_add(4)?)?,
-            entry_start: read_u32(bytes, offset.checked_add(8)?)?,
-            entry_len: read_u32(bytes, offset.checked_add(12)?)?,
+            child_len: read_u32(bytes, offset + 4)?,
+            entry_start: read_u32(bytes, offset + 8)?,
+            entry_len: read_u32(bytes, offset + 12)?,
         })
     }
 
     fn edge(&self, index: usize) -> Option<EdgeView> {
-        if index >= self.header.trie_edge_count as usize {
+        if index >= self.trie_edge_count {
             return None;
         }
-        let base = usize::try_from(self.header.trie_edges_offset).ok()?;
-        let offset = base.checked_add(index.checked_mul(TRIE_EDGE_SIZE)?)?;
+        let offset = self.trie_edges_offset + index * TRIE_EDGE_SIZE;
         let bytes = self.bytes();
         Some(EdgeView {
             key: read_u32(bytes, offset)?,
-            child: read_u32(bytes, offset.checked_add(4)?)?,
+            child: read_u32(bytes, offset + 4)?,
         })
     }
 
     fn find_child(&self, node: NodeView, key: u32) -> Option<usize> {
         let child_start = usize::try_from(node.child_start).ok()?;
         let child_len = usize::try_from(node.child_len).ok()?;
-        if child_start.checked_add(child_len)? > self.header.trie_edge_count as usize {
+        if child_start.checked_add(child_len)? > self.trie_edge_count {
             return None;
         }
+        if child_len <= 12 {
+            for offset in 0..child_len {
+                let edge = self.edge(child_start + offset)?;
+                if key == edge.key {
+                    return usize::try_from(edge.child).ok();
+                }
+                if key < edge.key {
+                    break;
+                }
+            }
+            return None;
+        }
+
         let mut low = 0_usize;
         let mut high = child_len;
         while low < high {
@@ -422,7 +553,7 @@ impl CompiledDict {
         let Some(entry_end) = entry_start.checked_add(entry_len) else {
             return;
         };
-        if entry_end > self.header.entry_count as usize {
+        if entry_end > self.entry_count {
             return;
         }
         for index in entry_start..entry_end {
@@ -433,18 +564,30 @@ impl CompiledDict {
     }
 
     fn entry(&self, index: usize) -> Option<EntryRef<'_>> {
-        let base = usize::try_from(self.header.entries_offset).ok()?;
-        let offset = base.checked_add(index.checked_mul(PACKED_ENTRY_SIZE)?)?;
+        if index >= self.entry_count {
+            return None;
+        }
+        let offset = self.entries_offset + index * PACKED_ENTRY_SIZE;
         let bytes = self.bytes();
         let surface_off = usize::try_from(read_u32(bytes, offset)?).ok()?;
-        let surface_len = usize::from(read_u16(bytes, offset.checked_add(4)?)?);
-        let lid = read_u16(bytes, offset.checked_add(6)?)?;
-        let rid = read_u16(bytes, offset.checked_add(8)?)?;
-        let cost = read_i16(bytes, offset.checked_add(10)?)?;
-        let surfaces_base = usize::try_from(self.header.surfaces_offset).ok()?;
-        let surface_start = surfaces_base.checked_add(surface_off)?;
-        let surface_bytes = slice_at(bytes, surface_start, surface_len)?;
-        let surface = std::str::from_utf8(surface_bytes).unwrap_or("");
+        let surface_len = usize::from(read_u16(bytes, offset + 4)?);
+        let lid = read_u16(bytes, offset + 6)?;
+        let rid = read_u16(bytes, offset + 8)?;
+        let cost = read_i16(bytes, offset + 10)?;
+        let surface_end = surface_off.checked_add(surface_len)?;
+        let surface = if self.surfaces_valid_utf8 {
+            let surface_bytes = slice_at(bytes, self.surfaces_offset, self.surfaces_len)?;
+            // SAFETY: `validate_header` proves the complete surfaces section is
+            // valid UTF-8 before `surfaces_valid_utf8` is set. `str::get` still
+            // checks entry boundaries and length, so corrupt entry offsets cannot
+            // slice outside the section or split a scalar value.
+            let surfaces = unsafe { std::str::from_utf8_unchecked(surface_bytes) };
+            surfaces.get(surface_off..surface_end)?
+        } else {
+            let surface_start = self.surfaces_offset.checked_add(surface_off)?;
+            let surface_bytes = slice_at(bytes, surface_start, surface_len)?;
+            std::str::from_utf8(surface_bytes).unwrap_or("")
+        };
         Some(EntryRef {
             surface,
             lid,

@@ -1,11 +1,13 @@
 //! Live composition and explicit candidate selection.
 
-use crate::lattice::{ConvertOptions, Lattice};
+use crate::lattice::{ConvertOptions, DynamicEntry, Lattice};
 use crate::lexicon::Lexicon;
 use crate::romaji::{Composition, RomajiOptions, romaji_to_hiragana_with_options};
 use crate::segmenter::{
-    BoundaryInference, DEFAULT_ALTERNATIVES, Segment, SegmentCandidates, collect_candidates,
+    BoundaryInference, DEFAULT_ALTERNATIVES, Segment, SegmentCandidates, align_surface_segments,
+    collect_candidates,
 };
+use crate::typo::generate_kana_typo_candidates_with_baseline;
 use serde::Serialize;
 use std::ops::Range;
 
@@ -29,6 +31,8 @@ pub struct SessionView {
     pub candidates: Vec<String>,
     pub display_text: String,
     pub cursor_char: usize,
+    #[serde(default)]
+    pub tab_completion: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -46,6 +50,10 @@ pub struct SessionOptions {
     pub hiragana_backspace: bool,
     /// Use kototok-informed bunsetsu boundaries in addition to dictionary POS rules.
     pub enable_kototok_segmentation: bool,
+    /// Append dictionary-backed corrections for common one-key Japanese typos.
+    pub enable_typo_correction: bool,
+    /// Allow the embedding predictor to feed lightweight completion UI state.
+    pub enable_embedding_prediction: bool,
 }
 
 impl Default for SessionOptions {
@@ -54,6 +62,8 @@ impl Default for SessionOptions {
             romaji: RomajiOptions::default(),
             hiragana_backspace: true,
             enable_kototok_segmentation: true,
+            enable_typo_correction: true,
+            enable_embedding_prediction: true,
         }
     }
 }
@@ -278,6 +288,7 @@ fn build_segments(
     composition: &Composition,
     manual_cuts: Option<&[usize]>,
     use_kototok: bool,
+    enable_typo_correction: bool,
 ) -> Vec<Choice> {
     let mut cuts: Vec<_> = composition
         .english_ranges
@@ -298,7 +309,8 @@ fn build_segments(
             .convert_nbest(lexicon, reading, 1, options.clone())
             .first()
             .map(|path| {
-                collect_candidates(
+                let has_unknown = path.nodes.iter().any(|node| node.is_unknown);
+                let mut choices: Vec<_> = collect_candidates(
                     lexicon,
                     reading,
                     path,
@@ -312,9 +324,63 @@ fn build_segments(
                 )
                 .into_iter()
                 .map(|group| Choice { group, selected: 0 })
-                .collect()
+                .collect();
+                if enable_typo_correction {
+                    append_typo_correction_candidates(
+                        lexicon,
+                        reading,
+                        path.total_cost,
+                        has_unknown,
+                        &mut choices,
+                    );
+                }
+                choices
             })
             .unwrap_or_default()
+    }
+}
+
+fn append_typo_correction_candidates(
+    lexicon: &dyn Lexicon,
+    reading: &str,
+    original_cost: i64,
+    original_has_unknown: bool,
+    choices: &mut [Choice],
+) {
+    if choices.len() != 1 {
+        return;
+    }
+    let corrections = generate_kana_typo_candidates_with_baseline(
+        lexicon,
+        reading,
+        4,
+        Some((original_cost, original_has_unknown)),
+    );
+    if corrections.is_empty() {
+        return;
+    }
+    let choice = &mut choices[0];
+    let correction_surfaces: Vec<String> = corrections
+        .into_iter()
+        .map(|(_, surface, _)| surface)
+        .filter(|surface| {
+            !surface.is_empty() && !choice.group.candidates.iter().any(|item| item == surface)
+        })
+        .collect();
+    if correction_surfaces.is_empty() {
+        return;
+    }
+    if original_has_unknown {
+        let mut candidates = correction_surfaces;
+        for candidate in choice.group.candidates.drain(..) {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        choice.group.candidates = candidates;
+        choice.selected = 0;
+    } else {
+        choice.group.candidates.extend(correction_surfaces);
     }
 }
 
@@ -333,6 +399,7 @@ pub struct LiveSession {
     draft: String,
     unified_surface: String,
     neural_surface: Option<String>,
+    tab_completion: Option<String>,
 }
 
 impl LiveSession {
@@ -356,6 +423,83 @@ impl LiveSession {
     /// Replaces input behavior toggles. The new rules apply to the next edit.
     pub fn set_options(&mut self, options: SessionOptions) {
         self.options = options;
+    }
+
+    /// Sets the completion shown for a `Tab` key press.
+    pub fn set_tab_completion(&mut self, completion: Option<String>) {
+        let completion = completion.filter(|value| !value.is_empty());
+        if self.tab_completion != completion {
+            self.tab_completion = completion;
+            self.advance_revision();
+        }
+    }
+
+    /// Accepts a completion into the active composition.
+    ///
+    /// The supplied conversion options may carry caller history and dynamic
+    /// entries. A temporary exact dynamic entry is added as a fallback so the
+    /// accepted text stays stable even when it is not yet present in the main
+    /// dictionary. Returns `false` without editing the session when the
+    /// completion cannot be aligned to a reading.
+    pub fn accept_tab_completion(
+        &mut self,
+        lexicon: &dyn Lexicon,
+        options: ConvertOptions<'_>,
+        completion_reading: Option<&str>,
+        completion_surface: &str,
+    ) -> bool {
+        if completion_surface.is_empty() {
+            return false;
+        }
+        let target_reading = match completion_reading {
+            Some(reading) if !reading.is_empty() => reading.to_owned(),
+            Some(_) => return false,
+            None if !self.composition.reading.is_empty() => self.composition.reading.clone(),
+            None => return false,
+        };
+
+        let mut conversion_options = options;
+        if !conversion_options
+            .dynamic_entries
+            .iter()
+            .any(|entry| entry.reading == target_reading && entry.surface == completion_surface)
+        {
+            conversion_options.dynamic_entries.push(DynamicEntry {
+                reading: target_reading.clone(),
+                surface: completion_surface.to_owned(),
+                lid: 0,
+                rid: 0,
+                cost: i16::MIN,
+            });
+        }
+        let Some(aligned) = align_surface_segments(
+            lexicon,
+            &target_reading,
+            completion_surface,
+            conversion_options,
+            |_| None,
+        ) else {
+            return false;
+        };
+
+        self.input.clear();
+        push_input_run(&mut self.input, &target_reading, false, true, None);
+        self.mode = SessionMode::LiveComposing;
+        self.focus = 0;
+        self.refresh_draft(lexicon, true);
+        self.segments = aligned
+            .into_iter()
+            .map(|group| Choice { group, selected: 0 })
+            .collect();
+        self.focus = self.focus.min(self.segments.len().saturating_sub(1));
+        self.neural_surface = None;
+        self.draft = self.full_active_surface();
+        if !self.tail_input.is_empty() {
+            self.unified_surface = self.full_active_surface();
+        }
+        self.tab_completion = None;
+        self.advance_revision();
+        true
     }
 
     pub fn view(&self) -> SessionView {
@@ -418,6 +562,7 @@ impl LiveSession {
                 display_text.chars().count()
             },
             display_text,
+            tab_completion: self.tab_completion.clone(),
         }
     }
 
@@ -750,6 +895,7 @@ impl LiveSession {
     }
 
     fn edit(&mut self, lexicon: &dyn Lexicon) {
+        self.tab_completion = None;
         self.mode = if self.input.is_empty() && self.tail_input.is_empty() {
             SessionMode::Direct
         } else {
@@ -800,6 +946,7 @@ impl LiveSession {
                 &composition,
                 None,
                 self.options.enable_kototok_segmentation,
+                self.options.enable_typo_correction,
             )
             .iter()
             .map(Choice::surface)
@@ -813,6 +960,7 @@ impl LiveSession {
             &self.composition,
             manual_cuts,
             self.options.enable_kototok_segmentation,
+            self.options.enable_typo_correction,
         );
         if self.mode == SessionMode::LiveComposing {
             promote_single_kana_literals(&mut self.segments);
@@ -826,6 +974,7 @@ impl LiveSession {
             &self.tail_composition,
             None,
             self.options.enable_kototok_segmentation,
+            self.options.enable_typo_correction,
         );
     }
 

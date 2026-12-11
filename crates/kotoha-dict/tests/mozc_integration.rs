@@ -33,6 +33,75 @@ impl Drop for TempKdict {
 }
 
 #[test]
+fn precompiled_mozc_open_and_lookup_benchmark() {
+    let Some(path) = std::env::var_os("KOTOHA_TEST_KDICT").map(PathBuf::from) else {
+        eprintln!("skipping precompiled Mozc benchmark: KOTOHA_TEST_KDICT is not set");
+        return;
+    };
+    if !path.exists() {
+        eprintln!(
+            "skipping precompiled Mozc benchmark: {} does not exist",
+            path.display()
+        );
+        return;
+    }
+
+    let first_open_start = Instant::now();
+    let dict = CompiledDict::open(&path).expect("open precompiled dictionary");
+    let first_open_elapsed = first_open_start.elapsed();
+    println!(
+        "PRECOMPILED_MOZC_OPEN first_open_us={:.3}",
+        first_open_elapsed.as_secs_f64() * 1_000_000.0
+    );
+
+    let cold_lookup_start = Instant::now();
+    let cold_entries = dict.exact_lookup("きょう").len();
+    let cold_lookup_elapsed = cold_lookup_start.elapsed();
+    println!(
+        "PRECOMPILED_MOZC_COLD_LOOKUP entries={} first_lookup_us={:.3}",
+        cold_entries,
+        cold_lookup_elapsed.as_secs_f64() * 1_000_000.0
+    );
+
+    const OPEN_ITERATIONS: usize = 100;
+    let repeated_open_start = Instant::now();
+    for _ in 0..OPEN_ITERATIONS {
+        let opened = CompiledDict::open(&path).expect("reopen precompiled dictionary");
+        black_box(opened.entry_count());
+    }
+    println!(
+        "PRECOMPILED_MOZC_OPEN_AVG iterations={} avg_open_us={:.3}",
+        OPEN_ITERATIONS,
+        repeated_open_start.elapsed().as_secs_f64() * 1_000_000.0 / OPEN_ITERATIONS as f64
+    );
+
+    const LOOKUP_ITERATIONS: usize = 10_000;
+    for reading in ["きょう", "かんじ", "へんかん"] {
+        let lookup_start = Instant::now();
+        let mut total_entries = 0_usize;
+        for _ in 0..LOOKUP_ITERATIONS {
+            total_entries += black_box(dict.exact_lookup(black_box(reading))).len();
+        }
+        println!(
+            "PRECOMPILED_MOZC_EXACT_LOOKUP reading={} iterations={} total_entries={} avg_ns={:.3}",
+            reading,
+            LOOKUP_ITERATIONS,
+            black_box(total_entries),
+            lookup_start.elapsed().as_secs_f64() * 1_000_000_000.0 / LOOKUP_ITERATIONS as f64
+        );
+    }
+
+    assert!(dict.entry_count() >= 1_000_000);
+    assert_eq!(dict.pos_size(), 2672);
+    assert!(
+        dict.exact_lookup("きょう")
+            .iter()
+            .any(|entry| entry.surface == "今日")
+    );
+    assert_eq!(dict.connection_cost(1851, 1851), 1202);
+}
+
+#[test]
 fn real_mozc_compile_and_lookup_benchmark() {
     let mozc_dir = mozc_dir();
     if !mozc_dir.exists() {

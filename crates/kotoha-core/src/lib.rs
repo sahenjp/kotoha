@@ -1,9 +1,12 @@
+pub mod embedding;
 pub mod lattice;
 pub mod lexicon;
 pub mod live;
 pub mod romaji;
 pub mod segmenter;
+pub mod typo;
 
+pub use embedding::{EMBED_DIM, EmbeddingPredictor, PredictedCompletion};
 pub use lattice::{ConvertOptions, DynamicEntry, HistoryBoosts, Lattice, LatticeNode, LatticePath};
 pub use lexicon::{EntryRef, Lexicon, MemoryLexicon};
 pub use live::{CommitResult, LiveSession, SessionMode, SessionOptions, SessionView};
@@ -15,6 +18,7 @@ pub use romaji::{
 pub use segmenter::{
     Segment, SegmentCandidates, align_surface_segments, segment_candidates, segment_path,
 };
+pub use typo::{generate_kana_typo_candidates, normalize_romaji_typos};
 
 use kotoha_dict::InMemoryDictionary;
 use serde::{Deserialize, Serialize};
