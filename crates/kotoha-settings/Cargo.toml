@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 kotoha-config = { path = "../kotoha-config" }
+kotoha-context = { path = "../kotoha-context" }
 kotoha-core = { path = "../kotoha-core" }
 kotoha-dict = { path = "../kotoha-dict" }
 serde_json.workspace = true

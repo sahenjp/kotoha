@@ -1,9 +1,17 @@
 //! Shared implementation for the native Kotoha settings utility.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use kotoha_config::KotohaConfig;
-use kotoha_core::{LiveSession, MemoryLexicon, RomajiOptions, SessionOptions, SessionView};
+use kotoha_config::{KotohaConfig, ai_models_cache_path, env_lookup};
+use kotoha_context::{
+    ContextManager, ContextSnapshot, ModelAliasRegistry, ModelAliasSnapshot, SpecialDictOptions,
+    UserDict,
+};
+use kotoha_core::{
+    LiveSession, MemoryLexicon, RomajiOptions, SessionOptions, SessionView, kata_to_hira,
+    romaji_to_hiragana_with_options,
+};
 use kotoha_dict::CompiledDict;
 
 /// Parsed command-line options. The GUI starts only when `check` is false.
@@ -135,22 +143,89 @@ pub struct SandboxResult {
     pub display_text: String,
     pub segments: Vec<(String, String)>,
     pub candidates: Vec<String>,
+    pub latency_us: u128,
 }
 
-fn evaluate_with_lexicon(
-    input: &str,
-    config: &KotohaConfig,
-    lexicon: &dyn kotoha_core::Lexicon,
-) -> SandboxResult {
-    let mut session = LiveSession::with_options(session_options(config));
-    let mut view: SessionView = session.view();
-    for ch in input.chars() {
-        view = if ch.is_ascii() {
-            session.push_ascii(ch, lexicon)
-        } else {
-            session.push_kana(&ch.to_string(), lexicon)
-        };
+struct SandboxLexicon<'a, L: kotoha_core::Lexicon> {
+    base: &'a L,
+    snapshot: &'a ContextSnapshot,
+}
+
+impl<L: kotoha_core::Lexicon> kotoha_core::Lexicon for SandboxLexicon<'_, L> {
+    fn for_each_prefix_match<'a, F>(&'a self, reading: &str, mut f: F)
+    where
+        F: FnMut(usize, kotoha_core::EntryRef<'a>),
+    {
+        let boosts = &self.snapshot.history_boosts;
+        self.base.for_each_prefix_match(reading, |len, entry| {
+            let cost = if boosts.is_empty() {
+                entry.cost
+            } else {
+                let slice = &reading[..len];
+                let delta = boosts
+                    .get(&(slice.to_owned(), entry.surface.to_owned()))
+                    .copied()
+                    .or_else(|| {
+                        let hira = kata_to_hira(slice);
+                        boosts
+                            .get(&(hira, entry.surface.to_owned()))
+                            .copied()
+                    });
+                match delta {
+                    Some(delta) => i16::try_from(
+                        (i32::from(entry.cost) + delta).clamp(i32::from(i16::MIN), i32::from(i16::MAX)),
+                    )
+                    .unwrap_or(entry.cost),
+                    None => entry.cost,
+                }
+            };
+            f(
+                len,
+                kotoha_core::EntryRef {
+                    surface: entry.surface,
+                    lid: entry.lid,
+                    rid: entry.rid,
+                    cost,
+                },
+            );
+        });
+        for entry in &self.snapshot.dynamic_entries {
+            if !entry.reading.is_empty() && reading.starts_with(entry.reading.as_str()) {
+                f(
+                    entry.reading.len(),
+                    kotoha_core::EntryRef {
+                        surface: &entry.surface,
+                        lid: entry.lid,
+                        rid: entry.rid,
+                        cost: entry.cost,
+                    },
+                );
+            }
+        }
     }
+
+    fn connection_cost(&self, left_rid: u16, right_lid: u16) -> i32 {
+        self.base.connection_cost(left_rid, right_lid)
+    }
+
+    fn boundary_prefix_cost(&self, lid: u16) -> i32 {
+        self.base.boundary_prefix_cost(lid)
+    }
+
+    fn boundary_suffix_cost(&self, rid: u16) -> i32 {
+        self.base.boundary_suffix_cost(rid)
+    }
+
+    fn is_segment_boundary(&self, left_rid: u16, right_lid: u16) -> bool {
+        self.base.is_segment_boundary(left_rid, right_lid)
+    }
+}
+
+fn sandbox_result_from_view(
+    view: SessionView,
+    max_candidates: usize,
+    latency_us: u128,
+) -> SandboxResult {
     SandboxResult {
         raw_ascii: view.raw_ascii,
         reading: view.reading,
@@ -164,9 +239,29 @@ fn evaluate_with_lexicon(
         candidates: view
             .candidates
             .into_iter()
-            .take(config.max_candidates)
+            .take(max_candidates)
             .collect(),
+        latency_us,
     }
+}
+
+fn evaluate_with_lexicon(
+    input: &str,
+    config: &KotohaConfig,
+    lexicon: &dyn kotoha_core::Lexicon,
+) -> SandboxResult {
+    let started = Instant::now();
+    let mut session = LiveSession::with_options(session_options(config));
+    let mut view: SessionView = session.view();
+    for ch in input.chars() {
+        view = if ch.is_ascii() {
+            session.push_ascii(ch, lexicon)
+        } else {
+            session.push_kana(&ch.to_string(), lexicon)
+        };
+    }
+    let latency_us = started.elapsed().as_micros();
+    sandbox_result_from_view(view, config.max_candidates, latency_us)
 }
 
 /// Evaluates romaji in the exact same live session implementation used by the
@@ -182,6 +277,177 @@ pub fn evaluate_sandbox(
     } else {
         evaluate_with_lexicon(input, config, &fallback_lexicon())
     }
+}
+
+/// Evaluates sandbox input with full `ContextManager` integration (user dict,
+/// special dicts, convenience conversions, AI model aliases, and history).
+pub fn evaluate_sandbox_with_context(
+    input: &str,
+    config: &KotohaConfig,
+    dict: Option<&CompiledDict>,
+    context: &mut ContextManager,
+) -> SandboxResult {
+    sync_context_options(context, config);
+    if let Some(dict) = dict {
+        evaluate_sandbox_with_base(input, config, &DictLexicon(dict), context)
+    } else {
+        evaluate_sandbox_with_base(input, config, &fallback_lexicon(), context)
+    }
+}
+
+fn evaluate_sandbox_with_base<L: kotoha_core::Lexicon>(
+    input: &str,
+    config: &KotohaConfig,
+    base: &L,
+    context: &mut ContextManager,
+) -> SandboxResult {
+    let options = session_options(config);
+    let started = Instant::now();
+    let trimmed = input.trim();
+    if trimmed.is_ascii() && !trimmed.is_empty() {
+        let raw_snapshot = context.build_snapshot(trimmed).unwrap_or_default();
+        if raw_snapshot
+            .dynamic_entries
+            .iter()
+            .any(|entry| entry.reading.eq_ignore_ascii_case(trimmed))
+        {
+            let lexicon = SandboxLexicon {
+                base,
+                snapshot: &raw_snapshot,
+            };
+            let mut session = LiveSession::with_options(options);
+            let view = session.push_kana(trimmed, &lexicon);
+            let latency_us = started.elapsed().as_micros();
+            return sandbox_result_from_view(view, config.max_candidates, latency_us);
+        }
+    }
+
+    let reading = romaji_to_hiragana_with_options(input, options.romaji);
+    let snapshot = context.build_snapshot(&reading).unwrap_or_default();
+    let lexicon = SandboxLexicon {
+        base,
+        snapshot: &snapshot,
+    };
+    let mut session = LiveSession::with_options(options);
+    let mut view = session.view();
+    for ch in input.chars() {
+        view = if ch.is_ascii() {
+            session.push_ascii(ch, &lexicon)
+        } else {
+            session.push_kana(&ch.to_string(), &lexicon)
+        };
+    }
+    let latency_us = started.elapsed().as_micros();
+    sandbox_result_from_view(view, config.max_candidates, latency_us)
+}
+
+pub fn sync_context_options(context: &mut ContextManager, config: &KotohaConfig) {
+    context.set_special_dict_options(SpecialDictOptions {
+        seiyuu_aliases: config.enable_seiyuu_aliases,
+        slang_conversions: config.enable_slang_conversions,
+        otaku_correction: config.enable_otaku_correction,
+    });
+    context.set_convenience_conversions_enabled(config.enable_convenience_conversions);
+    context.set_datetime_candidates_enabled(config.enable_datetime_candidates);
+    context.set_history_enabled(config.enable_history);
+    context.set_auto_learning_enabled(config.enable_auto_learning);
+}
+
+pub fn resolve_user_dict_path(config: &KotohaConfig, config_path: &Path) -> Option<PathBuf> {
+    config
+        .user_dict_path
+        .as_ref()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|path| kotoha_config::expand_tilde_with(path, env_lookup))
+        .or_else(|| {
+            let parent = config_path.parent().filter(|p| !p.as_os_str().is_empty());
+            if parent.is_some() || config_path.file_name().is_some() {
+                Some(config_path.with_file_name("user_dict.json"))
+            } else {
+                config.user_dict_path(env_lookup)
+            }
+        })
+}
+
+pub fn resolve_history_path(config: &KotohaConfig) -> Option<PathBuf> {
+    config.history_path(env_lookup)
+}
+
+pub fn resolve_ai_models_cache_path() -> PathBuf {
+    ai_models_cache_path(env_lookup)
+        .unwrap_or_else(|| std::env::temp_dir().join("kotoha").join("latest_models.json"))
+}
+
+pub fn load_user_dict_for(config: &KotohaConfig, config_path: &Path) -> (UserDict, Option<PathBuf>, Option<String>) {
+    let Some(path) = resolve_user_dict_path(config, config_path) else {
+        return (UserDict::default(), None, None);
+    };
+    match UserDict::load(&path) {
+        Ok(dict) => (dict, Some(path), None),
+        Err(error) => (UserDict::default(), Some(path), Some(error.to_string())),
+    }
+}
+
+pub fn load_model_alias_state(cache_path: &Path) -> (ModelAliasRegistry, u64) {
+    let fetched_at_unix = std::fs::read(cache_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ModelAliasSnapshot>(&bytes).ok())
+        .map_or(0, |snapshot| snapshot.fetched_at_unix);
+    let registry = if cache_path.is_file() {
+        ModelAliasRegistry::load(cache_path)
+    } else {
+        ModelAliasRegistry::default()
+    };
+    (registry, fetched_at_unix)
+}
+
+pub const MODEL_ALIAS_FAMILIES: &[(&str, &str)] = &[
+    ("sol", "そる"),
+    ("astra", "あすとら"),
+    ("terra", "てら"),
+    ("luna", "るな"),
+    ("gpt", "chatgpt / じーぴーてぃー"),
+    ("opus", "おぱす"),
+    ("sonnet", "そねっと"),
+    ("haiku", "はいく"),
+    ("fable", "ふぇいぶる"),
+    ("claude", "くろーど"),
+    ("hydrogen", "はいどろじぇん"),
+    ("neon", "ねおん"),
+    ("carbon", "かーぼん"),
+    ("gemini", "じぇみに"),
+    ("glm", "じーえるえむ"),
+    ("deepseek", "でぃーぷしーく"),
+    ("grok", "ぐろっく"),
+];
+
+/// Formats a Unix epoch timestamp in JST (`YYYY/MM/DD HH:MM:SS JST`).
+pub fn format_unix_jst(epoch_secs: u64) -> String {
+    if epoch_secs == 0 {
+        return "内蔵カタログ（未取得）".to_owned();
+    }
+    let jst = epoch_secs.saturating_add(9 * 3600);
+    let days = (jst / 86_400) as i64;
+    let secs_of_day = jst % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}/{month:02}/{day:02} {hour:02}:{minute:02}:{second:02} JST")
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
 }
 
 pub fn resolve_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -434,6 +700,7 @@ pub fn check_json(config_path: Option<PathBuf>) -> String {
         "sandbox": {
             "reading": result.reading,
             "display_text": result.display_text,
+            "latency_us": result.latency_us,
             "segments": result.segments.iter().map(|(reading, surface)| serde_json::json!({"reading": reading, "surface": surface})).collect::<Vec<_>>(),
             "candidates": result.candidates,
         }
@@ -558,5 +825,50 @@ mod tests {
         let found = discover_files_with_ext(std::slice::from_ref(&root), "gguf", 3, 8);
         assert_eq!(found, vec![model]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sandbox_with_context_resolves_samples_and_toggles() {
+        let mut config = KotohaConfig::default();
+        let mut context = ContextManager::in_memory().expect("in-memory context");
+
+        let kyou = evaluate_sandbox_with_context("kyouhaiitenkidesu", &config, None, &mut context);
+        assert_eq!(kyou.display_text, "今日はいい天気です");
+
+        let nau = evaluate_sandbox_with_context("nau", &config, None, &mut context);
+        assert!(nau.display_text.starts_with("なう("));
+
+        let sol = evaluate_sandbox_with_context("sol", &config, None, &mut context);
+        assert_eq!(sol.display_text, "ChatGPT 6.2 Sol");
+
+        let opus = evaluate_sandbox_with_context("opus", &config, None, &mut context);
+        assert_eq!(opus.display_text, "Claude Opus 5.5");
+
+        let seiyuu = evaluate_sandbox_with_context("doyakonga", &config, None, &mut context);
+        assert_eq!(seiyuu.display_text, "水瀬いのり");
+
+        let slang = evaluate_sandbox_with_context("jakushadansei", &config, None, &mut context);
+        assert_eq!(slang.display_text, "弱者男性");
+        assert!(slang.candidates.iter().any(|c| c == "ふにゃおす"));
+
+        let louise = evaluate_sandbox_with_context("ruizukopipe", &config, None, &mut context);
+        assert!(louise.display_text.contains("ルイズ"));
+
+        let calc = evaluate_sandbox_with_context("=12*34", &config, None, &mut context);
+        assert_eq!(calc.display_text, "408");
+
+        config.enable_seiyuu_aliases = false;
+        let seiyuu_off = evaluate_sandbox_with_context("doyakonga", &config, None, &mut context);
+        assert_ne!(seiyuu_off.display_text, "水瀬いのり");
+
+        config.enable_convenience_conversions = false;
+        let nau_off = evaluate_sandbox_with_context("nau", &config, None, &mut context);
+        assert_eq!(nau_off.display_text, "なう");
+    }
+
+    #[test]
+    fn format_unix_jst_formats_zero_and_epoch() {
+        assert_eq!(format_unix_jst(0), "内蔵カタログ（未取得）");
+        assert_eq!(format_unix_jst(1_700_000_000), "2023/11/15 07:13:20 JST");
     }
 }

@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod ui;
 
 use eframe::egui;
 use kotoha_settings::{CliOptions, check_json, usage};
@@ -44,8 +45,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("こと葉 設定")
-            .with_inner_size([860.0, 600.0])
-            .with_min_inner_size([720.0, 480.0]),
+            .with_inner_size([940.0, 660.0])
+            .with_min_inner_size([760.0, 500.0]),
         ..Default::default()
     };
     eframe::run_native(

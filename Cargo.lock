@@ -1365,6 +1365,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "kotoha-config",
+ "kotoha-context",
  "kotoha-core",
  "kotoha-dict",
  "serde_json",
