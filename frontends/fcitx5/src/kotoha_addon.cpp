@@ -24,6 +24,7 @@
 #include <fcitx/text.h>
 #include <fcitx/userinterface.h>
 
+#include "candidate_page.h"
 #include "json.h"
 
 using FfiString = std::unique_ptr<char, decltype(&kotoha_string_free)>;
@@ -48,13 +49,11 @@ public:
     bool autoCommitOnSentenceEnd() const { return autoCommitOnSentenceEnd_; }
     bool autoCommitOnFocusOut() const { return autoCommitOnFocusOut_; }
     bool shiftSpaceFullwidth() const { return shiftSpaceFullwidth_; }
-    size_t candidatePageSize() const { return candidatePageSize_; }
     void setRuntimePrefs(const kotoha::SessionViewData &view) {
         autoCommitOnCandidatePick_ = view.autoCommitOnCandidatePick;
         autoCommitOnSentenceEnd_ = view.autoCommitOnSentenceEnd;
         autoCommitOnFocusOut_ = view.autoCommitOnFocusOut;
         shiftSpaceFullwidth_ = view.shiftSpaceFullwidth;
-        candidatePageSize_ = std::min(view.maxCandidates, size_t{9});
     }
 
     /// Candidate state used by page-aware number keys and PageUp/PageDown.
@@ -86,7 +85,6 @@ private:
     bool autoCommitOnSentenceEnd_ = true;
     bool autoCommitOnFocusOut_ = true;
     bool shiftSpaceFullwidth_ = true;
-    size_t candidatePageSize_ = 9;
 };
 
 namespace {
@@ -248,6 +246,18 @@ private:
     KotohaAddon *addon_;
     size_t index_;
 };
+
+std::optional<kotoha::CandidatePage> displayedCandidatePage(const fcitx::InputContext &ic,
+                                                            size_t count) {
+    const auto list = ic.inputPanel().candidateList();
+    const auto *pageable = list ? list->toPageable() : nullptr;
+    // The panel's arrows and wheel can browse without changing the FFI cursor.
+    const int page = pageable ? pageable->currentPage() : -1;
+    if (page >= 0) {
+        return kotoha::CandidatePage{count, static_cast<size_t>(page)};
+    }
+    return std::nullopt;
+}
 
 } // namespace
 
@@ -437,6 +447,10 @@ void KotohaAddon::clearUI(fcitx::InputContext *ic) {
 }
 
 void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewData &view) {
+    if (!view.valid || view.displayText.empty() || view.passthrough) {
+        clearUI(ic);
+        return;
+    }
     if (auto *state = ic->propertyFor(&stateFactory_)) {
         state->setRuntimePrefs(view);
         state->setLastCandidates(view.candidateIndex, view.candidates.size());
@@ -444,10 +458,6 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
     }
     auto &panel = ic->inputPanel();
     panel.reset();
-    if (!view.valid || view.displayText.empty() || view.passthrough) {
-        clearUI(ic);
-        return;
-    }
 
     fcitx::Text preedit;
     std::string preeditStr;
@@ -479,16 +489,18 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
     } else {
         panel.setPreedit(preedit);
     }
-    if (!view.candidates.empty()) {
+    if (view.showsCandidatePopup()) {
         auto candidates = std::make_unique<fcitx::CommonCandidateList>();
-        const size_t pageSize = std::min(view.maxCandidates, size_t{9});
-        candidates->setPageSize(static_cast<int>(pageSize));
+        const auto page = kotoha::CandidatePage::containing(view.candidates.size(),
+                                                           view.candidateIndex);
+        candidates->setPageSize(static_cast<int>(kotoha::kCandidatePageSize));
         candidates->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
-        candidates->setLabels({"1. ", "2. ", "3. ", "4. ", "5. ", "6. ", "7. ", "8. ", "9. "});
+        candidates->setLabels({"1. ", "2. ", "3. "});
         for (size_t index = 0; index < view.candidates.size(); ++index) {
             candidates->append<KotohaCandidateWord>(this, index, view.candidates[index]);
         }
-        if (view.mode == "Selecting" || view.candidateIndex >= 0) {
+        candidates->setPage(static_cast<int>(page.number));
+        if (page.contains(static_cast<size_t>(view.candidateIndex))) {
             candidates->setGlobalCursorIndex(view.candidateIndex);
         }
         panel.setCandidateList(std::move(candidates));
@@ -586,7 +598,7 @@ bool KotohaAddon::commitSession(fcitx::InputContext *ic, KotohaState *state) {
 }
 
 bool KotohaAddon::applyCandidateSelection(fcitx::InputContext *ic, KotohaState *state,
-                                          size_t index, bool wasSelecting) {
+                                          size_t index) {
     if (!ic || !state || !state->session()) {
         return false;
     }
@@ -600,8 +612,7 @@ bool KotohaAddon::applyCandidateSelection(fcitx::InputContext *ic, KotohaState *
         return false;
     }
 
-    if (!wasSelecting || view.segments.size() <= 1 ||
-        view.focusedSegment + 1 >= view.segments.size()) {
+    if (view.segments.size() <= 1 || view.focusedSegment + 1 >= view.segments.size()) {
         if (state->autoCommitOnCandidatePick()) {
             return commitSession(ic, state);
         }
@@ -624,14 +635,18 @@ bool KotohaAddon::applyCandidateSelection(fcitx::InputContext *ic, KotohaState *
 }
 
 void KotohaAddon::selectCandidate(fcitx::InputContext *ic, size_t index) {
-    if (!ic) {
+    if (!ic || !ic->hasFocus() || instance_->inputMethod(ic) != "kotoha" ||
+        ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive)) {
         return;
     }
     auto *state = ic->propertyFor(&stateFactory_);
-    if (!state || !state->session()) {
+    if (!state || !state->session() || !state->selecting()) {
         return;
     }
-    applyCandidateSelection(ic, state, index, state->selecting());
+    const auto page = displayedCandidatePage(*ic, state->lastCandidateCount());
+    if (page && page->contains(index)) {
+        applyCandidateSelection(ic, state, index);
+    }
 }
 
 void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent &keyEvent) {
@@ -822,23 +837,9 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     uint8_t ascii = 0;
     if (plainPrintableAscii(key, &ascii)) {
         if (state->selecting() && ascii >= '1' && ascii <= '9') {
-            const size_t pageSize = state->candidatePageSize();
-            const size_t digit = static_cast<size_t>(ascii - '1');
-            if (digit < pageSize) {
-                const int current =
-                    state->lastCandidateIndex() >= 0 ? state->lastCandidateIndex() : 0;
-                const size_t target =
-                    static_cast<size_t>((current / static_cast<int>(pageSize)) *
-                                            static_cast<int>(pageSize) +
-                                        static_cast<int>(digit));
-                if (target < state->lastCandidateCount()) {
-                    if (applyCandidateSelection(ic, state, target, true)) {
-                        keyEvent.filterAndAccept();
-                    }
-                } else {
-                    keyEvent.filterAndAccept();
-                }
-            } else {
+            const auto page = displayedCandidatePage(*ic, state->lastCandidateCount());
+            const auto target = page ? page->indexAt(ascii - '1') : std::nullopt;
+            if (!target || applyCandidateSelection(ic, state, *target)) {
                 keyEvent.filterAndAccept();
             }
             return;
@@ -907,19 +908,15 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
 
     if (state->selecting() && !blockingModifier(key) &&
         (sym == FcitxKey_Page_Down || sym == FcitxKey_Page_Up)) {
-        const size_t count = state->lastCandidateCount();
-        if (count == 0) {
+        const auto page = displayedCandidatePage(*ic, state->lastCandidateCount());
+        const auto target = page ? page->adjacentIndex(state->lastCandidateIndex(),
+                                                       sym == FcitxKey_Page_Down)
+                                 : std::nullopt;
+        if (!target) {
             keyEvent.filterAndAccept();
             return;
         }
-        const int current = state->lastCandidateIndex() >= 0 ? state->lastCandidateIndex() : 0;
-        const int delta = sym == FcitxKey_Page_Down
-                              ? static_cast<int>(state->candidatePageSize())
-                              : -static_cast<int>(state->candidatePageSize());
-        const int64_t target64 = static_cast<int64_t>(current) + delta;
-        const size_t target = static_cast<size_t>(
-            std::clamp<int64_t>(target64, 0, static_cast<int64_t>(count - 1)));
-        FfiString json(kotoha_session_select_candidate(session, target), &kotoha_string_free);
+        FfiString json(kotoha_session_select_candidate(session, *target), &kotoha_string_free);
         finishView(this, state, keyEvent, ic, std::move(json));
         return;
     }

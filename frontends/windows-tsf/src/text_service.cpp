@@ -384,7 +384,6 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::OnPopContext(ITfContext *context) {
 HRESULT STDMETHODCALLTYPE KotohaTextService::OnSetFocus(BOOL foreground) {
     if (!foreground) {
         commitOnFocusLoss(true);
-        candidateWindow_.hide();
     }
     return S_OK;
 }
@@ -416,12 +415,12 @@ void KotohaTextService::clearDocument() {
 }
 
 void KotohaTextService::commitOnFocusLoss(bool async) {
+    candidateWindow_.hide();
     if (!context_ || !session_ || !kotoha_session_is_composing(session_.get())) {
         return;
     }
     refreshRuntimePrefs();
-    if (autoCommitOnFocusOut_) {
-        commitSession(context_, async);
+    if (autoCommitOnFocusOut_ && commitSession(context_, async)) {
         return;
     }
     FfiString reset(kotoha_session_reset(session_.get()), &kotoha_string_free);
@@ -456,9 +455,7 @@ ITfContext *KotohaTextService::keyContext(ITfContext *context) {
         return context_;
     }
     if (context_ != context) {
-        if (context_ && session_ && kotoha_session_is_composing(session_.get())) {
-            commitOnFocusLoss(false);
-        }
+        commitOnFocusLoss(false);
         releaseInterface(context_);
         context_ = context;
         context_->AddRef();
@@ -750,7 +747,8 @@ HRESULT KotohaTextService::CommitEditSession(TfEditCookie editCookie, ITfContext
             return result;
         }
     } else {
-        HRESULT result = composition_->GetRange(&range);
+        auto *composition = composition_;
+        HRESULT result = composition->GetRange(&range);
         if (FAILED(result) || !range) {
             return FAILED(result) ? result : E_FAIL;
         }
@@ -763,7 +761,9 @@ HRESULT KotohaTextService::CommitEditSession(TfEditCookie editCookie, ITfContext
             range->Release();
             return result;
         }
-        composition_->EndComposition(editCookie);
+        if (SUCCEEDED(composition->EndComposition(editCookie)) && composition_ == composition) {
+            releaseComposition();
+        }
     }
 
     if (range) {
@@ -844,7 +844,8 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::OnCompositionTerminated(
     (void)writeCookie;
     if (composition && composition == composition_) {
         releaseComposition();
-        candidateWindow_.hide();
+        FfiString reset(kotoha_session_reset(session_.get()), &kotoha_string_free);
+        resetSessionState();
     }
     return S_OK;
 }
@@ -881,28 +882,33 @@ bool KotohaTextService::applyView(ITfContext *context, const std::string &json) 
     autoCommitOnFocusOut_ = view.autoCommitOnFocusOut;
     shiftSpaceFullwidth_ = view.shiftSpaceFullwidth;
 
+    const bool showCandidates = view.showsCandidatePopup();
+    if (!showCandidates) {
+        candidateWindow_.hide();
+    }
     if (view.passthrough) {
         requestEndComposition(context, true);
-        candidateWindow_.hide();
         return false;
     }
 
     const std::string preeditUtf8 = composePreeditUtf8(view);
     const std::wstring preedit = utf8ToWide(preeditUtf8);
     if (preedit.empty() || !view.composing) {
-        requestEndComposition(context, true);
         candidateWindow_.hide();
+        requestEndComposition(context, true);
         return true;
     }
 
     const int caretUtf16 = utf8CharOffsetToUtf16(preeditUtf8, view.cursorChar);
     RECT anchor{};
-    const bool updated = requestUpdateComposition(context, preedit, caretUtf16, true, &anchor);
+    const bool updated = requestUpdateComposition(context, preedit, caretUtf16, true,
+                                                  showCandidates ? &anchor : nullptr);
     if (!updated) {
+        candidateWindow_.hide();
         return false;
     }
 
-    if (!view.candidates.empty()) {
+    if (showCandidates && context == context_ && mode_ == "Selecting") {
         POINT point{anchor.left, anchor.bottom + 4};
         if (anchor.left == 0 && anchor.right == 0 && anchor.top == 0 && anchor.bottom == 0) {
             POINT caret{};
@@ -912,8 +918,6 @@ bool KotohaTextService::applyView(ITfContext *context, const std::string &json) 
             }
         }
         candidateWindow_.show(view.candidates, view.candidateIndex, point);
-    } else {
-        candidateWindow_.hide();
     }
     return true;
 }
@@ -928,11 +932,11 @@ bool KotohaTextService::commitSession(ITfContext *context, bool async) {
     }
     const std::string text = commitText(json.get());
     const std::wstring wide = utf8ToWide(text);
+    resetSessionState();
     bool committed = requestCommitComposition(context, wide, !async);
     if (!committed && !async) {
         committed = requestCommitComposition(context, wide, false);
     }
-    resetSessionState();
     return committed;
 }
 
@@ -945,8 +949,7 @@ void KotohaTextService::resetSessionState() {
     candidateWindow_.hide();
 }
 
-bool KotohaTextService::applyCandidateSelection(ITfContext *context, size_t index,
-                                                 bool wasSelecting) {
+bool KotohaTextService::applyCandidateSelection(ITfContext *context, size_t index) {
     if (!context || !session_) {
         return false;
     }
@@ -960,8 +963,7 @@ bool KotohaTextService::applyCandidateSelection(ITfContext *context, size_t inde
         return false;
     }
 
-    if (!wasSelecting || view.segments.size() <= 1 ||
-        view.focusedSegment + 1 >= view.segments.size()) {
+    if (view.segments.size() <= 1 || view.focusedSegment + 1 >= view.segments.size()) {
         if (autoCommitOnCandidatePick_) {
             return commitSession(context, false);
         }
@@ -976,10 +978,10 @@ bool KotohaTextService::applyCandidateSelection(ITfContext *context, size_t inde
 }
 
 void KotohaTextService::OnCandidateClicked(size_t index) {
-    if (!context_ || !session_) {
+    if (!context_ || !session_ || mode_ != "Selecting" || index >= lastCandidateCount_) {
         return;
     }
-    applyCandidateSelection(context_, index, mode_ == "Selecting");
+    applyCandidateSelection(context_, index);
 }
 
 void KotohaTextService::dispatchNeural() {
@@ -1536,12 +1538,9 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
     uint8_t ascii = 0;
     if (asciiFromKey(wParam, lParam, &ascii)) {
         if (selecting && ascii >= '1' && ascii <= '9') {
-            const int current = lastCandidateIndex_ >= 0 ? lastCandidateIndex_ : 0;
-            const size_t target = static_cast<size_t>((current / 9) * 9 + (ascii - '1'));
-            if (target < lastCandidateCount_) {
-                return applyCandidateSelection(context, target, true);
-            }
-            return true;
+            const auto page = CandidatePage::containing(lastCandidateCount_, lastCandidateIndex_);
+            const auto target = page.indexAt(ascii - '1');
+            return !target || applyCandidateSelection(context, *target);
         }
         if (selecting) {
             commitComposition();
@@ -1594,15 +1593,12 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
     }
 
     if (selecting && !blocked && (wParam == VK_NEXT || wParam == VK_PRIOR)) {
-        if (lastCandidateCount_ == 0) {
+        const auto page = CandidatePage::containing(lastCandidateCount_, lastCandidateIndex_);
+        const auto target = page.adjacentIndex(lastCandidateIndex_, wParam == VK_NEXT);
+        if (!target) {
             return true;
         }
-        const int current = lastCandidateIndex_ >= 0 ? lastCandidateIndex_ : 0;
-        const int delta = wParam == VK_NEXT ? 9 : -9;
-        const int64_t target64 = static_cast<int64_t>(current) + delta;
-        const size_t target = static_cast<size_t>(std::clamp<int64_t>(
-            target64, 0, static_cast<int64_t>(lastCandidateCount_ - 1)));
-        return finish(FfiString(kotoha_session_select_candidate(session, target),
+        return finish(FfiString(kotoha_session_select_candidate(session, *target),
                                 &kotoha_string_free));
     }
 

@@ -41,6 +41,11 @@ install(DIRECTORY theme/kotoha-dark DESTINATION share/fcitx5/themes
         FILES_MATCHING PATTERN "theme.conf" PATTERN "*.svg")
 
 if(BUILD_TESTING)
+    add_executable(test_candidate_page tests/test_candidate_page.cpp)
+    target_include_directories(test_candidate_page PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_candidate_page PRIVATE Fcitx5::Core)
+    add_test(NAME candidate_page COMMAND test_candidate_page)
+
     add_executable(test_ffi_bridge tests/test_ffi_bridge.cpp)
     target_include_directories(test_ffi_bridge PRIVATE "${KOTOHA_FFI_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_ffi_bridge PRIVATE kotoha_ffi)

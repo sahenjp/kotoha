@@ -91,11 +91,12 @@ int main(int argc, char **argv) {
     ok &= view.displayText == "きょう" || fail("Mozc live preedit is not きょう: " + view.displayText);
     ok &= std::find(view.candidates.begin(), view.candidates.end(), "今日") != view.candidates.end() ||
           fail("Mozc live suggestions do not contain 今日");
+    ok &= !view.showsCandidatePopup() || fail("live suggestions opened the candidate popup");
     ok &= view.cursorChar == 3 || fail("initial cursor is not at the end");
     ok &= view.autoCommitOnCandidatePick && view.autoCommitOnSentenceEnd &&
               view.autoCommitOnFocusOut && view.shiftSpaceFullwidth ||
           fail("runtime preferences do not default to true");
-    ok &= view.maxCandidates == 9 || fail("runtime candidate page size does not default to 9");
+    ok &= view.maxCandidates == 9 || fail("runtime candidate limit does not default to 9");
 
     view = viewFrom(kotoha_session_move_cursor(session, -1));
     ok &= view.cursorChar == 2 || fail("move_cursor(-1) did not move the caret left");
@@ -110,7 +111,7 @@ int main(int argc, char **argv) {
     view = viewFrom(kotoha_session_reset(session));
     view = typeAscii(session, "kyou");
     view = viewFrom(kotoha_session_convert(session));
-    ok &= view.mode == "Selecting" || fail("convert did not enter Selecting");
+    ok &= view.showsCandidatePopup() || fail("convert did not open the candidate popup");
     view = viewFrom(kotoha_session_next_candidate(session));
     ok &= view.displayText == "京" || fail("space/next candidate did not select 京: " + view.displayText);
 
@@ -165,7 +166,8 @@ int main(int argc, char **argv) {
     ok &= view.tabCompletion.empty() || fail("Tab completion hint is still present");
     for (size_t i = 0; i < 2 * tabCandidates.size(); ++i) {
         view = viewFrom(kotoha_session_tab_complete(session));
-        ok &= view.mode == "Selecting" && view.displayText == tabCandidates[i % tabCandidates.size()] ||
+        ok &= view.showsCandidatePopup() && view.candidates == tabCandidates &&
+                  view.displayText == tabCandidates[i % tabCandidates.size()] ||
               fail("Tab did not select the next candidate: " + view.displayText);
     }
     if (tabCandidates.size() >= 2) {
@@ -178,10 +180,12 @@ int main(int argc, char **argv) {
               fail("Tab did not wrap to the first candidate: " + view.displayText);
         ok &= commitText(kotoha_session_commit(session)) == view.displayText ||
               fail("Tab-selected candidate did not commit");
+        view = viewFrom(kotoha_session_reload_config(session));
+        ok &= view.mode == "Direct" && !view.showsCandidatePopup() ||
+              fail("commit left the candidate popup open");
     }
 
-    // Default composition style: the preedit is live auto-converted text, while
-    // the popup still offers exact alternatives and predictive completions.
+    // The default style provides inline conversion and offers alternatives on request.
     unsetenv("KOTOHA_COMPOSITION_STYLE");
     KotohaEngine *liveEngine = kotoha_engine_new(path.c_str(), &error);
     if (!liveEngine) {
@@ -204,7 +208,16 @@ int main(int argc, char **argv) {
     ok &= std::find(view.candidates.begin(), view.candidates.end(), "今日") !=
               view.candidates.end() ||
           fail("default live suggestions do not contain 今日");
+    ok &= !view.showsCandidatePopup() || fail("default live conversion opened the popup");
+    if (!view.candidates.empty()) {
+        const auto lastCandidate = view.candidates.back();
+        view = viewFrom(kotoha_session_prev_candidate(liveSession));
+        ok &= view.showsCandidatePopup() && view.displayText == lastCandidate ||
+              fail("Shift+Tab did not open the popup on the last candidate");
+    }
     view = viewFrom(kotoha_session_reset(liveSession));
+    ok &= view.mode == "Direct" && !view.showsCandidatePopup() ||
+          fail("reset left the candidate popup open");
     view = typeAscii(liveSession, "yoroshi");
     const auto livePrediction = std::find(view.candidates.begin(), view.candidates.end(),
                                           "よろしくお願いします");
@@ -236,7 +249,7 @@ int main(int argc, char **argv) {
     }
 
     view = viewFrom(kotoha_session_convert_fast(session));
-    ok &= view.mode == "Selecting" || fail("convert_fast did not enter Selecting");
+    ok &= view.showsCandidatePopup() || fail("convert_fast did not open the candidate popup");
     ok &= view.displayText == "今日" || fail("convert_fast display is not 今日: " + view.displayText);
 
     {
@@ -246,7 +259,8 @@ int main(int argc, char **argv) {
 
     // Mozc-style Escape: back to the preedit first, clear only on the second.
     view = viewFrom(kotoha_session_escape(session));
-    ok &= view.mode == "LiveComposing" || fail("Escape left selection to " + view.mode);
+    ok &= view.mode == "LiveComposing" && !view.showsCandidatePopup() ||
+          fail("Escape did not close the popup and return to live composition");
     ok &= view.displayText == "きょう" || fail("Escape dropped the typed text: " + view.displayText);
     view = viewFrom(kotoha_session_escape(session));
     ok &= view.mode == "Direct" || fail("the second Escape did not clear the composition");
