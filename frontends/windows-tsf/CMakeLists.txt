@@ -77,6 +77,7 @@ target_link_libraries(kotoha_tsf PRIVATE
   oleaut32
   uuid
   advapi32
+  dwmapi
   gdi32
   user32
 )

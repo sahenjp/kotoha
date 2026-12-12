@@ -911,7 +911,7 @@ bool KotohaTextService::applyView(ITfContext *context, const std::string &json) 
                 point = POINT{caret.x, caret.y + 22};
             }
         }
-        candidateWindow_.show(view.candidates, view.candidateIndex, mode_ == "Selecting", point);
+        candidateWindow_.show(view.candidates, view.candidateIndex, point);
     } else {
         candidateWindow_.hide();
     }
@@ -1571,33 +1571,23 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
         return updated;
     }
 
-    if (wParam == VK_TAB && composing && !blocked) {
-        if (selecting) {
-            return finish(FfiString(shift ? kotoha_session_prev_candidate(session)
-                                          : kotoha_session_next_candidate(session),
-                                    &kotoha_string_free));
-        }
-        if (!shift) {
-            FfiString json(lastCandidateCount_ > 0
-                               ? kotoha_session_select_candidate(session, 0)
-                               : kotoha_session_convert_fast(session),
-                           &kotoha_string_free);
-            const bool updated = finish(std::move(json));
-            if (updated && mode_ == "Selecting") {
-                dispatchNeural();
-            }
-            return updated;
-        }
-        return true;
-    }
-
-    if (wParam == VK_DOWN && composing && !selecting && !blocked) {
-        FfiString json(lastCandidateCount_ > 0
-                           ? kotoha_session_select_candidate(session, 0)
-                           : kotoha_session_convert_fast(session),
+    if (composing && !blocked && (wParam == VK_TAB || (wParam == VK_DOWN && !selecting))) {
+        const bool reverse = wParam == VK_TAB && shift;
+        // Live suggestions and converted candidates share the same FFI cycle order.
+        FfiString json(reverse ? kotoha_session_prev_candidate(session)
+                               : kotoha_session_tab_complete(session),
                        &kotoha_string_free);
+        if (!json && !selecting && lastCandidateCount_ == 0) {
+            json.reset(kotoha_session_convert_fast(session));
+            if (reverse && json) {
+                FfiString previous(kotoha_session_prev_candidate(session), &kotoha_string_free);
+                if (previous) {
+                    json = std::move(previous);
+                }
+            }
+        }
         const bool updated = finish(std::move(json));
-        if (updated && mode_ == "Selecting") {
+        if (updated && !selecting && mode_ == "Selecting") {
             dispatchNeural();
         }
         return updated;

@@ -26,7 +26,7 @@ public:
     void setClickCallback(ClickCallback callback);
 
     void show(const std::vector<std::string> &candidatesUtf8, int selectedIndex,
-              bool selecting, POINT anchor);
+              POINT anchor);
 
     HWND hwnd() const { return hwnd_; }
 
@@ -56,7 +56,7 @@ private:
     int page_ = 0;
     int pageCount_ = 1;
     int selectedIndex_ = -1;
-    bool selecting_ = false;
+    bool dark_ = false;
     std::vector<std::wstring> candidates_;
     ClickCallback clickCallback_;
 };

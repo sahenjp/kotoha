@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <memory>
 
+#include <dwmapi.h>
 #include <windowsx.h>
 
 #include "utf_conv.h"
@@ -11,17 +12,29 @@ namespace kotoha {
 namespace {
 
 constexpr wchar_t kCandidateClassName[] = L"KotohaCandidateWindow";
-constexpr COLORREF kPaper = RGB(0xff, 0xff, 0xff);
-constexpr COLORREF kPaperWarm = RGB(0xf7, 0xf6, 0xf3);
-constexpr COLORREF kHairline = RGB(0xd9, 0xd6, 0xce);
-constexpr COLORREF kInk = RGB(0x1a, 0x19, 0x17);
-constexpr COLORREF kMutedInk = RGB(0x69, 0x67, 0x62);
-constexpr COLORREF kSelection = RGB(0xe8, 0xee, 0xf5);
-constexpr COLORREF kAccent = RGB(0x2c, 0x4a, 0x6e);
-constexpr int kPageSize = 9;
-constexpr int kHorizontalExtra = 22;
+struct Palette {
+    COLORREF paper, footer, border, ink, muted, selection, accent;
+};
 
-using FontHandle = std::unique_ptr<std::remove_pointer_t<HFONT>, decltype(&DeleteObject)>;
+constexpr Palette kLight{
+    RGB(0xfc, 0xfb, 0xf8), RGB(0xf7, 0xf6, 0xf3), RGB(0xd9, 0xd6, 0xce),
+    RGB(0x1a, 0x19, 0x17), RGB(0x69, 0x67, 0x62), RGB(0xe8, 0xee, 0xf5),
+    RGB(0x2c, 0x4a, 0x6e)};
+constexpr Palette kDark{
+    RGB(0x1c, 0x1e, 0x24), RGB(0x20, 0x23, 0x2b), RGB(0x2e, 0x32, 0x3d),
+    RGB(0xe6, 0xe8, 0xee), RGB(0xab, 0xb1, 0xc0), RGB(0x2b, 0x44, 0x66),
+    RGB(0xbb, 0xd7, 0xff)};
+constexpr int kPageSize = 9;
+
+bool appsUseDarkTheme() {
+    DWORD light = 1;
+    DWORD size = sizeof(light);
+    return RegGetValueW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size) ==
+               ERROR_SUCCESS && light == 0;
+}
+
 using BrushHandle = std::unique_ptr<std::remove_pointer_t<HBRUSH>, decltype(&DeleteObject)>;
 using PenHandle = std::unique_ptr<std::remove_pointer_t<HPEN>, decltype(&DeleteObject)>;
 using BitmapHandle = std::unique_ptr<std::remove_pointer_t<HBITMAP>, decltype(&DeleteObject)>;
@@ -74,11 +87,15 @@ bool CandidateWindow::create(HINSTANCE instance) {
 
     hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                             kCandidateClassName, L"Kotoha Candidates",
-                            WS_POPUP | WS_BORDER, 0, 0, width_, height_, nullptr, nullptr,
+                            WS_POPUP, 0, 0, width_, height_, nullptr, nullptr,
                             instance, this);
     if (!hwnd_) {
         return false;
     }
+    // Use the ABI values for SDKs predating Windows 11. Older systems ignore the request.
+    constexpr DWORD cornerPreference = 33; // DWMWA_WINDOW_CORNER_PREFERENCE
+    constexpr DWORD roundSmall = 3;       // DWMWCP_ROUNDSMALL
+    DwmSetWindowAttribute(hwnd_, cornerPreference, &roundSmall, sizeof(roundSmall));
     dpi_ = GetDpiForWindow(hwnd_);
     updateMetrics();
     return true;
@@ -105,7 +122,7 @@ void CandidateWindow::setClickCallback(ClickCallback callback) {
 }
 
 void CandidateWindow::show(const std::vector<std::string> &candidatesUtf8, int selectedIndex,
-                           bool selecting, POINT anchor) {
+                           POINT anchor) {
     if (!hwnd_ || candidatesUtf8.empty()) {
         hide();
         return;
@@ -116,7 +133,9 @@ void CandidateWindow::show(const std::vector<std::string> &candidatesUtf8, int s
         candidates_.push_back(utf8ToWide(candidate));
     }
     selectedIndex_ = selectedIndex;
-    selecting_ = selecting;
+    if (!IsWindowVisible(hwnd_)) {
+        dark_ = appsUseDarkTheme();
+    }
     page_ = selectedIndex >= 0 ? selectedIndex / kPageSize : 0;
     pageCount_ = static_cast<int>((candidates_.size() + kPageSize - 1) / kPageSize);
     layoutAndShow(anchor);
@@ -159,9 +178,15 @@ LRESULT CandidateWindow::wndProc(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     }
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        dark_ = appsUseDarkTheme();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
     case WM_DPICHANGED: {
         dpi_ = LOWORD(wParam);
         releaseFont();
+        ensureFont();
         updateMetrics();
         const auto *suggested = reinterpret_cast<const RECT *>(lParam);
         if (suggested) {
@@ -210,10 +235,10 @@ void CandidateWindow::releaseFont() {
 }
 
 void CandidateWindow::updateMetrics() {
-    paddingX_ = scaled(10, dpi_);
-    paddingY_ = scaled(5, dpi_);
-    rowHeight_ = scaled(25, dpi_);
-    numberWidth_ = scaled(28, dpi_);
+    paddingX_ = scaled(12, dpi_);
+    paddingY_ = scaled(6, dpi_);
+    rowHeight_ = scaled(32, dpi_);
+    numberWidth_ = scaled(24, dpi_);
 }
 
 void CandidateWindow::layoutAndShow(POINT anchor) {
@@ -232,19 +257,16 @@ void CandidateWindow::layoutAndShow(POINT anchor) {
     DcHandle dcGuard(dc, &DeleteDC);
     HGDIOBJ oldFont = SelectObject(dc, font_);
 
-    int widest = scaled(180, dpi_);
+    int widest = 0;
     const int first = page_ * kPageSize;
     const int last = std::min(first + kPageSize, static_cast<int>(candidates_.size()));
     for (int index = first; index < last; ++index) {
         widest = std::max(widest, textWidth(dc, candidates_[static_cast<size_t>(index)]));
     }
-    if (selecting_) {
-        widest += numberWidth_;
-    }
     SelectObject(dc, oldFont);
 
-    footerHeight_ = pageCount_ > 1 ? scaled(20, dpi_) : 0;
-    width_ = widest + paddingX_ * 2 + kHorizontalExtra;
+    footerHeight_ = pageCount_ > 1 ? scaled(24, dpi_) : 0;
+    width_ = widest + numberWidth_ + paddingX_ * 2 + 2;
     width_ = std::clamp(width_, scaled(210, dpi_), scaled(560, dpi_));
     height_ = (last - first) * rowHeight_ + paddingY_ * 2 + footerHeight_;
 
@@ -270,6 +292,7 @@ void CandidateWindow::layoutAndShow(POINT anchor) {
 }
 
 void CandidateWindow::paint(HDC target) {
+    const Palette &colors = dark_ ? kDark : kLight;
     RECT client{};
     GetClientRect(hwnd_, &client);
     const int w = client.right - client.left;
@@ -277,13 +300,13 @@ void CandidateWindow::paint(HDC target) {
 
     HDC memory = CreateCompatibleDC(target);
     if (!memory) {
-        fillRect(target, client, kPaper);
+        fillRect(target, client, colors.paper);
         return;
     }
     DcHandle memoryGuard(memory, &DeleteDC);
     BitmapHandle bitmap(CreateCompatibleBitmap(target, w, h), &DeleteObject);
     if (!bitmap) {
-        fillRect(target, client, kPaper);
+        fillRect(target, client, colors.paper);
         return;
     }
     HGDIOBJ oldBitmap = SelectObject(memory, bitmap.get());
@@ -291,7 +314,7 @@ void CandidateWindow::paint(HDC target) {
     SetBkMode(memory, TRANSPARENT);
 
     RECT all{0, 0, w, h};
-    fillRect(memory, all, kPaper);
+    fillRect(memory, all, colors.paper);
 
     const int first = page_ * kPageSize;
     const int last = std::min(first + kPageSize, static_cast<int>(candidates_.size()));
@@ -300,38 +323,33 @@ void CandidateWindow::paint(HDC target) {
         RECT row{1, paddingY_ + local * rowHeight_, w - 1,
                  paddingY_ + (local + 1) * rowHeight_};
         if (index == selectedIndex_) {
-            fillRect(memory, row, kSelection);
+            fillRect(memory, row, colors.selection);
         }
 
-        int textLeft = paddingX_;
-        if (selecting_) {
-            wchar_t label[8]{};
-            wsprintfW(label, L"%d.", local + 1);
-            RECT labelRect{row.left + paddingX_, row.top, row.left + paddingX_ + numberWidth_,
-                           row.bottom};
-            SetTextColor(memory, kAccent);
-            DrawTextW(memory, label, -1, &labelRect,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            textLeft += numberWidth_;
-        }
+        const wchar_t label[]{static_cast<wchar_t>(L'1' + local), L'.', L' ', L'\0'};
+        const int left = row.left + paddingX_;
+        RECT labelRect{left, row.top, left + numberWidth_, row.bottom};
+        SetTextColor(memory, index == selectedIndex_ ? colors.accent : colors.muted);
+        DrawTextW(memory, label, -1, &labelRect,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-        RECT textRect{row.left + textLeft, row.top, row.right - paddingX_, row.bottom};
-        SetTextColor(memory, kInk);
+        RECT textRect{labelRect.right, row.top, row.right - paddingX_, row.bottom};
+        SetTextColor(memory, colors.ink);
         DrawTextW(memory, candidates_[static_cast<size_t>(index)].c_str(), -1, &textRect,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     if (footerHeight_ > 0) {
         RECT footer{1, h - footerHeight_, w - 1, h - 1};
-        fillRect(memory, footer, kPaperWarm);
+        fillRect(memory, footer, colors.footer);
         wchar_t pageText[32]{};
         wsprintfW(pageText, L"%d/%d", page_ + 1, pageCount_);
-        SetTextColor(memory, kMutedInk);
+        SetTextColor(memory, colors.muted);
         DrawTextW(memory, pageText, -1, &footer,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    PenHandle pen(CreatePen(PS_SOLID, 1, kHairline), &DeleteObject);
+    PenHandle pen(CreatePen(PS_SOLID, 1, colors.border), &DeleteObject);
     if (pen) {
         HGDIOBJ oldPen = SelectObject(memory, pen.get());
         HGDIOBJ oldBrush = SelectObject(memory, GetStockObject(HOLLOW_BRUSH));
