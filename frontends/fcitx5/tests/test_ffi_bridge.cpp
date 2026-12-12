@@ -149,13 +149,26 @@ int main(int argc, char **argv) {
     }
 
     view = viewFrom(kotoha_session_reset(session));
-    view = typeAscii(session, "ohayou");
-    ok &= view.tabCompletion == "おはようございます" || fail("Tab hint was not parsed");
-    view = viewFrom(kotoha_session_tab_complete(session));
-    ok &= view.mode == "LiveComposing" && view.displayText == "おはようございます" ||
-          fail("Tab did not accept the hint into the preedit");
-    ok &= commitText(kotoha_session_commit(session)) == "おはようございます" ||
-          fail("Tab completion did not commit");
+    view = typeAscii(session, "kyou");
+    const auto tabCandidates = view.candidates;
+    ok &= tabCandidates.size() >= 2 || fail("Tab test requires at least two candidates");
+    ok &= view.tabCompletion.empty() || fail("Tab completion hint is still present");
+    for (size_t i = 0; i < 2 * tabCandidates.size(); ++i) {
+        view = viewFrom(kotoha_session_tab_complete(session));
+        ok &= view.mode == "Selecting" && view.displayText == tabCandidates[i % tabCandidates.size()] ||
+              fail("Tab did not select the next candidate: " + view.displayText);
+    }
+    if (tabCandidates.size() >= 2) {
+        view = viewFrom(kotoha_session_prev_candidate(session));
+        ok &= view.displayText == tabCandidates[tabCandidates.size() - 2] ||
+              fail("Reverse Tab did not select the previous candidate: " + view.displayText);
+        view = viewFrom(kotoha_session_tab_complete(session));
+        view = viewFrom(kotoha_session_tab_complete(session));
+        ok &= view.displayText == tabCandidates.front() ||
+              fail("Tab did not wrap to the first candidate: " + view.displayText);
+        ok &= commitText(kotoha_session_commit(session)) == view.displayText ||
+              fail("Tab-selected candidate did not commit");
+    }
 
     // Default composition style: the preedit is live auto-converted text, while
     // the popup still offers exact alternatives and predictive completions.

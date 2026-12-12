@@ -227,5 +227,61 @@ pub fn sanitize_neural_surface(
             return None;
         }
     }
+    if has_repetition_loop(&surface, reading) {
+        return None;
+    }
     Some(surface.into_owned())
+}
+
+fn has_repetition_loop(surface: &str, reading: &str) -> bool {
+    let chars: Vec<_> = surface.char_indices().collect();
+    for width in 3..=chars.len() / 2 {
+        // Count matching characters across two copies of the same phrase.
+        let mut matching = 0;
+        for right in width..chars.len() {
+            if chars[right - width].1 != chars[right].1 {
+                matching = 0;
+                continue;
+            }
+            matching += 1;
+            if matching >= width * 2 {
+                return true;
+            }
+            if width >= 4 && matching >= width {
+                let start = chars[right + 1 - width * 2].0;
+                let end = chars
+                    .get(right + 1)
+                    .map_or(surface.len(), |&(offset, _)| offset);
+                if !reading.contains(&surface[start..end]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_neural_surface;
+
+    #[test]
+    fn rejects_accidental_consecutive_repetition() {
+        let reading = "きがきくねぇたべました";
+        let draft = "気が利くねぇ食べました";
+        for surface in [
+            "気が利くねぇ食べました食べました食べました",
+            "気が利くねぇ食べました食べました",
+            "気が利くねぇましたましたました",
+        ] {
+            assert_eq!(sanitize_neural_surface(reading, draft, surface), None);
+        }
+
+        for surface in ["おめでとうおめでとう", "どきどきどき"] {
+            assert_eq!(
+                sanitize_neural_surface(surface, surface, surface).as_deref(),
+                Some(surface)
+            );
+        }
+    }
 }

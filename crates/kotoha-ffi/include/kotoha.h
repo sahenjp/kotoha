@@ -85,7 +85,7 @@ char *kotoha_session_move_cursor(KotohaSession *session, int32_t delta_chars);
 char *kotoha_session_cursor_home(KotohaSession *session);
 char *kotoha_session_cursor_end(KotohaSession *session);
 char *kotoha_session_delete(KotohaSession *session);
-/* Accepts the Tab suggestion into the preedit. Returns NULL when unavailable. */
+/* Starts candidate selection or advances it. Returns NULL when no candidates are shown. */
 char *kotoha_session_tab_complete(KotohaSession *session);
 char *kotoha_session_convert(KotohaSession *session);
 /*
@@ -95,6 +95,7 @@ char *kotoha_session_convert(KotohaSession *session);
  */
 char *kotoha_session_convert_fast(KotohaSession *session);
 char *kotoha_session_next_candidate(KotohaSession *session);
+/* Moves backward through candidates, wrapping from the first to the last. */
 char *kotoha_session_prev_candidate(KotohaSession *session);
 char *kotoha_session_select_candidate(KotohaSession *session, size_t index);
 char *kotoha_session_next_segment(KotohaSession *session);
