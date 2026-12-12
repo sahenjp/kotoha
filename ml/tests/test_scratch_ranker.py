@@ -5,19 +5,32 @@ from contextlib import redirect_stdout, redirect_stderr
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-import torch
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ML_ROOT = Path(__file__).resolve().parents[1]
+for _path in (str(REPO_ROOT), str(ML_ROOT)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
-from ml.bench.datasets import BenchItem
-from ml.train import scratch_ranker as ranker
+try:
+    import torch
+except ImportError:
+    torch = None
+    BenchItem = None
+    ranker = None
+else:
+    from ml.bench.datasets import BenchItem
+    from ml.train import scratch_ranker as ranker
 
 
-CPU = torch.device("cpu")
+CPU = torch.device("cpu") if torch is not None else None
 
 
+@unittest.skipIf(torch is None, "torch is not installed")
 class ScratchRankerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
