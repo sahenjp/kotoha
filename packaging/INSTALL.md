@@ -176,7 +176,8 @@ kotoha-cli config reset
 | `enable_neural` | master switch for the neural stage |
 | `enable_clipboard_rag` | opt-in, RAM-only clipboard vocabulary (needs `wl-clipboard`) |
 | `history_db_path` | history database, `:memory:` to keep it in RAM, `null` = `$XDG_DATA_HOME/kotoha/history.db` |
-| `composition_style` | `live` (default) shows in-place live auto-conversion with the predictive suggestion popup, the full Mozc keymap, and hiragana-unit Backspace; `mozc` shows a hiragana preedit with the same predictive suggestion popup |
+| `max_candidates` | maximum number of candidates available for cycling (default 9, clamped to 3-18); this is not the page size, because the Fcitx5 candidate window shows up to three at a time |
+| `composition_style` | `live` (default) shows in-place live auto-conversion with the full Mozc keymap and hiragana-unit Backspace; `mozc` shows a hiragana preedit. In both styles, the candidate list stays hidden while typing and opens only for explicit selection |
 
 A leading `~` is expanded against `$HOME`. Environment variables override the
 file, which is convenient for one-off runs:
@@ -249,16 +250,19 @@ Kotoha is local-only: no network calls, no telemetry, no cloud model.
 | `[Kotoha: mozc.kdict not found]` in the preedit | no compiled dictionary; see section 5 |
 | `[Kotoha: dictionary failed to load]` | the file exists but is not a valid `.kdict`; recompile it |
 | Kotoha missing from `fcitx5-configtool` | `/usr/lib/fcitx5/kotoha.so` not installed, or Fcitx5 not restarted |
-| No candidate window | live suggestions appear while typing when candidates exist; press `Space`/`Henkan` for selection mode |
+| No candidate window while typing | expected: inline live conversion remains visible, and the candidate list opens only in explicit selection, which `Space`/`Henkan`, `Tab`, or `Down` can start |
 | Slow addon startup | the addon is loading the GGUF; check the Fcitx5 log |
 | No neural preview | check that `enable_neural` is true and `model_path` points to a readable, supported GGUF file |
 
-Keyboard behaviour while composing: `Space`/`Henkan` convert and then cycle to
-the next candidate, `Shift+Space` cycles backward in selection, `Tab` converts or
-selects the top suggestion and `Shift+Tab` cycles backward, `Down` starts
-selection from the preedit, `Up`/`Down` cycle candidates in selection,
-`PageDown`/`PageUp` jump nine candidates, `1`-`9` pick a candidate on the current
-page (clicking works too), `Left`/`Right` or `Ctrl+B`/`Ctrl+F` move the caret in
+Keyboard behaviour while composing: inline live conversion stays visible while
+typing, and no candidate list appears until `Space`/`Henkan`, `Tab`, or `Down`
+starts explicit selection. `Space`/`Henkan` start conversion selection; pressing
+them again cycles to the next candidate. `Shift+Space` cycles backward in
+selection, `Tab` starts selection at the first candidate and then cycles
+forward, `Shift+Tab` cycles backward, `Up`/`Down` cycle candidates in
+selection, `PageDown`/`PageUp` move one page of up to three candidates, and
+`1`-`3` pick a candidate on the current page (clicking works too).
+`Left`/`Right` or `Ctrl+B`/`Ctrl+F` move the caret in
 the live preedit and move between segments in selection, `Home`/`End` or
 `Ctrl+A`/`Ctrl+E` move the caret to either end of the live preedit,
 `Delete`/`Ctrl+D` deletes the character after the caret,
@@ -275,9 +279,10 @@ offers local date, time, and Japanese era forms after the ordinary dictionary
 candidates. These values are computed locally at input time; no network or model
 is involved.
 
-Picking a live suggestion commits it immediately. During segment selection,
-picking a candidate moves focus to the next segment when there is one, and
-commits automatically after the final segment. Typing printable text while a
+Choosing a candidate with a number key or by clicking applies it immediately. A
+one-segment composition commits at once; during segment selection, picking a
+candidate moves focus to the next segment when there is one, and commits
+automatically after the final segment. Typing printable text while a
 conversion is selected still commits that conversion and starts a fresh
 composition; in live composition, typing the next printable character after a
 sentence-ending `。`, `！`, or `？` does the same unless the key is closing or
