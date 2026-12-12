@@ -8,17 +8,36 @@ Examples
 
 ``uv run python -m bench.eval_runner --suite all --backend kotoha_cli \\
     --binary ../target/release/kotoha-cli --extra-arg=--dict \\
-    --extra-arg=/path/to/mozc.kdict``
+    --extra-arg=../data/mozc.kdict --extra-arg=--model \\
+    --extra-arg=../data/models/kotoha-ultra-310m-v1-s3-Q8_0.gguf \\
+    --extra-arg=--mode --extra-arg=speculative --extra-arg=--ngl 0``
 
 The runner loads one backend for the whole run (so model load happens once),
 warms it up, scores every item, then prints an overall line plus a subgroup
 breakdown (``ajimee_no_ctx`` / ``ajimee_with_ctx`` and one row per
 kotoha_hard category) and optionally writes the same numbers to JSON.
+
+The written JSON carries the provenance of the conversions that produced it:
+
+``config``
+    the backend the run actually used. For ``kotoha_cli`` that is the model
+    passed through ``--extra-arg=--model`` (either ``--model X`` or
+    ``--model=X``), the binary, ``--extra-arg`` list, ``--send-metadata``, and
+    the effective ``--ngl`` / ``--threads`` / ``--mode`` of the child CLI,
+    flagged ``cli-arg`` when the run passed them or ``cli-default`` when the
+    Kotoha CLI default applied. The runner's own ``--ngl`` / ``--threads`` /
+    ``--device`` are ``llama-server`` settings and are not reported for
+    ``kotoha_cli``.
+``datasets``
+    resolved path, SHA-256 and item count of every corpus file read.
+``exact``
+    the exact-match hit count behind ``acc_at_1``, per overall and subgroup.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -27,12 +46,24 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 from .backends import Backend, create_backend
-from .datasets import BenchItem, SUITES, load_suite
+from .datasets import HARD_SUITE_PATH, BenchItem, SUITES, load_suite, resolve_ajimee_path
 from .metrics import aggregate_metrics, score_item
 
-__all__ = ["run_suite", "run", "main", "format_markdown_table"]
+__all__ = [
+    "run_suite",
+    "run",
+    "main",
+    "format_markdown_table",
+    "backend_provenance",
+    "file_sha256",
+    "suite_dataset_path",
+]
 
 METRIC_KEYS = ("acc_at_1", "cer", "count", "p50_ms", "p95_ms", "mean_ms", "ms_per_char")
+
+#: ``kotoha-cli convert`` defaults, used when ``--extra-arg`` omits the flag.
+KOTOHA_CLI_NGL_DEFAULT = 99
+KOTOHA_CLI_THREADS_DEFAULT = 4
 
 
 @dataclass
@@ -45,13 +76,114 @@ class SuiteRun:
     items: list[dict[str, Any]]
 
 
+def _extra_flag_value(extra_args: Sequence[str], flag: str) -> str | None:
+    """Value given for ``flag`` in ``--extra-arg``, as ``--flag v`` or ``--flag=v``.
+
+    The trailing value wins when a flag is repeated, matching clap's behaviour
+    in the Kotoha CLI. A flag with no following value is reported as absent.
+    """
+    value: str | None = None
+    index = 0
+    while index < len(extra_args):
+        item = extra_args[index]
+        if item == flag:
+            if index + 1 >= len(extra_args):
+                return None
+            value = extra_args[index + 1]
+            index += 2
+            continue
+        prefix = f"{flag}="
+        if item.startswith(prefix):
+            value = item[len(prefix):]
+        index += 1
+    return value
+
+
+def _extra_int_flag(extra_args: Sequence[str], flag: str, default: int) -> tuple[int, str]:
+    """Effective integer value of ``flag`` plus where it came from."""
+    raw = _extra_flag_value(extra_args, flag)
+    if raw is None:
+        return default, "cli-default"
+    try:
+        return int(raw), "cli-arg"
+    except ValueError as error:
+        raise ValueError(f"{flag} needs an integer value, got {raw!r}") from error
+
+
+def backend_provenance(args: argparse.Namespace) -> dict[str, Any]:
+    """Report the configuration the selected backend actually ran with.
+
+    ``llama_zenz`` answers through ``llama-server``, so the runner's own
+    ``--model`` / ``--ngl`` / ``--threads`` / ``--device`` describe it directly.
+    ``kotoha_cli`` spawns the Kotoha CLI, whose stage settings come from
+    ``--extra-arg`` values or from that CLI's own defaults; the runner's
+    ``llama-server`` settings must not be reported as if they applied.
+    """
+    if args.backend == "kotoha_cli":
+        extra_args = list(args.extra_args or ())
+        model = _extra_flag_value(extra_args, "--model")
+        ngl, ngl_source = _extra_int_flag(extra_args, "--ngl", KOTOHA_CLI_NGL_DEFAULT)
+        threads, threads_source = _extra_int_flag(
+            extra_args, "--threads", KOTOHA_CLI_THREADS_DEFAULT
+        )
+        mode = _extra_flag_value(extra_args, "--mode")
+        mode_source = "cli-arg" if mode is not None else "cli-default"
+        if mode is None:
+            mode = "speculative" if model else "lattice"
+        return {
+            "binary": str(args.binary) if args.binary else None,
+            "model": model,
+            "model_name": Path(model).name if model else None,
+            "mode": mode,
+            "mode_source": mode_source,
+            "dict": _extra_flag_value(extra_args, "--dict"),
+            "extra_args": extra_args,
+            "send_metadata": bool(args.send_metadata),
+            "ngl": ngl,
+            "ngl_source": ngl_source,
+            "threads": threads,
+            "threads_source": threads_source,
+            "device": None,
+        }
+    return {
+        "model": str(args.model) if args.model else None,
+        "model_name": Path(args.model).name if args.model else None,
+        "ngl": args.ngl,
+        "threads": args.threads,
+        "device": args.device,
+    }
+
+
+def suite_dataset_path(suite: str, ajimee_path: str | Path | None = None) -> Path:
+    """Corpus file behind ``suite``, using the loader's own resolution."""
+    if suite == "ajimee":
+        return resolve_ajimee_path(ajimee_path)
+    return HARD_SUITE_PATH
+
+
+def file_sha256(path: str | Path) -> str:
+    """SHA-256 of a file's bytes, read in chunks so large corpora stay cheap."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _aggregate_with_exact(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate metrics plus the exact-match hit count behind ``acc_at_1``."""
+    metrics = aggregate_metrics(rows)
+    metrics["exact"] = sum(1 for row in rows if row["exact_match"])
+    return metrics
+
+
 def _score_items(items: Sequence[BenchItem], scores: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Aggregate overall, plus one aggregate per subgroup, in stable order."""
-    overall = aggregate_metrics(scores)
+    overall = _aggregate_with_exact(scores)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item, score in zip(items, scores):
         grouped.setdefault(item.subgroup, []).append(score)
-    subgroups = {name: aggregate_metrics(rows) for name, rows in grouped.items()}
+    subgroups = {name: _aggregate_with_exact(rows) for name, rows in grouped.items()}
     return {"overall": overall, "subgroups": subgroups}
 
 
@@ -139,8 +271,13 @@ def _flat_rows(runs: Sequence[SuiteRun]) -> list[dict[str, Any]]:
 def _print_report(runs: Sequence[SuiteRun], config: dict[str, Any]) -> None:
     print()
     print("=" * 78)
-    print(f"backend={config['backend']} model={config['model_name']} "
-          f"ngl={config['ngl']} threads={config['threads']}")
+    if config["backend"] == "kotoha_cli":
+        print(f"backend=kotoha_cli binary={config['binary']} "
+              f"model={config['model_name'] or '-'} mode={config['mode']} "
+              f"ngl={config['ngl']} threads={config['threads']}")
+    else:
+        print(f"backend={config['backend']} model={config['model_name']} "
+              f"ngl={config['ngl']} threads={config['threads']}")
     print("=" * 78)
     header = f"{'suite':<12} {'subgroup':<22} {'n':>4} {'acc@1':>7} {'cer':>8} {'p50':>8} {'p95':>8} {'ms/ch':>7}"
     print(header)
@@ -160,12 +297,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     suites = list(SUITES) if args.suite == "all" else [args.suite]
 
     loaded: list[tuple[str, list[BenchItem]]] = []
+    datasets: dict[str, dict[str, Any]] = {}
     for suite in suites:
         items = load_suite(suite, ajimee_path=args.ajimee_path)
         if args.limit is not None:
             items = items[: args.limit]
         if not items:
             raise RuntimeError(f"suite {suite!r} produced no items")
+        dataset_path = suite_dataset_path(suite, args.ajimee_path)
+        datasets[suite] = {
+            "path": str(dataset_path),
+            "sha256": file_sha256(dataset_path),
+            "items": len(items),
+        }
         loaded.append((suite, items))
 
     backend = create_backend(
@@ -181,11 +325,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     config = {
         "backend": args.backend,
-        "model": str(args.model) if args.model else None,
-        "model_name": Path(args.model).name if args.model else (args.binary or ""),
-        "ngl": args.ngl,
-        "threads": args.threads,
-        "device": args.device,
+        **backend_provenance(args),
         "suite": args.suite,
         "limit": args.limit,
         "warmup_rounds": args.warmup,
@@ -211,6 +351,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
     payload = {
         "config": config,
+        "datasets": datasets,
         "startup_ms": startup_ms,
         "wall_s": wall_s,
         "suites": {

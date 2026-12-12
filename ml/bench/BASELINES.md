@@ -186,13 +186,65 @@ median from the measured run for that configuration.
 | `Kotoha + kotoha-ultra-310m-v1-Q8_0.gguf` (Stage 2, speculative, Vulkan0) | 0.733 | 0.0556 |  |  |  |  |  | 6.8 idle / 15.0 contended |  |
 | `Kotoha + kotoha-ultra-310m-v1-s3-Q8_0.gguf` (Stage 3 SimPO, speculative, Vulkan0) | 0.750 | 0.0524 | 0.800 | 0.800 | 0.700 | 1.000 | 0.500 | 6.3 idle / 13.6 contended | best `app_domain` CER 0.0841 |
 
+### Reproducing the Kotoha CLI rows
+
+These rows are produced by spawning `kotoha-cli convert --jsonl`, so every
+stage setting travels as an `--extra-arg`. From the repository root:
+
+```bash
+ml/.venv/bin/python -m ml.bench.eval_runner --suite ajimee --backend kotoha_cli \
+  --binary target/release/kotoha-cli \
+  --extra-arg=--dict --extra-arg=data/mozc.kdict \
+  --extra-arg=--model --extra-arg=data/models/kotoha-ultra-310m-v1-s3-Q8_0.gguf \
+  --extra-arg=--mode --extra-arg=speculative \
+  --extra-arg=--ngl --extra-arg=99 \
+  --ajimee-path data/ajimee_bench/evaluation_items.json \
+  --out data/bench_ajimee.json
+```
+
+The written JSON records the configuration that actually ran, so a score can be
+traced back to a model and a corpus:
+
+- `config.model` and `config.model_name`: the GGUF handed to the CLI, whether it
+  arrived as `--model X` or as `--model=X`.
+- `config.binary`, `config.extra_args`, `config.send_metadata`, `config.mode`.
+- `config.ngl` and `config.threads`, each with a `*_source` of `cli-arg` when the
+  run passed the flag or `cli-default` when the CLI default applied (`--ngl 99`,
+  `--threads 4`). The runner's own `--ngl`, `--threads` and `--device` describe
+  `llama-server`, so this backend does not report them.
+- `datasets.ajimee.sha256` and `datasets.ajimee.items`: the corpus behind the
+  score. The AJIMEE-Bench items used here hash to
+  `e9eb668fd6aa14b1e26436f429b5550108af0a1dfd443b8cea0bcb3ab3028fca` over 200
+  items, so a differing hash means a different corpus, not a different model.
+- `suites.ajimee.overall.exact`: the hit count behind `acc_at_1`.
+
+The acceptance target for this configuration is 192 exact items out of 200
+(`Acc@1 0.960`), one above the 191/200 published for
+[mitsume-v1-medium](https://huggingface.co/sizumita/mitsume-v1-medium). Compare
+`exact` counts, not rounded `acc_at_1` values, when checking a run against it.
+
+The Zenz window changed after the first Kotoha rows were recorded. The neural
+stage now budgets 176 prompt+output tokens with at most 48 characters of left
+context (`ZENZ_SAFE_WINDOW_TOKENS` in `crates/kotoha-neural/src/speculative.rs`),
+where the earlier rows ran a 240-token window. A wider window feeds the model
+more context, so the historical 240-token rows and later 176-token rows are not
+comparable one-to-one; re-run a configuration before comparing it with these
+tables.
+
+Offload changes latency, not the comparison: the same command with
+`--extra-arg=--ngl --extra-arg=0` runs the neural stage on the CPU, which is an
+order of magnitude slower per conversion than the Vulkan rows above. A CPU run
+therefore answers the accuracy question but not the latency one, and the
+`ngl` / `ngl_source` fields have to travel with any number quoted from a run.
+
 ### Takeaways
 
 1. Speculative Mozc-draft verification cuts Vulkan0 median latency by about 4x
    versus `llama-server`: `47.0 ms -> 11.9 ms` on AJIMEE and
    `32.0 ms -> 6.3 ms` on `kotoha_hard` when comparing the medium-ultra server
    baseline with `kotoha-ultra-310m-v1-s3-Q8_0.gguf`.
-2. Stage 3 SimPO, the safe 240-token Zenz window, and byte-level BPE
+2. Stage 3 SimPO, the 240-token Zenz window these rows were measured with (the
+   current code caps it at 176 tokens), and byte-level BPE
    continuation lower AJIMEE CER to `0.0114`. That is 2.5x lower than
    `zenz-v3-medium-ultra` (`0.0284`) and 1.6x lower than `zenz-v3.2-small`
    (`0.0177`), while `kotoha_hard` Acc@1 rises from `0.683` to `0.750`,
