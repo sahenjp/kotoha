@@ -451,6 +451,16 @@ impl LiveSession {
         if completion_surface.is_empty() {
             return false;
         }
+        let mut display = self.active_surface();
+        display.push_str(&self.composition.pending_romaji);
+        display.push_str(&self.tail_surface());
+        if display.ends_with(completion_surface)
+            || completion_surface
+                .strip_prefix(&display)
+                .is_some_and(|suffix| display.ends_with(suffix))
+        {
+            return false;
+        }
         let target_reading = match completion_reading {
             Some(reading) if !reading.is_empty() => reading.to_owned(),
             Some(_) => return false,

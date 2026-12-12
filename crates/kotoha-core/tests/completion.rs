@@ -42,6 +42,25 @@ fn invalid_tab_completion_is_rejected_without_editing() {
 }
 
 #[test]
+fn tab_completion_rejects_repeating_the_current_suffix() {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    live.push_kana("きがきくねぇたべました", &lexicon);
+    let before = live.view();
+    for surface in [
+        before.display_text.as_str(),
+        "たべました",
+        "きがきくねぇたべましたたべました",
+    ] {
+        assert!(!live.accept_tab_completion(&lexicon, ConvertOptions::default(), None, surface));
+    }
+    let after = live.view();
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(after.reading, before.reading);
+    assert_eq!(after.display_text, before.display_text);
+}
+
+#[test]
 fn typo_correction_wins_only_when_original_path_is_unknown() {
     let mut typo_lexicon = MemoryLexicon::new();
     typo_lexicon.insert("やっぱり", "やっぱり", 1, 1, 0);
