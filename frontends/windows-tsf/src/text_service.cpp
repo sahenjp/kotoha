@@ -1250,7 +1250,8 @@ uint32_t KotohaTextService::mozcCtrlShortcut(WPARAM wParam, LPARAM lParam) const
     bool ctrl = false;
     bool alt = false;
     modifiers(&shift, &ctrl, &alt);
-    if (!ctrl || shift || alt) {
+    if (!ctrl || shift || alt || (GetKeyState(VK_LWIN) & 0x8000) != 0 ||
+        (GetKeyState(VK_RWIN) & 0x8000) != 0) {
         return 0;
     }
     switch (wParam) {
@@ -1277,6 +1278,7 @@ uint32_t KotohaTextService::mozcCtrlShortcut(WPARAM wParam, LPARAM lParam) const
         case 'g':
         case 'm':
         case 'j':
+        case 'l':
         case 'u':
         case 'k':
         case 'i':
@@ -1314,8 +1316,18 @@ bool KotohaTextService::shouldEatKeyDown(ITfContext *context, WPARAM wParam, LPA
     modifiers(&shift, &ctrl, &alt);
     const bool blocked = blockingModifier();
 
-    if (composing && mozcCtrlShortcut(wParam, lParam) != 0) {
-        return true;
+    if (const auto shortcut = mozcCtrlShortcut(wParam, lParam); composing && shortcut) {
+        switch (shortcut) {
+        case 'a':
+        case 'e':
+        case 'd':
+            return !selecting;
+        case 'i':
+        case 'o':
+            return selecting;
+        default:
+            return true;
+        }
     }
     uint8_t ascii = 0;
     if (asciiFromKey(wParam, lParam, &ascii)) {
@@ -1345,12 +1357,6 @@ bool KotohaTextService::shouldEatKeyDown(ITfContext *context, WPARAM wParam, LPA
     }
     if (!blocked && (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP ||
                      wParam == VK_DOWN)) {
-        if (selecting) {
-            return true;
-        }
-        return wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_DOWN;
-    }
-    if (!blocked && shift && (wParam == VK_LEFT || wParam == VK_RIGHT)) {
         return true;
     }
     if (wParam == VK_KANJI) {
@@ -1430,10 +1436,31 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
     };
     auto commitComposition = [this, context]() { return commitSession(context, false); };
 
+    // Live suggestions start at the first or last entry. With no suggestions,
+    // convert first so reverse navigation can wrap from the first candidate.
+    auto cycleCandidate = [&](bool reverse) {
+        FfiString json(reverse ? kotoha_session_prev_candidate(session)
+                               : kotoha_session_tab_complete(session),
+                       &kotoha_string_free);
+        if (!json && !selecting && !hasSessionCandidates_) {
+            json.reset(kotoha_session_convert_fast(session));
+            if (reverse && json) {
+                FfiString previous(kotoha_session_prev_candidate(session), &kotoha_string_free);
+                if (previous) {
+                    json = std::move(previous);
+                }
+            }
+        }
+        const bool updated = finish(std::move(json));
+        if (updated && !selecting && mode_ == "Selecting") {
+            dispatchNeural();
+        }
+        return updated;
+    };
+
     if (const uint32_t ctrl = mozcCtrlShortcut(wParam, lParam); ctrl && composing) {
         switch (ctrl) {
         case 'm':
-        case 'j':
             return commitComposition();
         case 'g':
             return finish(FfiString(kotoha_session_escape(session), &kotoha_string_free));
@@ -1447,22 +1474,9 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
             }
             return updated;
         }
-        case 'n': {
-            FfiString json(selecting ? kotoha_session_next_candidate(session)
-                                     : kotoha_session_convert_fast(session),
-                           &kotoha_string_free);
-            const bool updated = finish(std::move(json));
-            if (updated && !selecting && mode_ == "Selecting") {
-                dispatchNeural();
-            }
-            return updated;
-        }
+        case 'n':
         case 'p':
-            if (selecting) {
-                return finish(FfiString(kotoha_session_prev_candidate(session),
-                                        &kotoha_string_free));
-            }
-            return false;
+            return cycleCandidate(ctrl == 'p');
         case 'f':
         case 'b':
             if (selecting) {
@@ -1498,10 +1512,14 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
                     &kotoha_string_free));
             }
             return false;
+        case 'j':
+        case 'l':
         case 'u':
-        case 'k':
-            return finish(FfiString(kotoha_session_convert_script(session, ctrl == 'k' ? 1 : 0),
+        case 'k': {
+            const uint8_t kind = ctrl == 'l' ? 4 : ctrl == 'k' ? 1 : 0;
+            return finish(FfiString(kotoha_session_convert_script(session, kind),
                                     &kotoha_string_free));
+        }
         default:
             break;
         }
@@ -1574,8 +1592,8 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
         return updated;
     }
 
-    if (wParam == VK_SPACE && shift && selecting && !blocked) {
-        return finish(FfiString(kotoha_session_prev_candidate(session), &kotoha_string_free));
+    if (wParam == VK_SPACE && selecting && !blocked) {
+        return cycleCandidate(shift);
     }
 
     if ((wParam == VK_SPACE || wParam == VK_CONVERT) && composing && !blocked) {
@@ -1587,26 +1605,8 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
         return updated;
     }
 
-    if (composing && !blocked && (wParam == VK_TAB || (wParam == VK_DOWN && !selecting))) {
-        const bool reverse = wParam == VK_TAB && shift;
-        // Live suggestions and converted candidates share the same FFI cycle order.
-        FfiString json(reverse ? kotoha_session_prev_candidate(session)
-                               : kotoha_session_tab_complete(session),
-                       &kotoha_string_free);
-        if (!json && !selecting && !hasSessionCandidates_) {
-            json.reset(kotoha_session_convert_fast(session));
-            if (reverse && json) {
-                FfiString previous(kotoha_session_prev_candidate(session), &kotoha_string_free);
-                if (previous) {
-                    json = std::move(previous);
-                }
-            }
-        }
-        const bool updated = finish(std::move(json));
-        if (updated && !selecting && mode_ == "Selecting") {
-            dispatchNeural();
-        }
-        return updated;
+    if (composing && !blocked && (wParam == VK_TAB || wParam == VK_UP || wParam == VK_DOWN)) {
+        return cycleCandidate(wParam == VK_UP || (wParam == VK_TAB && shift));
     }
 
     if (composing && !blocked && (wParam == VK_NEXT || wParam == VK_PRIOR)) {
@@ -1643,12 +1643,6 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
                                                    : kotoha_session_prev_segment(session),
                                 &kotoha_string_free));
     }
-    if (selecting && !blocked && (wParam == VK_UP || wParam == VK_DOWN)) {
-        return finish(FfiString(wParam == VK_DOWN ? kotoha_session_next_candidate(session)
-                                                  : kotoha_session_prev_candidate(session),
-                                &kotoha_string_free));
-    }
-
     if (composing && !blocked && wParam >= VK_F6 && wParam <= VK_F10) {
         const auto kind = static_cast<uint8_t>(wParam - VK_F6);
         return finish(FfiString(kotoha_session_convert_script(session, kind),

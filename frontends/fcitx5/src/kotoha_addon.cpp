@@ -233,6 +233,7 @@ uint32_t mozcCtrlShortcut(const fcitx::Key &key) {
     case 'g':
     case 'm':
     case 'j':
+    case 'l':
     case 'u':
     case 'k':
     case 'i':
@@ -862,10 +863,31 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         keyEvent.filterAndAccept();
     };
 
+    // Live suggestions start at the first or last entry. With no suggestions,
+    // convert first so reverse navigation can wrap from the first candidate.
+    auto cycleCandidate = [&](bool reverse) {
+        const bool selecting = state->selecting();
+        FfiString json(reverse ? kotoha_session_prev_candidate(session)
+                               : kotoha_session_tab_complete(session),
+                       &kotoha_string_free);
+        if (!json && !selecting && state->lastCandidateCount() == 0) {
+            json.reset(kotoha_session_convert_fast(session));
+            if (reverse && json) {
+                FfiString previous(kotoha_session_prev_candidate(session), &kotoha_string_free);
+                if (previous) {
+                    json = std::move(previous);
+                }
+            }
+        }
+        if (finishView(this, state, keyEvent, ic, std::move(json)) && !selecting &&
+            state->selecting()) {
+            dispatchNeural(ic);
+        }
+    };
+
     if (const uint32_t ctrl = mozcCtrlShortcut(key); ctrl && composing) {
         switch (ctrl) {
         case 'm':
-        case 'j':
             commitComposition();
             return;
         case 'g':
@@ -881,24 +903,10 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             }
             return;
         }
-        case 'n': {
-            FfiString json(state->selecting() ? kotoha_session_next_candidate(session)
-                                              : kotoha_session_convert_fast(session),
-                           &kotoha_string_free);
-            const bool wasSelecting = state->selecting();
-            if (finishView(this, state, keyEvent, ic, std::move(json)) && !wasSelecting &&
-                state->selecting()) {
-                dispatchNeural(ic);
-            }
-            return;
-        }
+        case 'n':
         case 'p':
-            if (state->selecting()) {
-                finishView(this, state, keyEvent, ic,
-                           FfiString(kotoha_session_prev_candidate(session), &kotoha_string_free));
-                return;
-            }
-            break;
+            cycleCandidate(ctrl == 'p');
+            return;
         case 'f':
         case 'b':
             if (state->selecting()) {
@@ -940,12 +948,16 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
                 return;
             }
             break;
+        case 'j':
+        case 'l':
         case 'u':
-        case 'k':
+        case 'k': {
+            const uint8_t kind = ctrl == 'l' ? 4 : ctrl == 'k' ? 1 : 0;
             finishView(this, state, keyEvent, ic,
-                       FfiString(kotoha_session_convert_script(session, ctrl == 'k' ? 1 : 0),
+                       FfiString(kotoha_session_convert_script(session, kind),
                                  &kotoha_string_free));
             return;
+        }
         default:
             break;
         }
@@ -1037,9 +1049,8 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         return;
     }
 
-    if (sym == FcitxKey_space && shift && state->selecting() && !blockingModifier(key)) {
-        finishView(this, state, keyEvent, ic,
-                   FfiString(kotoha_session_prev_candidate(session), &kotoha_string_free));
+    if (sym == FcitxKey_space && state->selecting() && !blockingModifier(key)) {
+        cycleCandidate(shift);
         return;
     }
 
@@ -1056,26 +1067,11 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         return;
     }
 
-    if ((sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab) && composing &&
-        !blockingModifier(key)) {
-        const bool backward = shift || sym == FcitxKey_ISO_Left_Tab;
-        finishView(this, state, keyEvent, ic,
-                   FfiString(backward ? kotoha_session_prev_candidate(session)
-                                      : kotoha_session_tab_complete(session),
-                             &kotoha_string_free));
-        return;
-    }
-
-    if (sym == FcitxKey_Down && composing && !state->selecting() && !blockingModifier(key)) {
-        const bool wasSelecting = state->selecting();
-        FfiString json(state->lastCandidateCount() > 0
-                           ? kotoha_session_select_candidate(session, 0)
-                           : kotoha_session_convert_fast(session),
-                       &kotoha_string_free);
-        if (finishView(this, state, keyEvent, ic, std::move(json)) && !wasSelecting &&
-            state->selecting()) {
-            dispatchNeural(ic);
-        }
+    if (composing && !blockingModifier(key) &&
+        (sym == FcitxKey_Tab || sym == FcitxKey_ISO_Left_Tab ||
+         sym == FcitxKey_Up || sym == FcitxKey_Down)) {
+        cycleCandidate(sym == FcitxKey_Up || sym == FcitxKey_ISO_Left_Tab ||
+                       (sym == FcitxKey_Tab && shift));
         return;
     }
 
@@ -1130,15 +1126,6 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         finishView(this, state, keyEvent, ic, std::move(json));
         return;
     }
-    if (state->selecting() && !blockingModifier(key) &&
-        (sym == FcitxKey_Up || sym == FcitxKey_Down)) {
-        FfiString json(sym == FcitxKey_Down ? kotoha_session_next_candidate(session)
-                                            : kotoha_session_prev_candidate(session),
-                       &kotoha_string_free);
-        finishView(this, state, keyEvent, ic, std::move(json));
-        return;
-    }
-
     if (composing && !blockingModifier(key) && sym >= FcitxKey_F6 && sym <= FcitxKey_F10) {
         const auto kind = static_cast<uint8_t>(static_cast<uint32_t>(sym) -
                                                static_cast<uint32_t>(FcitxKey_F6));
