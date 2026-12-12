@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Frame, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, TextEdit, TextStyle, Ui, Vec2,
+    Frame, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, TextEdit, TextStyle, Ui, Vec2,
     Visuals,
 };
 use kotoha_settings::first_existing_font;
@@ -151,18 +151,12 @@ pub fn install_japanese_font(ctx: &egui::Context) -> Option<PathBuf> {
     Some(path)
 }
 
-fn keyboard_activated(ui: &Ui, response: &egui::Response) -> bool {
-    response.has_focus()
-        && ui.input(|input| input.key_pressed(Key::Space) || input.key_pressed(Key::Enter))
-}
-
 pub fn nav_button(ui: &mut Ui, palette: Palette, label: &str, active: bool) -> egui::Response {
-    let width = 164.0;
-    let (rect, mut response) =
-        ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::CLICK | Sense::FOCUSABLE);
-    if keyboard_activated(ui, &response) {
-        response.mark_changed();
-    }
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+    });
     if ui.is_rect_visible(rect) {
         let fill = if active {
             palette.selected
@@ -217,10 +211,57 @@ pub fn warning_banner(ui: &mut Ui, palette: Palette, text: &str) {
         });
 }
 
-pub fn group_title(ui: &mut Ui, palette: Palette, text: &str) {
-    ui.add_space(10.0);
-    ui.label(RichText::new(text).size(12.0).color(palette.muted).strong());
-    ui.add_space(4.0);
+#[derive(Clone, Copy)]
+pub struct Setting {
+    pub title: &'static str,
+    pub hint: &'static str,
+}
+
+impl Setting {
+    pub fn jump(self, ui: &Ui) {
+        let now = ui.input(|input| input.time);
+        ui.data_mut(|data| {
+            data.insert_temp(egui::Id::new("search_destination"), (self.title, now, true))
+        });
+    }
+
+    fn reveal(self, ui: &Ui, rect: Rect, palette: Palette) {
+        let id = egui::Id::new("search_destination");
+        let Some((title, start, scroll)) =
+            ui.data(|data| data.get_temp::<(&'static str, f64, bool)>(id))
+        else {
+            return;
+        };
+        if self.title != title {
+            return;
+        }
+        if scroll {
+            ui.scroll_to_rect(rect, Some(Align::Center));
+            ui.data_mut(|data| data.insert_temp(id, (title, start, false)));
+        }
+        if ui.input(|i| i.time) - start < 1.5 {
+            ui.painter().rect_stroke(
+                rect,
+                4,
+                Stroke::new(1.0_f32, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(1500));
+        }
+    }
+}
+
+pub fn group_title(ui: &mut Ui, palette: Palette, setting: Setting) {
+    ui.add_space(6.0);
+    let label = ui.label(
+        RichText::new(setting.title)
+            .size(14.0)
+            .color(palette.ink)
+            .strong(),
+    );
+    setting.reveal(ui, label.rect.expand(3.0), palette);
+    ui.add_space(2.0);
 }
 
 pub fn note(ui: &mut Ui, palette: Palette, text: &str) {
@@ -238,154 +279,129 @@ pub fn hairline(ui: &mut Ui, palette: Palette) {
     ui.allocate_space(Vec2::new(1.0, 4.0));
 }
 
-pub fn setting_row(
+fn setting_row(
     ui: &mut Ui,
     palette: Palette,
-    title: &str,
-    description: &str,
+    setting: Setting,
     control_width: f32,
     control: impl FnOnce(&mut Ui),
 ) {
-    ui.add_space(5.0);
-    let row_width = ui.available_width();
-    let label_width = (row_width - control_width - 20.0).max(180.0);
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(label_width, 44.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.label(RichText::new(title).color(palette.ink).size(13.0));
-                ui.label(RichText::new(description).color(palette.muted).size(11.0));
-            },
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let labels = |ui: &mut Ui| {
+        ui.label(RichText::new(setting.title).color(palette.ink));
+        ui.label(RichText::new(setting.hint).color(palette.muted).size(11.5));
+    };
+    let width = ui.available_width();
+    let row = if width < control_width + 200.0 {
+        ui.vertical(|ui| {
+            labels(ui);
             control(ui);
-        });
-    });
-    ui.add_space(5.0);
+        })
+    } else {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(width - control_width - ui.spacing().item_spacing.x, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_min_width(ui.available_width());
+                    labels(ui);
+                },
+            );
+            ui.vertical(control);
+        })
+    };
+    setting.reveal(ui, row.response.rect, palette);
     hairline(ui, palette);
 }
 
-pub fn toggle_row(
-    ui: &mut Ui,
-    palette: Palette,
-    title: &str,
-    description: &str,
-    value: &mut bool,
-) -> bool {
-    let mut changed = false;
-    setting_row(ui, palette, title, description, 40.0, |ui| {
-        changed = toggle(ui, palette, value);
-    });
-    changed
-}
-
-pub fn toggle(ui: &mut Ui, palette: Palette, value: &mut bool) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::CLICK | Sense::FOCUSABLE);
-    let toggled = response.clicked() || keyboard_activated(ui, &response);
-    if toggled {
+pub fn toggle_row(ui: &mut Ui, palette: Palette, setting: Setting, value: &mut bool) -> bool {
+    let width = ui.available_width();
+    let text_width = (width - 64.0).max(1.0);
+    let title = ui.painter().layout(
+        setting.title.to_owned(),
+        FontId::proportional(13.5),
+        palette.ink,
+        text_width,
+    );
+    let hint = ui.painter().layout(
+        setting.hint.to_owned(),
+        FontId::proportional(11.5),
+        palette.muted,
+        text_width,
+    );
+    let height = title.size().y + hint.size().y + 18.0;
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    if response.clicked() {
+        response.request_focus();
         *value = !*value;
+        response.mark_changed();
     }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Checkbox,
+            ui.is_enabled(),
+            *value,
+            setting.title,
+        )
+    });
     if ui.is_rect_visible(rect) {
-        let fill = if *value {
-            palette.accent
-        } else {
-            palette.inset
-        };
-        let stroke = if response.has_focus() || *value {
-            palette.accent
-        } else {
-            palette.hairline
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(11), fill);
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(11),
-            Stroke::new(
-                if response.has_focus() { 1.5_f32 } else { 1.0_f32 },
-                stroke,
-            ),
-            egui::epaint::StrokeKind::Inside,
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect, 4, palette.inset);
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                4,
+                Stroke::new(1.0_f32, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let origin = rect.min + Vec2::new(5.0, 7.0);
+        let hint_pos = origin + Vec2::new(0.0, title.size().y + 4.0);
+        ui.painter().galley(origin, title, palette.ink);
+        ui.painter().galley(hint_pos, hint, palette.muted);
+        let pill = Rect::from_center_size(
+            Pos2::new(rect.right() - 23.0, rect.center().y),
+            Vec2::new(36.0, 20.0),
         );
-        let radius = 8.0;
+        ui.painter().rect_filled(
+            pill,
+            10,
+            if *value {
+                palette.accent
+            } else {
+                palette.scrollbar
+            },
+        );
         let x = if *value {
-            rect.right() - 11.0
+            pill.right() - 10.0
         } else {
-            rect.left() + 11.0
+            pill.left() + 10.0
         };
         ui.painter()
-            .circle_filled(Pos2::new(x, rect.center().y), radius, palette.surface);
+            .circle_filled(Pos2::new(x, pill.center().y), 7.0, palette.surface);
     }
-    if response.hovered() {
-        ui.output_mut(|output| output.cursor_icon = egui::CursorIcon::PointingHand);
-    }
-    toggled
+    setting.reveal(ui, rect, palette);
+    hairline(ui, palette);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .changed()
 }
 
 pub fn segmented_row<T: Copy + PartialEq>(
     ui: &mut Ui,
     palette: Palette,
-    title: &str,
-    description: &str,
+    setting: Setting,
     items: &[(&str, T)],
     value: &mut T,
 ) {
-    let control_width = items
+    let width = items
         .iter()
-        .map(|(label, _)| (label.chars().count() as f32 * 12.0 + 24.0).clamp(52.0, 116.0))
-        .sum::<f32>()
-        + items.len().saturating_sub(1) as f32 * 4.0;
-    setting_row(ui, palette, title, description, control_width, |ui| {
-        ui.horizontal(|ui| {
-            for (index, (label, item)) in items.iter().rev().enumerate() {
-                let width = (label.chars().count() as f32 * 12.0 + 24.0).clamp(52.0, 116.0);
-                let (rect, response) = ui.allocate_exact_size(
-                    Vec2::new(width, 27.0),
-                    Sense::CLICK | Sense::FOCUSABLE,
-                );
-                if response.clicked() || keyboard_activated(ui, &response) {
-                    *value = *item;
-                }
-                let selected = *value == *item;
-                if ui.is_rect_visible(rect) {
-                    let fill = if selected {
-                        palette.selected
-                    } else if response.hovered() {
-                        palette.inset
-                    } else {
-                        palette.surface
-                    };
-                    let border = if selected || response.has_focus() {
-                        palette.accent
-                    } else {
-                        palette.hairline
-                    };
-                    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
-                    ui.painter().rect_stroke(
-                        rect,
-                        CornerRadius::same(4),
-                        Stroke::new(1.0_f32, border),
-                        egui::epaint::StrokeKind::Inside,
-                    );
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        *label,
-                        FontId::proportional(12.0),
-                        if selected {
-                            palette.accent
-                        } else {
-                            palette.ink
-                        },
-                    );
-                }
-                if response.hovered() {
-                    ui.output_mut(|output| output.cursor_icon = egui::CursorIcon::PointingHand);
-                }
-                if index + 1 != items.len() {
-                    ui.add_space(4.0);
-                }
+        .map(|(label, _)| label.chars().count() as f32 * 13.0 + 30.0)
+        .sum();
+    setting_row(ui, palette, setting, width, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (label, item) in items {
+                ui.selectable_value(value, *item, *label);
             }
         });
     });
@@ -394,12 +410,11 @@ pub fn segmented_row<T: Copy + PartialEq>(
 pub fn number_row<Num: egui::emath::Numeric>(
     ui: &mut Ui,
     palette: Palette,
-    title: &str,
-    description: &str,
+    setting: Setting,
     value: &mut Num,
     range: std::ops::RangeInclusive<Num>,
 ) {
-    setting_row(ui, palette, title, description, 86.0, |ui| {
+    setting_row(ui, palette, setting, 86.0, |ui| {
         ui.add(egui::DragValue::new(value).range(range).speed(1.0));
     });
 }
@@ -424,32 +439,21 @@ pub fn path_status(text: &str, configured: Option<&PathBuf>) -> PathStatus {
     }
 }
 
-pub struct PathRowOutcome {
-    pub changed: bool,
-    pub lost_focus: bool,
-}
-
 pub fn path_row(
     ui: &mut Ui,
     palette: Palette,
-    title: &str,
-    description: &str,
+    setting: Setting,
     text: &mut String,
     status: PathStatus,
-) -> PathRowOutcome {
-    let mut outcome = PathRowOutcome {
-        changed: false,
-        lost_focus: false,
-    };
-    setting_row(ui, palette, title, description, 330.0, |ui| {
+) {
+    setting_row(ui, palette, setting, 300.0, |ui| {
         ui.vertical(|ui| {
-            let response = ui.add(
+            ui.add(
                 TextEdit::singleline(text)
+                    .id(egui::Id::new(setting.title))
                     .font(TextStyle::Monospace)
-                    .desired_width(330.0),
+                    .desired_width(ui.available_width().min(300.0)),
             );
-            outcome.changed = response.changed();
-            outcome.lost_focus = response.lost_focus();
             let (label, color) = match status {
                 PathStatus::Present => ("検出済", palette.ok),
                 PathStatus::Missing => ("未検出", palette.warn),
@@ -459,7 +463,6 @@ pub fn path_row(
             ui.label(RichText::new(label).size(10.5).color(color));
         });
     });
-    outcome
 }
 
 pub fn quick_pick_row(
@@ -499,8 +502,10 @@ pub fn metric_row(ui: &mut Ui, palette: Palette, label: &str, value: &str) {
             egui::Label::new(RichText::new(label).size(11.5).color(palette.muted)),
         );
         ui.add(
-            egui::Label::new(RichText::new(if value.is_empty() { "—" } else { value }).color(palette.ink))
-                .wrap(),
+            egui::Label::new(
+                RichText::new(if value.is_empty() { "—" } else { value }).color(palette.ink),
+            )
+            .wrap(),
         );
     });
 }

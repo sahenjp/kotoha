@@ -3,8 +3,8 @@ use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, RichText, Stroke,
-    TextEdit, TextStyle, Ui, Vec2,
+    self, Align, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke, TextEdit,
+    TextStyle, Ui, Vec2,
 };
 use kotoha_config::{CompositionStyle, KotohaConfig, PromptFormatSetting, ThemeMode};
 use kotoha_context::{
@@ -75,6 +75,77 @@ impl Tab {
     }
 }
 
+mod catalog {
+    use super::Tab;
+    use crate::ui::Setting;
+
+    macro_rules! settings {
+        ($($tab:ident, $key:ident, $title:literal, $hint:literal;)*) => {
+            $(pub const $key: Setting = Setting { title: $title, hint: $hint };)*
+            pub const ALL: &[(Tab, Setting)] = &[$((Tab::$tab, $key)),*];
+        }
+    }
+
+    settings! {
+        Input, STYLE, "変換スタイル", "";
+        Input, COMPOSITION_STYLE, "変換表示", "ライブ変換か、Mozc 風ひらがな表示かを選びます。";
+        Input, ROMAJI, "ローマ字と誤字補正", "";
+        Input, ENABLE_TYPO_CORRECTION, "誤字耐性変換", "ローマ字の打ち間違い・濁点や小書きの抜け・隣接キーの入れ替えを補正します。";
+        Input, ROMAJI_NUMERIC_PUNCTUATION, "数字の句読点を保持", "3.14 や 1,000 の . と , を半角数字の一部として保持します。";
+        Input, ROMAJI_WWW_LITERAL, "www を字面どおり入力", "笑いの w 連打をローマ字変換せず、そのまま残します。";
+        Input, ROMAJI_MB_MP_N, "mb/mp を ん として変換", "namba や sempai の m を b/p の前で ん に変換します。";
+        Input, AUTO_ENGLISH_MIX, "英単語混じり入力", "VSCode のような英語・コード片を自動判定して保持します。";
+        Input, EDIT, "編集操作", "";
+        Input, HIRAGANA_BACKSPACE, "ひらがな単位で削除", "Backspace をローマ字 1 文字ではなく、かな 1 文字単位で扱います。";
+        Input, SHIFT_SPACE_FULLWIDTH, "Shift+Space で全角スペース", "入力中でないとき Shift+Space を全角スペースにします。";
+        Prediction, PREDICTIONS, "予測・Tab 補完", "";
+        Prediction, ENABLE_PREDICTIONS, "入力予測", "読みの途中で前方一致する語句・定型表現を予測候補として表示します。";
+        Prediction, ENABLE_EMBEDDING_PREDICTION, "内蔵 Embedding 次単語推測", "ローカルの内蔵 Embedding により、入力文脈に合う次単語を推測します。";
+        Prediction, ENABLE_TAB_COMPLETION, "Tab キーで予測補完を確定", "予測候補が表示されているときに Tab キーで補完を確定します。";
+        Prediction, CANDIDATES, "文節・候補表示", "";
+        Prediction, ENABLE_DATETIME_CANDIDATES, "日付・時刻候補", "きょう、いま、ことしなどにローカルな日付表記を追加します。";
+        Prediction, ENABLE_KOTOTOK_SEGMENTATION, "kototok 文節推定", "統計的な文節境界を辞書の品詞規則に併用します。";
+        Prediction, MAX_CANDIDATES, "候補数", "候補窓に並べる最大件数です（3〜18）。";
+        AutoCommit, TIMING, "確定タイミング", "";
+        AutoCommit, AUTO_COMMIT_ON_CANDIDATE_PICK, "候補選択で確定", "最後の文節で候補を選んだとき、そのまま確定します。";
+        AutoCommit, AUTO_COMMIT_ON_SENTENCE_END, "文末の次の入力で確定", "。！？ の後に次の本文キーを打ったとき、前の文を確定します。";
+        AutoCommit, AUTO_COMMIT_ON_FOCUS_OUT, "フォーカス移動で確定", "入力欄や IME のフォーカスが外れたとき、未確定文字列を確定します。";
+        Neural, LOCAL_MODEL, "ローカル AI 変換 (GGUF)", "";
+        Neural, ENABLE_NEURAL, "AI 変換を使う", "ローカル GGUF モデルで候補を検証します。モデル設定は IME 再起動後に反映されます。";
+        Neural, MODEL_TEXT, "モデル", "GGUF チェックポイントのパスです。";
+        Neural, PROMPT_FORMAT, "プロンプト形式", "モデルに渡すプロンプトの方言です。自動はファイル名から判定します。";
+        Neural, NGL, "GPU レイヤ数", "0 は CPU のみ、99 は可能な範囲で GPU に載せます。";
+        Neural, THREADS, "スレッド数", "llama.cpp の CPU スレッド数です。";
+        Neural, NEURAL_MAX_CONTEXT_CHARS, "周辺テキスト上限", "AI に渡す周辺テキストの文字数です。0 で無効、最大 128（保存直後に反映）。";
+        Neural, ALIASES, "AI モデル名エイリアス", "";
+        Neural, ENABLE_AI_MODEL_ALIASES, "モデルエイリアス変換", "sol / opus / hydrogen などの読みを最新の正式モデル名へ変換します。";
+        Neural, AUTO_FETCH_AI_MODELS, "24時間ごとに最新モデル名を自動取得", "OpenRouter 公開カタログから新しいモデル名をバックグラウンドで定期取得します。";
+        Neural, MODELS, "最新モデル一覧", "OpenRouter 取得 エイリアス 更新";
+        UserDict, ADD_WORD, "単語を追加", "読み 単語 品詞 コメント";
+        UserDict, ENTRIES, "登録済みエントリ", "Mozc TSV インポート エクスポート";
+        UserDict, DICT_FILES, "辞書ファイルの場所", "";
+        UserDict, USER_DICT_TEXT, "ユーザー辞書ファイル", "空なら設定ファイルと同じフォルダの user_dict.json を使用します。";
+        UserDict, DICT_TEXT, "システム辞書 (.kdict)", "コンパイル済み .kdict のパスです。空なら標準場所を探します。";
+        History, PRIVACY, "自動学習とプライバシー", "";
+        History, ENABLE_HISTORY, "変換履歴を参照・記録する", "確定した語をローカル履歴に記録し、以後の変換で優先します。";
+        History, ENABLE_AUTO_LEARNING, "確定語句を自動学習する", "変換確定や修正操作から新しい読み・表記の組を自動学習します。";
+        History, HISTORY_TEXT, "履歴データベース", "空なら標準場所、:memory: なら RAM のみに保持します。";
+        History, ENABLE_CLIPBOARD_RAG, "クリップボード語彙", "明示的に有効化した場合だけ、RAM 内で最近のクリップボード語彙を参照します。";
+        History, LEARNED, "学習済み履歴エントリ", "履歴 削除 消去";
+        SpecialDict, TOOLS, "便利変換", "";
+        SpecialDict, ENABLE_CONVENIENCE_CONVERSIONS, "便利変換を有効にする", "「なう」→ なう(2026/12/11 20:58:36)、日時、UUID、「=12*34」電卓を有効にします。";
+        SpecialDict, SPECIAL, "ネタ・専門辞書", "";
+        SpecialDict, ENABLE_SEIYUU_ALIASES, "声優愛称辞書", "声優の愛称・あだ名から本名へ変換します（例: どやこんが → 水瀬いのり、あやねる → 佐倉綾音）。";
+        SpecialDict, ENABLE_SLANG_CONVERSIONS, "スラング・コピペ変換", "「弱者男性」⇔「ふにゃおす」の双方向変換や「るいずこぴぺ」（ルイズコピペ内蔵）を有効にします。";
+        SpecialDict, ENABLE_OTAKU_CORRECTION, "オタク文章の自動補正", "wktk → わくわく、kwsk → 詳しく 等、ネットスラングを含む文章の読みやすい候補を提案します。";
+        SpecialDict, EXAMPLES, "変換例", "";
+        Sandbox, APPEARANCE, "外観", "";
+        Sandbox, UI_THEME, "テーマ", "設定画面の配色です。変更はすぐこの画面に反映されます。";
+        Sandbox, OUTPUT, "変換結果", "候補一覧 出力 文節";
+        Sandbox, TEST, "試打テスト", "候補一覧 再計測 ローマ字 入力 変換出力";
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct SandboxKey {
     input: String,
@@ -92,6 +163,9 @@ pub struct SettingsApp {
     config_existed: bool,
     load_error: Option<String>,
     overwrite_armed: bool,
+    undo: Option<KotohaConfig>,
+    confirm_reset: bool,
+    search: String,
     tab: Tab,
     status: String,
     status_is_error: bool,
@@ -103,7 +177,6 @@ pub struct SettingsApp {
     history_text: String,
     models: Vec<PathBuf>,
     dicts: Vec<PathBuf>,
-    font_path: Option<PathBuf>,
 
     // Context engine shared across UserDict, History, Model Aliases, and Sandbox.
     context: ContextManager,
@@ -150,7 +223,7 @@ pub struct SettingsApp {
 
 impl SettingsApp {
     pub fn new(cc: &eframe::CreationContext<'_>, explicit_config: Option<PathBuf>) -> Self {
-        let font_path = install_japanese_font(&cc.egui_ctx);
+        let _ = install_japanese_font(&cc.egui_ctx);
         let (config, resolved, existed, load_error) = try_load_config(explicit_config.as_deref());
         let config_path = resolved.unwrap_or_else(|| PathBuf::from("config.json"));
 
@@ -180,12 +253,15 @@ impl SettingsApp {
             config_existed: existed,
             load_error,
             overwrite_armed: false,
+            undo: None,
+            confirm_reset: false,
+            search: String::new(),
             tab: Tab::Input,
             status: String::new(),
             status_is_error: false,
             models: discovered_models(),
             dicts: discovered_dicts(),
-            font_path,
+
             context,
             loaded_history_path,
             history_file_exists,
@@ -262,8 +338,11 @@ impl SettingsApp {
             Ok(()) => {
                 self.config_existed = true;
                 self.overwrite_armed = false;
+                if self.dirty() {
+                    self.undo = Some(self.saved_config.clone());
+                }
                 self.saved_config = self.config.clone();
-                self.set_status(format!("保存しました: {}", self.config_path.display()), false);
+                self.set_status("", false);
             }
             Err(error) => {
                 self.set_status(format!("保存に失敗しました: {error}"), true);
@@ -275,6 +354,7 @@ impl SettingsApp {
         match KotohaConfig::try_load_from_path(&self.config_path) {
             Ok(Some(config)) => {
                 self.config = config;
+                self.undo = None;
                 self.saved_config = self.config.clone();
                 self.sync_path_text();
                 self.config_existed = true;
@@ -287,6 +367,7 @@ impl SettingsApp {
                 self.set_status("設定を再読み込みしました", false);
             }
             Ok(None) => {
+                self.undo = None;
                 self.config = KotohaConfig::load_from_path(&self.config_path);
                 self.saved_config = self.config.clone();
                 self.sync_path_text();
@@ -307,16 +388,42 @@ impl SettingsApp {
         }
     }
 
-    fn reset_defaults(&mut self) {
-        self.config = KotohaConfig::default();
+    fn restore_config(&mut self, config: KotohaConfig) {
+        self.config = config;
         self.sync_path_text();
-        self.load_error = None;
-        self.overwrite_armed = true;
         self.reload_user_dict();
         self.reopen_history_context();
         self.reconfigure_model_aliases();
         self.sandbox_cache = None;
-        self.set_status("既定値に戻しました（保存すると反映されます）", false);
+    }
+
+    fn commit_paths(&mut self, ctx: &egui::Context) {
+        let current_tab = self.tab;
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        let editing = |setting: crate::ui::Setting, tab| {
+            !closing
+                && current_tab == tab
+                && ctx.memory(|m| m.has_focus(egui::Id::new(setting.title)))
+        };
+        if !editing(catalog::MODEL_TEXT, Tab::Neural) {
+            sync_optional_path(&self.model_text, &mut self.config.model_path);
+        }
+        if !editing(catalog::DICT_TEXT, Tab::UserDict) {
+            sync_optional_path(&self.dict_text, &mut self.config.dict_path);
+        }
+        if !editing(catalog::USER_DICT_TEXT, Tab::UserDict)
+            && sync_optional_path(&self.user_dict_text, &mut self.config.user_dict_path)
+        {
+            self.reload_user_dict();
+        }
+        if !editing(catalog::HISTORY_TEXT, Tab::History) {
+            let path = self.history_text.trim();
+            let path = (!path.is_empty()).then_some(path);
+            if self.config.history_db_path.as_deref() != path {
+                self.config.history_db_path = path.map(str::to_owned);
+                self.reopen_history_context();
+            }
+        }
     }
 
     fn sync_path_text(&mut self) {
@@ -387,7 +494,11 @@ impl SettingsApp {
             self.history_total_count = 0;
             return;
         }
-        match self.context.history().list_entries(&self.history_search, 100) {
+        match self
+            .context
+            .history()
+            .list_entries(&self.history_search, 100)
+        {
             Ok(entries) => {
                 self.history_entries = entries;
                 self.history_total_count = self.context.history().entry_count().unwrap_or(0);
@@ -480,110 +591,130 @@ impl SettingsApp {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, palette: Palette) {
-        ui.add_space(18.0);
+        ui.add_space(12.0);
         ui.label(
-            RichText::new("こと葉")
-                .font(FontId::proportional(21.0))
-                .color(palette.ink)
-                .strong(),
+            RichText::new("こと葉 設定")
+                .size(20.0)
+                .strong()
+                .color(palette.ink),
         );
-        ui.label(RichText::new("IME 設定").color(palette.muted).size(11.5));
-        ui.add_space(16.0);
-        for (index, tab) in Tab::ALL.iter().copied().enumerate() {
-            let response = nav_button(ui, palette, tab.label(), self.tab == tab);
-            if response.clicked() || response.changed() {
-                self.tab = tab;
-            }
-            if index + 1 < Tab::ALL.len() {
-                ui.add_space(2.0);
-            }
-        }
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add_space(12.0);
-            let font = self
-                .font_path
-                .as_ref()
-                .and_then(|path| path.file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "system font".to_owned());
-            ui.label(RichText::new(font).size(10.5).color(palette.muted));
-            ui.label(
-                RichText::new("Ctrl+1〜8 で切替")
-                    .size(10.0)
-                    .color(palette.muted),
-            );
-        });
+        ui.add_space(4.0);
+        let search = ui.add(
+            TextEdit::singleline(&mut self.search)
+                .id(egui::Id::new("settings_search"))
+                .hint_text("設定を検索  Ctrl+F")
+                .desired_width(ui.available_width()),
+        );
+        let enter = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt("navigation")
+            .show(ui, |ui| {
+                if self.search.trim().is_empty() {
+                    for (index, tab) in Tab::ALL.into_iter().enumerate() {
+                        if nav_button(ui, palette, tab.label(), self.tab == tab)
+                            .on_hover_text(format!("Ctrl+{}", index + 1))
+                            .clicked()
+                        {
+                            self.tab = tab;
+                        }
+                    }
+                } else {
+                    let query = self.search.trim().to_lowercase();
+                    let mut last_tab = None;
+                    for &(tab, setting) in catalog::ALL {
+                        if ![tab.label(), setting.title, setting.hint]
+                            .iter()
+                            .any(|s| s.to_lowercase().contains(&query))
+                        {
+                            continue;
+                        }
+                        let first = last_tab.is_none();
+                        if last_tab != Some(tab) {
+                            ui.label(RichText::new(tab.label()).size(11.0).color(palette.muted));
+                            last_tab = Some(tab);
+                        }
+                        if ui
+                            .add(egui::Button::new(setting.title).wrap().frame(false))
+                            .clicked()
+                            || (enter && first)
+                        {
+                            self.tab = tab;
+                            self.search.clear();
+                            setting.jump(ui);
+                            break;
+                        }
+                    }
+                    if last_tab.is_none() {
+                        note(ui, palette, "一致する設定はありません");
+                    }
+                }
+            });
     }
 
     fn action_bar(&mut self, ui: &mut Ui, palette: Palette) {
         ui.horizontal(|ui| {
+            let can_undo = self.dirty() || self.undo.is_some();
+            if ui
+                .add_enabled(can_undo, egui::Button::new("元に戻す"))
+                .clicked()
+            {
+                let previous = if self.dirty() {
+                    &self.saved_config
+                } else {
+                    self.undo.as_ref().unwrap()
+                };
+                self.restore_config(previous.clone());
+                self.set_status("", false);
+                if self.dirty() && self.load_error.is_none() {
+                    self.save();
+                    if !self.dirty() {
+                        self.undo = None;
+                    }
+                }
+            }
             if ui.button("既定値に戻す").clicked() {
-                self.reset_defaults();
+                self.confirm_reset = true;
             }
             if ui.button("再読み込み").clicked() {
                 self.reload();
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let save = ui.add_enabled(
-                    save_enabled(
-                        self.dirty(),
-                        self.load_error.as_deref(),
-                        self.overwrite_armed,
-                    ),
-                    egui::Button::new("保存 (Ctrl+S)"),
-                );
-                if save.clicked() {
-                    self.save();
-                }
-                let state = if self.dirty() {
-                    "未保存の変更"
+            if save_enabled(
+                self.dirty(),
+                self.load_error.as_deref(),
+                self.overwrite_armed,
+            ) && ui.button("保存を再試行").clicked()
+            {
+                self.save();
+            }
+            let (state, color) =
+                if self.load_error.is_some() || self.dirty() || self.overwrite_armed {
+                    ("未保存", palette.warn)
+                } else if self.config_existed {
+                    ("保存済み", palette.ok)
                 } else {
-                    "保存済み"
+                    ("既定値を使用中", palette.muted)
                 };
-                let color = if self.dirty() {
+            ui.label(RichText::new(state).size(12.0).color(color))
+                .on_hover_text(self.config_path.display().to_string());
+            if !self.status.is_empty() {
+                let color = if self.status_is_error {
                     palette.warn
                 } else {
-                    palette.ok
+                    palette.muted
                 };
-                ui.label(RichText::new(state).color(color));
-                if !self.config_existed && self.load_error.is_none() {
-                    ui.label(
-                        RichText::new("設定ファイル未作成")
-                            .color(palette.muted)
-                            .size(11.5),
-                    );
-                }
-                if !self.status.is_empty() {
-                    let color = if self.status_is_error {
-                        palette.warn
-                    } else {
-                        palette.muted
-                    };
-                    ui.label(RichText::new(&self.status).color(color).size(11.5));
-                }
-            });
+                ui.add(
+                    egui::Label::new(RichText::new(&self.status).color(color).size(11.5))
+                        .truncate(),
+                )
+                .on_hover_text(&self.status);
+            }
         });
     }
 
     fn central(&mut self, ui: &mut Ui, palette: Palette) {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(self.tab.label())
-                    .font(FontId::proportional(19.0))
-                    .color(palette.ink)
-                    .strong(),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(self.config_path.display().to_string())
-                        .monospace()
-                        .size(10.5)
-                        .color(palette.muted),
-                );
-            });
-        });
-        ui.add_space(8.0);
+        ui.heading(self.tab.label());
+        hairline(ui, palette);
         if let Some(error) = self.load_error.clone() {
             warning_banner(
                 ui,
@@ -594,31 +725,55 @@ impl SettingsApp {
             );
             ui.add_space(8.0);
         }
-        egui::ScrollArea::vertical()
-            .id_salt(("central_scroll", self.tab as usize))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(760.0));
-                match self.tab {
-                    Tab::Input => self.input_tab(ui, palette),
-                    Tab::Prediction => self.prediction_tab(ui, palette),
-                    Tab::AutoCommit => self.auto_commit_tab(ui, palette),
-                    Tab::Neural => self.neural_tab(ui, palette),
-                    Tab::UserDict => self.user_dict_tab(ui, palette),
-                    Tab::History => self.history_tab(ui, palette),
-                    Tab::SpecialDict => self.special_dict_tab(ui, palette),
-                    Tab::Sandbox => self.sandbox_tab(ui, palette),
-                }
-            });
+        type Section = fn(&mut SettingsApp, &mut Ui, Palette);
+        let (first, second): (Section, Option<Section>) = match self.tab {
+            Tab::Input => (Self::input_tab, Some(Self::editing)),
+            Tab::Prediction => (Self::prediction_tab, Some(Self::candidate_settings)),
+            Tab::AutoCommit => (Self::auto_commit_tab, None),
+            Tab::Neural => (Self::neural_tab, Some(Self::model_aliases)),
+            Tab::UserDict => (Self::user_dict_tab, Some(Self::dictionary_entries)),
+            Tab::History => (Self::history_tab, Some(Self::history_list)),
+            Tab::SpecialDict => (Self::special_dict_tab, Some(Self::conversion_examples)),
+            Tab::Sandbox => (Self::sandbox_tab, Some(Self::sandbox_output)),
+        };
+        let pane = |app: &mut Self, ui: &mut Ui, side: usize, sections: &[Section]| {
+            egui::ScrollArea::vertical()
+                .id_salt((app.tab as usize, side))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width().min(800.0));
+                    for draw in sections {
+                        draw(app, ui, palette);
+                    }
+                });
+        };
+        if let Some(second) = second {
+            if ui.ctx().screen_rect().width() >= 1040.0 {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.columns(2, |cols| {
+                    if self.tab == Tab::UserDict {
+                        pane(self, &mut cols[0], 0, &[first, Self::dictionary_paths]);
+                    } else {
+                        pane(self, &mut cols[0], 0, &[first]);
+                    }
+                    pane(self, &mut cols[1], 1, &[second]);
+                });
+            } else if self.tab == Tab::UserDict {
+                pane(self, ui, 0, &[first, second, Self::dictionary_paths]);
+            } else {
+                pane(self, ui, 0, &[first, second]);
+            }
+        } else {
+            pane(self, ui, 0, &[first]);
+        }
     }
 
     fn input_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        group_title(ui, palette, "変換スタイル");
+        group_title(ui, palette, catalog::STYLE);
         segmented_row(
             ui,
             palette,
-            "変換表示",
-            "ライブ変換か、Mozc 風ひらがな表示かを選びます。",
+            catalog::COMPOSITION_STYLE,
             &[
                 ("ライブ", CompositionStyle::Live),
                 ("Mozc", CompositionStyle::Mozc),
@@ -626,153 +781,138 @@ impl SettingsApp {
             &mut self.config.composition_style,
         );
 
-        group_title(ui, palette, "ローマ字と誤字補正");
+        group_title(ui, palette, catalog::ROMAJI);
         toggle_row(
             ui,
             palette,
-            "誤字耐性変換",
-            "ローマ字の打ち間違い・濁点や小書きの抜け・隣接キーの入れ替えを補正します。",
+            catalog::ENABLE_TYPO_CORRECTION,
             &mut self.config.enable_typo_correction,
         );
         toggle_row(
             ui,
             palette,
-            "数字の句読点を保持",
-            "3.14 や 1,000 の . と , を半角数字の一部として保持します。",
+            catalog::ROMAJI_NUMERIC_PUNCTUATION,
             &mut self.config.romaji_numeric_punctuation,
         );
         toggle_row(
             ui,
             palette,
-            "www を字面どおり入力",
-            "笑いの w 連打をローマ字変換せず、そのまま残します。",
+            catalog::ROMAJI_WWW_LITERAL,
             &mut self.config.romaji_www_literal,
         );
         toggle_row(
             ui,
             palette,
-            "mb/mp を ん として変換",
-            "namba や sempai の m を b/p の前で ん に変換します。",
+            catalog::ROMAJI_MB_MP_N,
             &mut self.config.romaji_mb_mp_n,
         );
         toggle_row(
             ui,
             palette,
-            "英単語混じり入力",
-            "VSCode のような英語・コード片を自動判定して保持します。",
+            catalog::AUTO_ENGLISH_MIX,
             &mut self.config.auto_english_mix,
         );
+    }
 
-        group_title(ui, palette, "編集操作");
+    fn editing(&mut self, ui: &mut Ui, palette: Palette) {
+        group_title(ui, palette, catalog::EDIT);
         toggle_row(
             ui,
             palette,
-            "ひらがな単位で削除",
-            "Backspace をローマ字 1 文字ではなく、かな 1 文字単位で扱います。",
+            catalog::HIRAGANA_BACKSPACE,
             &mut self.config.hiragana_backspace,
         );
         toggle_row(
             ui,
             palette,
-            "Shift+Space で全角スペース",
-            "入力中でないとき Shift+Space を全角スペースにします。",
+            catalog::SHIFT_SPACE_FULLWIDTH,
             &mut self.config.shift_space_fullwidth,
         );
     }
 
     fn prediction_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        group_title(ui, palette, "予測・Tab 補完");
+        group_title(ui, palette, catalog::PREDICTIONS);
         toggle_row(
             ui,
             palette,
-            "入力予測",
-            "読みの途中で前方一致する語句・定型表現を予測候補として表示します。",
+            catalog::ENABLE_PREDICTIONS,
             &mut self.config.enable_predictions,
         );
         toggle_row(
             ui,
             palette,
-            "内蔵 Embedding 次単語推測",
-            "ローカルの内蔵 Embedding により、入力文脈に合う次単語を推測します。",
+            catalog::ENABLE_EMBEDDING_PREDICTION,
             &mut self.config.enable_embedding_prediction,
         );
         toggle_row(
             ui,
             palette,
-            "Tab キーで予測補完を確定",
-            "予測候補が表示されているときに Tab キーで補完を確定します。",
+            catalog::ENABLE_TAB_COMPLETION,
             &mut self.config.enable_tab_completion,
         );
+    }
 
-        group_title(ui, palette, "文節・候補表示");
+    fn candidate_settings(&mut self, ui: &mut Ui, palette: Palette) {
+        group_title(ui, palette, catalog::CANDIDATES);
         toggle_row(
             ui,
             palette,
-            "日付・時刻候補",
-            "きょう、いま、ことしなどにローカルな日付表記を追加します。",
+            catalog::ENABLE_DATETIME_CANDIDATES,
             &mut self.config.enable_datetime_candidates,
         );
         toggle_row(
             ui,
             palette,
-            "kototok 文節推定",
-            "統計的な文節境界を辞書の品詞規則に併用します。",
+            catalog::ENABLE_KOTOTOK_SEGMENTATION,
             &mut self.config.enable_kototok_segmentation,
         );
         number_row(
             ui,
             palette,
-            "候補数",
-            "候補窓に並べる最大件数です（3〜18）。",
+            catalog::MAX_CANDIDATES,
             &mut self.config.max_candidates,
             3..=18,
         );
     }
 
     fn auto_commit_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        group_title(ui, palette, "確定タイミング");
+        group_title(ui, palette, catalog::TIMING);
         toggle_row(
             ui,
             palette,
-            "候補選択で確定",
-            "最後の文節で候補を選んだとき、そのまま確定します。",
+            catalog::AUTO_COMMIT_ON_CANDIDATE_PICK,
             &mut self.config.auto_commit_on_candidate_pick,
         );
         toggle_row(
             ui,
             palette,
-            "文末の次の入力で確定",
-            "。！？ の後に次の本文キーを打ったとき、前の文を確定します。",
+            catalog::AUTO_COMMIT_ON_SENTENCE_END,
             &mut self.config.auto_commit_on_sentence_end,
         );
         toggle_row(
             ui,
             palette,
-            "フォーカス移動で確定",
-            "入力欄や IME のフォーカスが外れたとき、未確定文字列を確定します。",
+            catalog::AUTO_COMMIT_ON_FOCUS_OUT,
             &mut self.config.auto_commit_on_focus_out,
         );
     }
 
     fn neural_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        group_title(ui, palette, "ローカル AI 変換 (GGUF)");
+        group_title(ui, palette, catalog::LOCAL_MODEL);
         toggle_row(
             ui,
             palette,
-            "AI 変換を使う",
-            "ローカル GGUF モデルで候補を検証します。モデル設定は IME 再起動後に反映されます。",
+            catalog::ENABLE_NEURAL,
             &mut self.config.enable_neural,
         );
         let model_status = path_status(&self.model_text, self.config.model_path.as_ref());
         path_row(
             ui,
             palette,
-            "モデル",
-            "GGUF チェックポイントのパスです。",
+            catalog::MODEL_TEXT,
             &mut self.model_text,
             model_status,
         );
-        sync_optional_path(&self.model_text, &mut self.config.model_path);
         quick_pick_row(
             ui,
             palette,
@@ -781,13 +921,11 @@ impl SettingsApp {
             5,
             &mut self.model_text,
         );
-        sync_optional_path(&self.model_text, &mut self.config.model_path);
 
         segmented_row(
             ui,
             palette,
-            "プロンプト形式",
-            "モデルに渡すプロンプトの方言です。自動はファイル名から判定します。",
+            catalog::PROMPT_FORMAT,
             &[
                 ("自動", PromptFormatSetting::Auto),
                 ("Kotoha-Zenz", PromptFormatSetting::KotohaZenz),
@@ -796,27 +934,18 @@ impl SettingsApp {
             ],
             &mut self.config.prompt_format,
         );
+        number_row(ui, palette, catalog::NGL, &mut self.config.ngl, 0..=99);
         number_row(
             ui,
             palette,
-            "GPU レイヤ数",
-            "0 は CPU のみ、99 は可能な範囲で GPU に載せます。",
-            &mut self.config.ngl,
-            0..=99,
-        );
-        number_row(
-            ui,
-            palette,
-            "スレッド数",
-            "llama.cpp の CPU スレッド数です。",
+            catalog::THREADS,
             &mut self.config.threads,
             1..=32,
         );
         number_row(
             ui,
             palette,
-            "周辺テキスト上限",
-            "AI に渡す周辺テキストの文字数です。0 で無効、最大 128（保存直後に反映）。",
+            catalog::NEURAL_MAX_CONTEXT_CHARS,
             &mut self.config.neural_max_context_chars,
             0..=128,
         );
@@ -827,12 +956,14 @@ impl SettingsApp {
         );
 
         ui.add_space(6.0);
-        group_title(ui, palette, "AI モデル名エイリアス");
+    }
+
+    fn model_aliases(&mut self, ui: &mut Ui, palette: Palette) {
+        group_title(ui, palette, catalog::ALIASES);
         if toggle_row(
             ui,
             palette,
-            "モデルエイリアス変換",
-            "sol / opus / hydrogen などの読みを最新の正式モデル名へ変換します。",
+            catalog::ENABLE_AI_MODEL_ALIASES,
             &mut self.config.enable_ai_model_aliases,
         ) {
             self.reconfigure_model_aliases();
@@ -840,8 +971,7 @@ impl SettingsApp {
         if toggle_row(
             ui,
             palette,
-            "24時間ごとに最新モデル名を自動取得",
-            "OpenRouter 公開カタログから新しいモデル名をバックグラウンドで定期取得します。",
+            catalog::AUTO_FETCH_AI_MODELS,
             &mut self.config.auto_fetch_ai_models,
         ) {
             self.reconfigure_model_aliases();
@@ -854,7 +984,7 @@ impl SettingsApp {
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.vertical(|ui| {
                     let busy = self.model_refresh_rx.is_some();
                     let label = if busy {
                         "取得中…"
@@ -889,44 +1019,45 @@ impl SettingsApp {
                     } else {
                         palette.ok
                     };
-                    ui.label(RichText::new(&self.model_refresh_status).size(11.5).color(color));
+                    ui.label(
+                        RichText::new(&self.model_refresh_status)
+                            .size(11.5)
+                            .color(color),
+                    );
                 }
             });
 
         ui.add_space(8.0);
-        ui.label(
-            RichText::new("現在解決されているモデルエイリアス")
-                .size(11.5)
-                .color(palette.muted),
-        );
-        ui.add_space(4.0);
-        Frame::default()
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0_f32, palette.hairline))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                model_alias_row(ui, palette, "読み / エイリアス", "第一候補", "その他の候補", true);
-                hairline(ui, palette);
-                for (alias, kana_hint) in MODEL_ALIAS_FAMILIES {
-                    let candidates = self.model_registry.lookup_candidates(alias);
-                    let primary = candidates
-                        .first()
+        group_title(ui, palette, catalog::MODELS);
+        result_list(ui, palette, |ui| {
+            model_alias_row(
+                ui,
+                palette,
+                "読み / エイリアス",
+                "第一候補",
+                "その他の候補",
+                true,
+            );
+            hairline(ui, palette);
+            for (alias, kana_hint) in MODEL_ALIAS_FAMILIES {
+                let candidates = self.model_registry.lookup_candidates(alias);
+                let primary = candidates
+                    .first()
+                    .map(|entry| entry.surface.as_str())
+                    .unwrap_or("—");
+                let others = if candidates.len() > 1 {
+                    candidates[1..]
+                        .iter()
                         .map(|entry| entry.surface.as_str())
-                        .unwrap_or("—");
-                    let others = if candidates.len() > 1 {
-                        candidates[1..]
-                            .iter()
-                            .map(|entry| entry.surface.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" / ")
-                    } else {
-                        "—".to_owned()
-                    };
-                    let key_label = format!("{alias} ({kana_hint})");
-                    model_alias_row(ui, palette, &key_label, primary, &others, false);
-                }
-            });
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                } else {
+                    "—".to_owned()
+                };
+                let key_label = format!("{alias} ({kana_hint})");
+                model_alias_row(ui, palette, &key_label, primary, &others, false);
+            }
+        });
     }
 
     fn user_dict_tab(&mut self, ui: &mut Ui, palette: Palette) {
@@ -939,42 +1070,41 @@ impl SettingsApp {
             ui.add_space(6.0);
         }
 
-        group_title(ui, palette, "単語を追加");
+        group_title(ui, palette, catalog::ADD_WORD);
         Frame::default()
             .fill(palette.inset)
             .stroke(Stroke::new(1.0_f32, palette.hairline))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
+                let reading_id = egui::Id::new("add_reading");
+                let enter = ui.input(|i| i.key_pressed(Key::Enter));
                 let mut submit = false;
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("読み").size(11.0).color(palette.muted));
-                        let r = ui.add(
-                            TextEdit::singleline(&mut self.new_dict_reading)
-                                .hint_text("例: かなで")
-                                .desired_width(130.0),
-                        );
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            submit = true;
+                let field_width = (ui.available_width() - 78.0).max(100.0);
+                egui::Grid::new("add_word_form")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (label, text, hint) in [
+                            ("読み", &mut self.new_dict_reading, "例  かなで"),
+                            ("単語", &mut self.new_dict_surface, "例  奏"),
+                        ] {
+                            ui.label(label);
+                            let response = ui.add(
+                                TextEdit::singleline(text)
+                                    .id(if label == "読み" {
+                                        reading_id
+                                    } else {
+                                        egui::Id::new("add_surface")
+                                    })
+                                    .hint_text(hint)
+                                    .desired_width(field_width),
+                            );
+                            submit |= enter && response.lost_focus();
+                            ui.end_row();
                         }
-                    });
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("単語").size(11.0).color(palette.muted));
-                        let r = ui.add(
-                            TextEdit::singleline(&mut self.new_dict_surface)
-                                .hint_text("例: 奏")
-                                .desired_width(155.0),
-                        );
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            submit = true;
-                        }
-                    });
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("品詞").size(11.0).color(palette.muted));
+                        ui.label("品詞");
                         egui::ComboBox::from_id_salt("user_dict_pos_combo")
                             .selected_text(&self.new_dict_pos)
-                            .width(104.0)
                             .show_ui(ui, |ui| {
                                 for pos in POS_CHOICES {
                                     ui.selectable_value(
@@ -984,55 +1114,73 @@ impl SettingsApp {
                                     );
                                 }
                             });
-                    });
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("コメント").size(11.0).color(palette.muted));
-                        let r = ui.add(
+                        ui.end_row();
+                        ui.label("コメント");
+                        let response = ui.add(
                             TextEdit::singleline(&mut self.new_dict_comment)
                                 .hint_text("任意")
-                                .desired_width(140.0),
+                                .desired_width(field_width),
                         );
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            submit = true;
-                        }
+                        submit |= enter && response.lost_focus();
+                        ui.end_row();
                     });
-                    ui.vertical(|ui| {
-                        ui.add_space(16.0);
-                        let can_add = !self.new_dict_reading.trim().is_empty()
-                            && !self.new_dict_surface.trim().is_empty();
-                        if ui
-                            .add_enabled(can_add, egui::Button::new("追加"))
-                            .clicked()
-                        {
-                            submit = true;
-                        }
-                    });
-                });
-
-                if submit
-                    && !self.new_dict_reading.trim().is_empty()
-                    && !self.new_dict_surface.trim().is_empty()
-                {
+                let valid = !self.new_dict_reading.trim().is_empty()
+                    && !self.new_dict_surface.trim().is_empty();
+                submit |= ui.add_enabled(valid, egui::Button::new("追加")).clicked();
+                if submit && valid {
                     let entry = UserDictEntry {
                         reading: self.new_dict_reading.trim().to_owned(),
                         surface: self.new_dict_surface.trim().to_owned(),
                         pos: self.new_dict_pos.clone(),
                         comment: self.new_dict_comment.trim().to_owned(),
                     };
-                    if self.user_dict.add_or_update(entry) {
+                    self.user_dict.add_or_update(entry);
+                    let count = self.user_dict.entries().len();
+                    self.save_user_dict_and_sync(format!(
+                        "ユーザー辞書に保存しました（全 {count} 件）"
+                    ));
+                    if !self.status_is_error {
                         self.new_dict_reading.clear();
                         self.new_dict_surface.clear();
                         self.new_dict_comment.clear();
-                        let count = self.user_dict.entries().len();
-                        self.save_user_dict_and_sync(format!(
-                            "ユーザー辞書に追加・保存しました（全 {count} 件）"
-                        ));
+                        ui.memory_mut(|m| m.request_focus(reading_id));
                     }
                 }
             });
+    }
 
-        group_title(ui, palette, "登録済みエントリ");
-        ui.horizontal(|ui| {
+    fn dictionary_paths(&mut self, ui: &mut Ui, palette: Palette) {
+        group_title(ui, palette, catalog::DICT_FILES);
+        let user_dict_status = path_status(&self.user_dict_text, self.user_dict_path.as_ref());
+        path_row(
+            ui,
+            palette,
+            catalog::USER_DICT_TEXT,
+            &mut self.user_dict_text,
+            user_dict_status,
+        );
+
+        let dict_status = path_status(&self.dict_text, self.config.dict_path.as_ref());
+        path_row(
+            ui,
+            palette,
+            catalog::DICT_TEXT,
+            &mut self.dict_text,
+            dict_status,
+        );
+        quick_pick_row(
+            ui,
+            palette,
+            "検出済み辞書",
+            &self.dicts,
+            4,
+            &mut self.dict_text,
+        );
+    }
+
+    fn dictionary_entries(&mut self, ui: &mut Ui, palette: Palette) {
+        group_title(ui, palette, catalog::ENTRIES);
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.user_dict_search)
                     .hint_text("読み・単語・品詞・コメントで検索")
@@ -1043,9 +1191,9 @@ impl SettingsApp {
                 self.set_status("ユーザー辞書を再読み込みしました", false);
             }
             let tsv_label = if self.tsv_drawer_open {
-                "TSV ツールを閉じる"
+                "TSV を閉じる"
             } else {
-                "Mozc TSV インポート / エクスポート"
+                "TSV 入出力"
             };
             if ui.button(tsv_label).clicked() {
                 self.tsv_drawer_open = !self.tsv_drawer_open;
@@ -1098,7 +1246,7 @@ impl SettingsApp {
                             .color(palette.muted),
                     );
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             TextEdit::singleline(&mut self.tsv_file_path)
                                 .font(TextStyle::Monospace)
@@ -1152,7 +1300,7 @@ impl SettingsApp {
                             .hint_text("かなで\t奏\t固有名詞\tメモ"),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("TSV をインポート").clicked() {
                             let imported = self.user_dict.import_mozc_tsv(&self.tsv_text);
                             if imported > 0 {
@@ -1179,17 +1327,12 @@ impl SettingsApp {
         }
 
         ui.add_space(6.0);
-        Frame::default()
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0_f32, palette.hairline))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                user_dict_header(ui, palette);
-                hairline(ui, palette);
-                if filtered.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
+        result_list(ui, palette, |ui| {
+            user_dict_header(ui, palette);
+            hairline(ui, palette);
+            if filtered.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
                         RichText::new(if total_count == 0 {
                             "登録された単語はまだありません。上の入力欄または Mozc TSV から追加できます。"
                         } else {
@@ -1198,93 +1341,60 @@ impl SettingsApp {
                         .size(12.0)
                         .color(palette.muted),
                     );
-                    ui.add_space(4.0);
-                } else {
-                    let mut remove_target: Option<(String, String)> = None;
-                    for (index, entry) in filtered.iter().enumerate() {
-                        ui.push_id(("user_dict_row", index), |ui| {
-                            ui.horizontal(|ui| {
-                                cell_text(ui, 130.0, &entry.reading, palette.ink, true);
-                                cell_text(ui, 160.0, &entry.surface, palette.ink, false);
-                                cell_text(ui, 88.0, &entry.pos, palette.muted, false);
-                                let comment_width = (ui.available_width() - 68.0).max(90.0);
-                                cell_text(
-                                    ui,
-                                    comment_width,
-                                    if entry.comment.is_empty() {
-                                        "—"
-                                    } else {
-                                        &entry.comment
-                                    },
-                                    palette.muted,
-                                    false,
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("削除").clicked() {
-                                        remove_target =
-                                            Some((entry.reading.clone(), entry.surface.clone()));
-                                    }
-                                });
+                ui.add_space(4.0);
+            } else {
+                let mut remove_target: Option<(String, String)> = None;
+                for (index, entry) in filtered.iter().enumerate() {
+                    ui.push_id(("user_dict_row", index), |ui| {
+                        ui.horizontal(|ui| {
+                            let width =
+                                ui.available_width() - 46.0 - 5.0 * ui.spacing().item_spacing.x;
+                            cell_text(ui, width * 0.23, &entry.reading, palette.ink, true);
+                            cell_text(ui, width * 0.29, &entry.surface, palette.ink, false);
+                            cell_text(ui, width * 0.18, &entry.pos, palette.muted, false);
+                            let comment_width = width * 0.30;
+                            cell_text(
+                                ui,
+                                comment_width,
+                                if entry.comment.is_empty() {
+                                    "—"
+                                } else {
+                                    &entry.comment
+                                },
+                                palette.muted,
+                                false,
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("削除").clicked() {
+                                    remove_target =
+                                        Some((entry.reading.clone(), entry.surface.clone()));
+                                }
                             });
                         });
-                        if index + 1 < filtered.len() {
-                            hairline(ui, palette);
-                        }
-                    }
-                    if let Some((reading, surface)) = remove_target
-                        && self.user_dict.remove(&reading, &surface)
-                    {
-                        self.save_user_dict_and_sync(format!(
-                            "「{reading} → {surface}」を削除しました"
-                        ));
+                    });
+                    if index + 1 < filtered.len() {
+                        hairline(ui, palette);
                     }
                 }
-            });
+                if let Some((reading, surface)) = remove_target
+                    && self.user_dict.remove(&reading, &surface)
+                {
+                    self.save_user_dict_and_sync(format!(
+                        "「{reading} → {surface}」を削除しました"
+                    ));
+                }
+            }
+        });
 
         ui.add_space(8.0);
-        group_title(ui, palette, "辞書ファイルの場所");
-        let user_dict_status = path_status(&self.user_dict_text, self.user_dict_path.as_ref());
-        let user_path_outcome = path_row(
-            ui,
-            palette,
-            "ユーザー辞書ファイル",
-            "空なら設定ファイルと同じフォルダの user_dict.json を使用します。",
-            &mut self.user_dict_text,
-            user_dict_status,
-        );
-        sync_optional_path(&self.user_dict_text, &mut self.config.user_dict_path);
-        if user_path_outcome.lost_focus {
-            self.reload_user_dict();
-        }
-
-        let dict_status = path_status(&self.dict_text, self.config.dict_path.as_ref());
-        path_row(
-            ui,
-            palette,
-            "システム辞書 (.kdict)",
-            "コンパイル済み .kdict のパスです。空なら標準場所を探します。",
-            &mut self.dict_text,
-            dict_status,
-        );
-        sync_optional_path(&self.dict_text, &mut self.config.dict_path);
-        quick_pick_row(
-            ui,
-            palette,
-            "検出済み辞書",
-            &self.dicts,
-            4,
-            &mut self.dict_text,
-        );
-        sync_optional_path(&self.dict_text, &mut self.config.dict_path);
     }
 
     fn history_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        group_title(ui, palette, "自動学習とプライバシー");
+        group_title(ui, palette, catalog::PRIVACY);
         if toggle_row(
             ui,
             palette,
-            "変換履歴を参照・記録する",
-            "確定した語をローカル履歴に記録し、以後の変換で優先します。",
+            catalog::ENABLE_HISTORY,
             &mut self.config.enable_history,
         ) {
             sync_context_options(&mut self.context, &self.config);
@@ -1293,50 +1403,40 @@ impl SettingsApp {
         if toggle_row(
             ui,
             palette,
-            "確定語句を自動学習する",
-            "変換確定や修正操作から新しい読み・表記の組を自動学習します。",
+            catalog::ENABLE_AUTO_LEARNING,
             &mut self.config.enable_auto_learning,
         ) {
             sync_context_options(&mut self.context, &self.config);
             self.sandbox_cache = None;
         }
 
-        let history_outcome = path_row(
+        path_row(
             ui,
             palette,
-            "履歴データベース",
-            "空なら標準場所、:memory: なら RAM のみに保持します。",
+            catalog::HISTORY_TEXT,
             &mut self.history_text,
             PathStatus::Optional,
         );
-        if self.history_text.trim().is_empty() {
-            self.config.history_db_path = None;
-        } else {
-            self.config.history_db_path = Some(self.history_text.trim().to_owned());
-        }
-        if history_outcome.lost_focus {
-            self.reopen_history_context();
-        }
-
         toggle_row(
             ui,
             palette,
-            "クリップボード語彙",
-            "明示的に有効化した場合だけ、RAM 内で最近のクリップボード語彙を参照します。",
+            catalog::ENABLE_CLIPBOARD_RAG,
             &mut self.config.enable_clipboard_rag,
         );
+    }
 
-        group_title(ui, palette, "学習済み履歴エントリ");
+    fn history_list(&mut self, ui: &mut Ui, palette: Palette) {
+        group_title(ui, palette, catalog::LEARNED);
         if let Some(error) = &self.history_error {
             warning_banner(ui, palette, &format!("履歴データベースエラー: {error}"));
             ui.add_space(6.0);
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let search_response = ui.add(
                 TextEdit::singleline(&mut self.history_search)
                     .hint_text("読み・単語で絞り込み（最大 100 件）")
-                    .desired_width(270.0),
+                    .desired_width((ui.available_width() - 100.0).clamp(120.0, 270.0)),
             );
             if search_response.changed() {
                 self.refresh_history_list();
@@ -1368,85 +1468,6 @@ impl SettingsApp {
                 .color(palette.muted),
         );
         ui.add_space(6.0);
-
-        Frame::default()
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0_f32, palette.hairline))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                history_header(ui, palette);
-                hairline(ui, palette);
-                if self.history_entries.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("表示できる学習履歴がありません。")
-                            .size(12.0)
-                            .color(palette.muted),
-                    );
-                    ui.add_space(4.0);
-                } else {
-                    let mut delete_target: Option<(String, String)> = None;
-                    for (index, entry) in self.history_entries.iter().enumerate() {
-                        ui.push_id(("history_row", index), |ui| {
-                            ui.horizontal(|ui| {
-                                cell_text(ui, 130.0, &entry.reading, palette.ink, true);
-                                let surface_width = (ui.available_width() - 260.0).max(110.0);
-                                cell_text(ui, surface_width, &entry.surface, palette.ink, false);
-                                cell_text(
-                                    ui,
-                                    72.0,
-                                    domain_label(entry.domain),
-                                    palette.muted,
-                                    false,
-                                );
-                                cell_text(
-                                    ui,
-                                    52.0,
-                                    &entry.commit_count.to_string(),
-                                    palette.muted,
-                                    true,
-                                );
-                                cell_text(
-                                    ui,
-                                    52.0,
-                                    &entry.correction_count.to_string(),
-                                    palette.muted,
-                                    true,
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("削除").clicked() {
-                                        delete_target =
-                                            Some((entry.reading.clone(), entry.surface.clone()));
-                                    }
-                                });
-                            });
-                        });
-                        if index + 1 < self.history_entries.len() {
-                            hairline(ui, palette);
-                        }
-                    }
-                    if let Some((reading, surface)) = delete_target {
-                        match self.context.history_mut().delete_entry(&reading, &surface) {
-                            Ok(true) => {
-                                self.refresh_history_list();
-                                self.history_rev = self.history_rev.wrapping_add(1);
-                                self.sandbox_cache = None;
-                                self.set_status(
-                                    format!("履歴「{reading} → {surface}」を削除しました"),
-                                    false,
-                                );
-                            }
-                            Ok(false) => {
-                                self.refresh_history_list();
-                            }
-                            Err(error) => {
-                                self.set_status(format!("履歴削除に失敗しました: {error}"), true);
-                            }
-                        }
-                    }
-                }
-            });
 
         ui.add_space(10.0);
         if self.clear_history_armed {
@@ -1498,7 +1519,9 @@ impl SettingsApp {
                 if ui
                     .add_enabled(
                         has_entries,
-                        egui::Button::new(RichText::new("学習履歴をすべて消去").color(palette.danger)),
+                        egui::Button::new(
+                            RichText::new("学習履歴をすべて消去").color(palette.danger),
+                        ),
                     )
                     .clicked()
                 {
@@ -1506,27 +1529,100 @@ impl SettingsApp {
                 }
             });
         }
+        result_list(ui, palette, |ui| {
+            history_header(ui, palette);
+            hairline(ui, palette);
+            if self.history_entries.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("表示できる学習履歴がありません。")
+                        .size(12.0)
+                        .color(palette.muted),
+                );
+                ui.add_space(4.0);
+            } else {
+                let mut delete_target: Option<(String, String)> = None;
+                for (index, entry) in self.history_entries.iter().enumerate() {
+                    ui.push_id(("history_row", index), |ui| {
+                        ui.horizontal(|ui| {
+                            let width =
+                                ui.available_width() - 46.0 - 5.0 * ui.spacing().item_spacing.x;
+                            cell_text(ui, width * 0.24, &entry.reading, palette.ink, true);
+                            let surface_width = width * 0.32;
+                            cell_text(ui, surface_width, &entry.surface, palette.ink, false);
+                            cell_text(
+                                ui,
+                                width * 0.20,
+                                domain_label(entry.domain),
+                                palette.muted,
+                                false,
+                            );
+                            cell_text(
+                                ui,
+                                width * 0.12,
+                                &entry.commit_count.to_string(),
+                                palette.muted,
+                                true,
+                            );
+                            cell_text(
+                                ui,
+                                width * 0.12,
+                                &entry.correction_count.to_string(),
+                                palette.muted,
+                                true,
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("削除").clicked() {
+                                    delete_target =
+                                        Some((entry.reading.clone(), entry.surface.clone()));
+                                }
+                            });
+                        });
+                    });
+                    if index + 1 < self.history_entries.len() {
+                        hairline(ui, palette);
+                    }
+                }
+                if let Some((reading, surface)) = delete_target {
+                    match self.context.history_mut().delete_entry(&reading, &surface) {
+                        Ok(true) => {
+                            self.refresh_history_list();
+                            self.history_rev = self.history_rev.wrapping_add(1);
+                            self.sandbox_cache = None;
+                            self.set_status(
+                                format!("履歴「{reading} → {surface}」を削除しました"),
+                                false,
+                            );
+                        }
+                        Ok(false) => {
+                            self.refresh_history_list();
+                        }
+                        Err(error) => {
+                            self.set_status(format!("履歴削除に失敗しました: {error}"), true);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn special_dict_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        group_title(ui, palette, "便利変換");
+        group_title(ui, palette, catalog::TOOLS);
         if toggle_row(
             ui,
             palette,
-            "便利変換を有効にする",
-            "「なう」→ なう(2026/12/11 20:58:36)、日時、UUID、「=12*34」電卓を有効にします。",
+            catalog::ENABLE_CONVENIENCE_CONVERSIONS,
             &mut self.config.enable_convenience_conversions,
         ) {
             sync_context_options(&mut self.context, &self.config);
             self.sandbox_cache = None;
         }
 
-        group_title(ui, palette, "ネタ・専門辞書");
+        group_title(ui, palette, catalog::SPECIAL);
         if toggle_row(
             ui,
             palette,
-            "声優愛称辞書",
-            "声優の愛称・あだ名から本名へ変換します（例: どやこんが → 水瀬いのり、あやねる → 佐倉綾音）。",
+            catalog::ENABLE_SEIYUU_ALIASES,
             &mut self.config.enable_seiyuu_aliases,
         ) {
             sync_context_options(&mut self.context, &self.config);
@@ -1535,8 +1631,7 @@ impl SettingsApp {
         if toggle_row(
             ui,
             palette,
-            "スラング・コピペ変換",
-            "「弱者男性」⇔「ふにゃおす」の双方向変換や「るいずこぴぺ」（ルイズコピペ内蔵）を有効にします。",
+            catalog::ENABLE_SLANG_CONVERSIONS,
             &mut self.config.enable_slang_conversions,
         ) {
             sync_context_options(&mut self.context, &self.config);
@@ -1545,15 +1640,16 @@ impl SettingsApp {
         if toggle_row(
             ui,
             palette,
-            "オタク文章の自動補正",
-            "wktk → わくわく、kwsk → 詳しく 等、ネットスラングを含む文章の読みやすい候補を提案します。",
+            catalog::ENABLE_OTAKU_CORRECTION,
             &mut self.config.enable_otaku_correction,
         ) {
             sync_context_options(&mut self.context, &self.config);
             self.sandbox_cache = None;
         }
+    }
 
-        group_title(ui, palette, "変換例");
+    fn conversion_examples(&mut self, ui: &mut Ui, palette: Palette) {
+        group_title(ui, palette, catalog::EXAMPLES);
         Frame::default()
             .fill(palette.inset)
             .stroke(Stroke::new(1.0_f32, palette.hairline))
@@ -1561,19 +1657,34 @@ impl SettingsApp {
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 for (index, (reading, output)) in [
-                    ("なう / nau", "なう(2026/12/11 20:58:36) / YYYY-MM-DD HH:MM:SS"),
+                    (
+                        "なう / nau",
+                        "なう(2026/12/11 20:58:36) / YYYY-MM-DD HH:MM:SS",
+                    ),
                     ("uuid", "ランダム生成された UUID v4"),
                     ("=12*34 / 2^10=", "408 / 1024（インライン電卓）"),
                     ("どやこんが / あやねる", "水瀬いのり / 佐倉綾音"),
-                    ("じゃくしゃだんせい / ふにゃおす", "弱者男性 ⇔ ふにゃおす（双方向）"),
+                    (
+                        "じゃくしゃだんせい / ふにゃおす",
+                        "弱者男性 ⇔ ふにゃおす（双方向）",
+                    ),
                     ("るいずこぴぺ", "ルイズコピペ全文"),
-                    ("wktk / kwsk / てえてえ", "ワクワク・わくわく / 詳しく / てぇてぇ・尊い"),
+                    (
+                        "wktk / kwsk / てえてえ",
+                        "ワクワク・わくわく / 詳しく / てぇてぇ・尊い",
+                    ),
                 ]
                 .iter()
                 .enumerate()
                 {
                     ui.horizontal(|ui| {
-                        cell_text(ui, 200.0, reading, palette.ink, true);
+                        cell_text(
+                            ui,
+                            (ui.available_width() * 0.38).min(200.0),
+                            reading,
+                            palette.ink,
+                            true,
+                        );
                         ui.label(RichText::new(*output).size(12.0).color(palette.muted));
                     });
                     if index < 6 {
@@ -1584,12 +1695,11 @@ impl SettingsApp {
     }
 
     fn sandbox_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        group_title(ui, palette, "外観");
+        group_title(ui, palette, catalog::APPEARANCE);
         segmented_row(
             ui,
             palette,
-            "テーマ",
-            "設定画面の配色です。変更はすぐこの画面に反映されます。",
+            catalog::UI_THEME,
             &[
                 ("ライト", ThemeMode::Light),
                 ("ダーク", ThemeMode::Dark),
@@ -1598,7 +1708,7 @@ impl SettingsApp {
             &mut self.config.ui_theme,
         );
 
-        group_title(ui, palette, "試打テスト");
+        group_title(ui, palette, catalog::TEST);
         note(
             ui,
             palette,
@@ -1610,12 +1720,16 @@ impl SettingsApp {
                 TextEdit::singleline(&mut self.sandbox_input)
                     .font(TextStyle::Monospace)
                     .hint_text("ローマ字・キーワード・数式を入力")
-                    .desired_width(430.0),
+                    .desired_width((ui.available_width() - 144.0).max(100.0)),
             );
             if response.changed() {
                 self.sandbox_input = self.sandbox_input.chars().take(160).collect();
             }
-            if ui.button("再計測").clicked() {
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if enter {
+                response.request_focus();
+            }
+            if ui.button("変換").clicked() || enter {
                 self.sandbox_cache = None;
             }
             if ui.button("クリア").clicked() {
@@ -1640,7 +1754,9 @@ impl SettingsApp {
             }
         });
         ui.add_space(12.0);
+    }
 
+    fn sandbox_output(&mut self, ui: &mut Ui, palette: Palette) {
         let dict_key =
             configured_dict_path(&self.config).map(|path| (path.clone(), file_fingerprint(&path)));
         let desired_key = SandboxKey {
@@ -1678,98 +1794,92 @@ impl SettingsApp {
             .expect("sandbox cache populated")
             .1;
 
-        ui.horizontal(|ui| {
+        group_title(ui, palette, catalog::OUTPUT);
+        result_list(ui, palette, |ui| {
+            ui.label(
+                RichText::new(format!("変換時間  {} µs", result.latency_us))
+                    .size(12.0)
+                    .color(palette.accent),
+            );
             if let Some(path) = dict_path_display {
-                ui.label(
-                    RichText::new(format!("辞書: {}", path.display()))
-                        .size(11.0)
-                        .color(palette.muted)
-                        .monospace(),
-                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("辞書  {}", path.display()))
+                            .size(11.0)
+                            .color(palette.muted),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(path.display().to_string());
             } else {
-                ui.label(
-                    RichText::new("辞書: 未検出（内蔵の最小サンプル＋コンテキスト辞書で動作確認中）")
-                        .size(11.0)
-                        .color(palette.warn),
+                note(
+                    ui,
+                    palette,
+                    "システム辞書未検出のため、内蔵のサンプル辞書を使用しています。",
                 );
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                Frame::default()
-                    .fill(palette.inset)
-                    .stroke(Stroke::new(1.0_f32, palette.hairline))
-                    .corner_radius(CornerRadius::same(3))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("変換時間: {} µs", result.latency_us))
-                                .monospace()
-                                .size(11.5)
-                                .color(palette.accent),
-                        );
-                    });
-            });
-        });
+            ui.add_space(8.0);
+            Frame::default()
+                .fill(palette.inset)
+                .stroke(Stroke::new(1.0_f32, palette.hairline))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    metric_row(ui, palette, "変換出力", &result.display_text);
+                    metric_row(ui, palette, "読み", &result.reading);
+                    metric_row(ui, palette, "未確定ローマ字", &result.pending_romaji);
+                });
 
-        ui.add_space(8.0);
-        Frame::default()
-            .fill(palette.inset)
-            .stroke(Stroke::new(1.0_f32, palette.hairline))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                metric_row(ui, palette, "変換出力", &result.display_text);
-                metric_row(ui, palette, "読み", &result.reading);
-                metric_row(ui, palette, "未確定ローマ字", &result.pending_romaji);
-            });
-
-        ui.add_space(10.0);
-        ui.label(RichText::new("文節").color(palette.muted).size(11.5));
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            if result.segments.is_empty() {
-                ui.label(RichText::new("なし").color(palette.muted));
-            }
-            for (reading, surface) in &result.segments {
-                segment_chip(ui, palette, reading, surface);
-            }
-        });
-
-        ui.add_space(10.0);
-        ui.label(RichText::new("候補一覧").color(palette.muted).size(11.5));
-        ui.add_space(2.0);
-        Frame::default()
-            .fill(palette.surface)
-            .stroke(Stroke::new(1.0_f32, palette.hairline))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                if result.candidates.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("文節").color(palette.muted).size(11.5));
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                if result.segments.is_empty() {
                     ui.label(RichText::new("なし").color(palette.muted));
-                } else {
-                    for (index, candidate) in result.candidates.iter().enumerate() {
-                        ui.horizontal_top(|ui| {
-                            ui.add_sized(
-                                Vec2::new(24.0, 20.0),
-                                egui::Label::new(
-                                    RichText::new(format!("{}", index + 1))
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(palette.muted),
-                                ),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(truncate_preview(candidate, 180)).color(palette.ink),
-                                )
-                                .wrap(),
-                            );
-                        });
-                        if index + 1 < result.candidates.len() {
-                            hairline(ui, palette);
-                        }
-                    }
+                }
+                for (reading, surface) in &result.segments {
+                    segment_chip(ui, palette, reading, surface);
                 }
             });
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("候補一覧").color(palette.muted).size(11.5));
+            ui.add_space(2.0);
+            Frame::default()
+                .fill(palette.surface)
+                .stroke(Stroke::new(1.0_f32, palette.hairline))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    if result.candidates.is_empty() {
+                        ui.label(RichText::new("なし").color(palette.muted));
+                    } else {
+                        for (index, candidate) in result.candidates.iter().enumerate() {
+                            ui.horizontal_top(|ui| {
+                                ui.add_sized(
+                                    Vec2::new(24.0, 20.0),
+                                    egui::Label::new(
+                                        RichText::new(format!("{}", index + 1))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(palette.muted),
+                                    ),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(truncate_preview(candidate, 180))
+                                            .color(palette.ink),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            if index + 1 < result.candidates.len() {
+                                hairline(ui, palette);
+                            }
+                        }
+                    }
+                });
+        });
     }
 }
 
@@ -1784,43 +1894,47 @@ impl eframe::App for SettingsApp {
             self.applied_dark = Some(dark);
         }
 
-        let (save_pressed, tab_shortcut) = ctx.input(|input| {
-            let save = input.modifiers.command && input.key_pressed(Key::S);
-            let tab = if input.modifiers.command {
-                [
-                    (Key::Num1, Tab::Input),
-                    (Key::Num2, Tab::Prediction),
-                    (Key::Num3, Tab::AutoCommit),
-                    (Key::Num4, Tab::Neural),
-                    (Key::Num5, Tab::UserDict),
-                    (Key::Num6, Tab::History),
-                    (Key::Num7, Tab::SpecialDict),
-                    (Key::Num8, Tab::Sandbox),
-                ]
-                .into_iter()
-                .find_map(|(key, tab)| input.key_pressed(key).then_some(tab))
-            } else {
-                None
-            };
-            (save, tab)
-        });
-        if let Some(tab) = tab_shortcut {
-            self.tab = tab;
+        let before = self.config.clone();
+        let shortcuts_enabled = !self.confirm_reset;
+        if shortcuts_enabled && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("settings_search")));
         }
-        if save_pressed && self.load_error.is_none() {
-            self.save();
+        if shortcuts_enabled && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if !self.search.is_empty()
+                || ctx.memory(|m| m.has_focus(egui::Id::new("settings_search")))
+            {
+                self.search.clear();
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("settings_search")));
+            } else {
+                self.tsv_drawer_open = false;
+                self.clear_history_armed = false;
+            }
+        }
+        let mut save_requested = false;
+        if shortcuts_enabled {
+            let command = egui::Modifiers::COMMAND;
+            save_requested = ctx.input_mut(|i| i.consume_key(command, Key::S));
+            let keys = [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+            ];
+            if let Some(tab) = ctx.input_mut(|i| {
+                keys.into_iter()
+                    .zip(Tab::ALL)
+                    .find_map(|(key, tab)| i.consume_key(command, key).then_some(tab))
+            }) {
+                self.search.clear();
+                ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("settings_search")));
+                self.tab = tab;
+            }
         }
         let palette = self.palette(ctx);
-
-        egui::SidePanel::left("settings_nav")
-            .exact_width(192.0)
-            .frame(
-                Frame::default()
-                    .fill(palette.sidebar)
-                    .stroke(Stroke::new(0.0_f32, Color32::TRANSPARENT))
-                    .inner_margin(Margin::symmetric(12, 0)),
-            )
-            .show(ctx, |ui| self.sidebar(ui, palette));
 
         egui::TopBottomPanel::bottom("settings_actions")
             .exact_height(48.0)
@@ -1832,6 +1946,17 @@ impl eframe::App for SettingsApp {
             )
             .show(ctx, |ui| self.action_bar(ui, palette));
 
+        egui::SidePanel::left("settings_nav")
+            .resizable(false)
+            .exact_width(169.0)
+            .frame(
+                Frame::default()
+                    .fill(palette.sidebar)
+                    .stroke(Stroke::new(0.0_f32, Color32::TRANSPARENT))
+                    .inner_margin(Margin::symmetric(12, 0)),
+            )
+            .show(ctx, |ui| self.sidebar(ui, palette));
+
         egui::CentralPanel::default()
             .frame(
                 Frame::default()
@@ -1839,6 +1964,43 @@ impl eframe::App for SettingsApp {
                     .inner_margin(Margin::symmetric(24, 12)),
             )
             .show(ctx, |ui| self.central(ui, palette));
+
+        if self.confirm_reset {
+            let modal = egui::Modal::new(egui::Id::new("reset_settings")).show(ctx, |ui| {
+                ui.heading("設定を既定値に戻しますか？");
+                ui.label(if self.load_error.is_some() {
+                    "読み込めなかった設定ファイルを既定値で上書きします。"
+                } else {
+                    "すべての設定を既定値に戻して保存します。"
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("キャンセル").clicked() {
+                        self.confirm_reset = false;
+                    }
+                    if ui.button("既定値に戻す").clicked() {
+                        self.confirm_reset = false;
+                        self.overwrite_armed = true;
+                        save_requested = true;
+                        self.load_error = None;
+                        self.restore_config(KotohaConfig::default());
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.confirm_reset = false;
+            }
+        }
+        self.commit_paths(ctx);
+        if (self.config != before || save_requested)
+            && save_enabled(
+                self.dirty(),
+                self.load_error.as_deref(),
+                self.overwrite_armed,
+            )
+        {
+            self.save();
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1898,13 +2060,31 @@ fn path_to_string(path: Option<&PathBuf>) -> String {
     path.map(|p| p.display().to_string()).unwrap_or_default()
 }
 
-fn sync_optional_path(text: &str, target: &mut Option<PathBuf>) {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        *target = None;
-    } else {
-        *target = Some(PathBuf::from(trimmed));
+fn sync_optional_path(text: &str, target: &mut Option<PathBuf>) -> bool {
+    let text = text.trim();
+    let path = (!text.is_empty()).then(|| std::path::Path::new(text));
+    if target.as_deref() == path {
+        return false;
     }
+    *target = path.map(|p| p.to_owned());
+    true
+}
+
+fn result_list(ui: &mut Ui, palette: Palette, contents: impl FnOnce(&mut Ui)) {
+    Frame::default()
+        .fill(palette.inset)
+        .stroke(Stroke::new(1.0_f32, palette.hairline))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            let height = ui.available_height().max(ui.clip_rect().height() * 0.45);
+            egui::ScrollArea::vertical()
+                .id_salt("result_list")
+                .min_scrolled_height(height)
+                .max_height(height)
+                .auto_shrink([false, false])
+                .show(ui, contents);
+        });
 }
 
 fn model_alias_row(
@@ -1915,29 +2095,28 @@ fn model_alias_row(
     others: &str,
     is_header: bool,
 ) {
-    let color = if is_header { palette.muted } else { palette.ink };
+    let color = if is_header {
+        palette.muted
+    } else {
+        palette.ink
+    };
     let size = if is_header { 11.0 } else { 12.0 };
+    let width = ui.available_width() - 2.0 * ui.spacing().item_spacing.x;
     ui.horizontal(|ui| {
         ui.add_sized(
-            Vec2::new(200.0, 20.0),
-            egui::Label::new(
-                RichText::new(alias)
-                    .size(size)
-                    .color(color)
-                    .monospace(),
-            )
-            .truncate(),
+            Vec2::new(width * 0.30, 20.0),
+            egui::Label::new(RichText::new(alias).size(size).color(color).monospace()).truncate(),
         );
         ui.add_sized(
-            Vec2::new(210.0, 20.0),
-            egui::Label::new(
-                RichText::new(primary)
-                    .size(size)
-                    .color(if is_header { palette.muted } else { palette.accent }),
-            )
+            Vec2::new(width * 0.35, 20.0),
+            egui::Label::new(RichText::new(primary).size(size).color(if is_header {
+                palette.muted
+            } else {
+                palette.accent
+            }))
             .truncate(),
         );
-        let rest_width = ui.available_width().max(120.0);
+        let rest_width = ui.available_width();
         ui.add_sized(
             Vec2::new(rest_width, 20.0),
             egui::Label::new(RichText::new(others).size(size).color(palette.muted)).truncate(),
@@ -1947,10 +2126,11 @@ fn model_alias_row(
 
 fn user_dict_header(ui: &mut Ui, palette: Palette) {
     ui.horizontal(|ui| {
-        cell_text(ui, 130.0, "読み", palette.muted, false);
-        cell_text(ui, 160.0, "単語", palette.muted, false);
-        cell_text(ui, 88.0, "品詞", palette.muted, false);
-        let comment_width = (ui.available_width() - 68.0).max(90.0);
+        let width = ui.available_width() - 46.0 - 5.0 * ui.spacing().item_spacing.x;
+        cell_text(ui, width * 0.23, "読み", palette.muted, false);
+        cell_text(ui, width * 0.29, "単語", palette.muted, false);
+        cell_text(ui, width * 0.18, "品詞", palette.muted, false);
+        let comment_width = width * 0.30;
         cell_text(ui, comment_width, "コメント", palette.muted, false);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new("操作").size(11.0).color(palette.muted));
@@ -1960,12 +2140,13 @@ fn user_dict_header(ui: &mut Ui, palette: Palette) {
 
 fn history_header(ui: &mut Ui, palette: Palette) {
     ui.horizontal(|ui| {
-        cell_text(ui, 130.0, "読み", palette.muted, false);
-        let surface_width = (ui.available_width() - 260.0).max(110.0);
+        let width = ui.available_width() - 46.0 - 5.0 * ui.spacing().item_spacing.x;
+        cell_text(ui, width * 0.24, "読み", palette.muted, false);
+        let surface_width = width * 0.32;
         cell_text(ui, surface_width, "単語", palette.muted, false);
-        cell_text(ui, 72.0, "ドメイン", palette.muted, false);
-        cell_text(ui, 52.0, "確定", palette.muted, false);
-        cell_text(ui, 52.0, "修正", palette.muted, false);
+        cell_text(ui, width * 0.20, "ドメイン", palette.muted, false);
+        cell_text(ui, width * 0.12, "確定", palette.muted, false);
+        cell_text(ui, width * 0.12, "修正", palette.muted, false);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new("操作").size(11.0).color(palette.muted));
         });
@@ -1977,10 +2158,7 @@ fn cell_text(ui: &mut Ui, width: f32, text: &str, color: Color32, monospace: boo
     if monospace {
         rich = rich.monospace();
     }
-    ui.add_sized(
-        Vec2::new(width, 22.0),
-        egui::Label::new(rich).truncate(),
-    );
+    ui.add_sized(Vec2::new(width, 22.0), egui::Label::new(rich).truncate());
 }
 
 fn domain_label(domain: AppDomain) -> &'static str {
