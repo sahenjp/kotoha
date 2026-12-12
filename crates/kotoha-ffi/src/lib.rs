@@ -2776,6 +2776,28 @@ mod tests {
     }
 
     #[test]
+    fn ascii_exclamation_becomes_fullwidth_in_japanese_composition() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        let view = unsafe { type_text(session, "!") };
+        assert_eq!(view["reading"], "！");
+        assert_eq!(view["display_text"], "！");
+        assert_eq!(view["raw_ascii"], "!");
+        assert_eq!(view["passthrough"], false);
+        let commit = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(commit["text"], "！");
+        assert_eq!(commit["reading"], "！");
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn date_time_candidate_strings_cover_calendar_and_era_edges() {
         assert_eq!(
             date_time_candidates_for("きょう", 2026, 12, 9, 7, 5),
@@ -3035,7 +3057,7 @@ mod tests {
             kotoha_session_set_context(session, app.as_ptr(), left.as_ptr(), true);
         }
         assert!(!unsafe { kotoha_session_is_composing(session) });
-        let view = unsafe { take_json(kotoha_session_key_ascii(session, b'x')) };
+        let view = unsafe { take_json(kotoha_session_key_ascii(session, b'!')) };
         assert_eq!(view["passthrough"], true);
         assert_eq!(view["is_password_field"], true);
         assert_eq!(view["display_text"], "");

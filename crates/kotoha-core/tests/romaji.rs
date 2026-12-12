@@ -56,6 +56,8 @@ fn mozc_romaji_spellings_and_punctuation() {
         ("nihon", "にほん"),
         ("kanna", "かんあ"),
         ("[,.-]", "「、。ー」"),
+        ("!", "！"),
+        ("koreha!", "これは！"),
         ("3.14", "3.14"),
         ("1,000", "1,000"),
         ("2026.", "2026。"),
@@ -90,6 +92,7 @@ fn mixed_detection_keeps_code_tokens_and_addresses_with_byte_offsets() {
         "pub",
         "const",
         "https://[::1]/x?q=1",
+        "https://example.com/?a=!x",
         "./src/main.rs",
         "C:\\src\\main.rs",
         "www.example.com",
@@ -205,6 +208,11 @@ fn mixed_detection_splits_safe_tech_prefixes_before_japanese_romaji() {
             "https://example.comwo",
             "https://example.com",
             "https://example.comを",
+        ),
+        (
+            "https://example.com/?a=!xwo",
+            "https://example.com/?a=!x",
+            "https://example.com/?a=!xを",
         ),
     ] {
         assert_eq!(

@@ -618,6 +618,7 @@ fn syllable(bytes: &[u8]) -> Option<&'static str> {
     let special = match bytes {
         b"," => "、",
         b"." => "。",
+        b"!" => "！",
         b"-" => "ー",
         b"~" => "〜",
         b"[" => "「",
