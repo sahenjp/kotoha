@@ -327,6 +327,11 @@ struct SessionViewData {
     bool autoCommitOnFocusOut = true;
     bool shiftSpaceFullwidth = true;
     size_t maxCandidates = 9;
+
+    bool showsCandidatePopup() const {
+        return valid && composing && !passthrough && mode == "Selecting" &&
+               !displayText.empty() && !candidates.empty();
+    }
 };
 
 inline SessionViewData parseSessionView(std::string_view json) {

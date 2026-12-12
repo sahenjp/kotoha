@@ -122,7 +122,7 @@ private:
     bool finishView(ITfContext *context, FfiString json, bool *passthrough = nullptr);
     bool applyView(ITfContext *context, const std::string &json);
     bool commitSession(ITfContext *context, bool async = false);
-    bool applyCandidateSelection(ITfContext *context, size_t index, bool wasSelecting);
+    bool applyCandidateSelection(ITfContext *context, size_t index);
     void dispatchNeural();
     void applyNeural(uint64_t revision, const std::string &surface);
     void resetSessionState();

@@ -110,8 +110,7 @@ public:
 private:
     void clearUI(fcitx::InputContext *ic);
     bool commitSession(fcitx::InputContext *ic, KotohaState *state);
-    bool applyCandidateSelection(fcitx::InputContext *ic, KotohaState *state, size_t index,
-                                 bool wasSelecting);
+    bool applyCandidateSelection(fcitx::InputContext *ic, KotohaState *state, size_t index);
     /// Hands the current composition to the background verifier, if enabled.
     void dispatchNeural(fcitx::InputContext *ic);
     /// Explains a missing dictionary once per focus instead of failing silently.

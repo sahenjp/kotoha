@@ -7,6 +7,8 @@
 
 #include <windows.h>
 
+#include "candidate_page.h"
+
 namespace kotoha {
 
 // Native GDI candidate popup. The window is owned by the text-service STA UI
@@ -46,6 +48,7 @@ private:
     HWND hwnd_ = nullptr;
     HFONT font_ = nullptr;
     UINT dpi_ = 96;
+    UINT layoutDpi_ = 0;
     int rowHeight_ = 26;
     int paddingX_ = 10;
     int paddingY_ = 6;
@@ -53,11 +56,11 @@ private:
     int footerHeight_ = 0;
     int width_ = 260;
     int height_ = 26;
-    int page_ = 0;
-    int pageCount_ = 1;
+    CandidatePage page_;
+    POINT anchor_{};
     int selectedIndex_ = -1;
     bool dark_ = false;
-    std::vector<std::wstring> candidates_;
+    std::vector<std::wstring> rows_;
     ClickCallback clickCallback_;
 };
 

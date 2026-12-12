@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 
 #include <dwmapi.h>
 #include <windowsx.h>
@@ -24,8 +25,6 @@ constexpr Palette kDark{
     RGB(0x1c, 0x1e, 0x24), RGB(0x20, 0x23, 0x2b), RGB(0x2e, 0x32, 0x3d),
     RGB(0xe6, 0xe8, 0xee), RGB(0xab, 0xb1, 0xc0), RGB(0x2b, 0x44, 0x66),
     RGB(0xbb, 0xd7, 0xff)};
-constexpr int kPageSize = 9;
-
 bool appsUseDarkTheme() {
     DWORD light = 1;
     DWORD size = sizeof(light);
@@ -110,11 +109,12 @@ void CandidateWindow::destroy() {
 }
 
 void CandidateWindow::hide() {
+    rows_.clear();
+    page_ = {};
+    selectedIndex_ = -1;
     if (hwnd_ && IsWindowVisible(hwnd_)) {
         ShowWindow(hwnd_, SW_HIDE);
     }
-    candidates_.clear();
-    selectedIndex_ = -1;
 }
 
 void CandidateWindow::setClickCallback(ClickCallback callback) {
@@ -127,17 +127,27 @@ void CandidateWindow::show(const std::vector<std::string> &candidatesUtf8, int s
         hide();
         return;
     }
-    candidates_.clear();
-    candidates_.reserve(candidatesUtf8.size());
-    for (const auto &candidate : candidatesUtf8) {
-        candidates_.push_back(utf8ToWide(candidate));
+    const auto page = CandidatePage::containing(candidatesUtf8.size(), selectedIndex);
+    std::vector<std::wstring> rows;
+    rows.reserve(page.size());
+    for (size_t row = 0; row < page.size(); ++row) {
+        rows.push_back(utf8ToWide(candidatesUtf8[page.first() + row]));
     }
-    selectedIndex_ = selectedIndex;
-    if (!IsWindowVisible(hwnd_)) {
+    const bool visible = IsWindowVisible(hwnd_);
+    const bool unchanged = visible && page_.number == page.number &&
+                           page_.totalPages() == page.totalPages() && rows_ == rows &&
+                           selectedIndex_ == selectedIndex && anchor_.x == anchor.x &&
+                           anchor_.y == anchor.y && layoutDpi_ == dpi_;
+    page_ = page;
+    if (unchanged) {
+        return;
+    }
+    if (!visible) {
         dark_ = appsUseDarkTheme();
     }
-    page_ = selectedIndex >= 0 ? selectedIndex / kPageSize : 0;
-    pageCount_ = static_cast<int>((candidates_.size() + kPageSize - 1) / kPageSize);
+    rows_ = std::move(rows);
+    selectedIndex_ = selectedIndex;
+    anchor_ = anchor;
     layoutAndShow(anchor);
 }
 
@@ -171,10 +181,9 @@ LRESULT CandidateWindow::wndProc(UINT message, WPARAM wParam, LPARAM lParam) {
         return 1;
     case WM_LBUTTONDOWN: {
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        const int row = rowAtPoint(point);
-        const int index = page_ * kPageSize + row;
-        if (row >= 0 && index < static_cast<int>(candidates_.size()) && clickCallback_) {
-            clickCallback_(static_cast<size_t>(index));
+        const auto index = page_.indexAt(static_cast<size_t>(rowAtPoint(point)));
+        if (index && clickCallback_) {
+            clickCallback_(*index);
         }
         return 0;
     }
@@ -243,32 +252,34 @@ void CandidateWindow::updateMetrics() {
 
 void CandidateWindow::layoutAndShow(POINT anchor) {
     if (!ensureFont()) {
+        hide();
         return;
     }
     HDC screen = GetDC(hwnd_);
     if (!screen) {
+        hide();
         return;
     }
     HDC dc = CreateCompatibleDC(screen);
     ReleaseDC(hwnd_, screen);
     if (!dc) {
+        hide();
         return;
     }
     DcHandle dcGuard(dc, &DeleteDC);
     HGDIOBJ oldFont = SelectObject(dc, font_);
 
     int widest = 0;
-    const int first = page_ * kPageSize;
-    const int last = std::min(first + kPageSize, static_cast<int>(candidates_.size()));
-    for (int index = first; index < last; ++index) {
-        widest = std::max(widest, textWidth(dc, candidates_[static_cast<size_t>(index)]));
+    for (const auto &row : rows_) {
+        widest = std::max(widest, textWidth(dc, row));
     }
     SelectObject(dc, oldFont);
 
-    footerHeight_ = pageCount_ > 1 ? scaled(24, dpi_) : 0;
+    footerHeight_ = page_.totalPages() > 1 ? scaled(24, dpi_) : 0;
     width_ = widest + numberWidth_ + paddingX_ * 2 + 2;
     width_ = std::clamp(width_, scaled(210, dpi_), scaled(560, dpi_));
-    height_ = (last - first) * rowHeight_ + paddingY_ * 2 + footerHeight_;
+    height_ = static_cast<int>(rows_.size()) * rowHeight_ + paddingY_ * 2 + footerHeight_;
+    layoutDpi_ = dpi_;
 
     POINT point = anchor;
     HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
@@ -286,9 +297,12 @@ void CandidateWindow::layoutAndShow(POINT anchor) {
         point.y = std::clamp<long>(point.y, work.top, std::max<long>(work.top, work.bottom - height_));
     }
 
-    SetWindowPos(hwnd_, HWND_TOPMOST, point.x, point.y, width_, height_,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(hwnd_, nullptr, TRUE);
+    if (SetWindowPos(hwnd_, HWND_TOPMOST, point.x, point.y, width_, height_,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else {
+        hide();
+    }
 }
 
 void CandidateWindow::paint(HDC target) {
@@ -316,26 +330,25 @@ void CandidateWindow::paint(HDC target) {
     RECT all{0, 0, w, h};
     fillRect(memory, all, colors.paper);
 
-    const int first = page_ * kPageSize;
-    const int last = std::min(first + kPageSize, static_cast<int>(candidates_.size()));
-    for (int index = first; index < last; ++index) {
-        const int local = index - first;
+    for (int local = 0; local < static_cast<int>(rows_.size()); ++local) {
+        const auto rowIndex = static_cast<size_t>(local);
+        const bool selected = page_.first() + rowIndex == static_cast<size_t>(selectedIndex_);
         RECT row{1, paddingY_ + local * rowHeight_, w - 1,
                  paddingY_ + (local + 1) * rowHeight_};
-        if (index == selectedIndex_) {
+        if (selected) {
             fillRect(memory, row, colors.selection);
         }
 
         const wchar_t label[]{static_cast<wchar_t>(L'1' + local), L'.', L' ', L'\0'};
         const int left = row.left + paddingX_;
         RECT labelRect{left, row.top, left + numberWidth_, row.bottom};
-        SetTextColor(memory, index == selectedIndex_ ? colors.accent : colors.muted);
+        SetTextColor(memory, selected ? colors.accent : colors.muted);
         DrawTextW(memory, label, -1, &labelRect,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
         RECT textRect{labelRect.right, row.top, row.right - paddingX_, row.bottom};
         SetTextColor(memory, colors.ink);
-        DrawTextW(memory, candidates_[static_cast<size_t>(index)].c_str(), -1, &textRect,
+        DrawTextW(memory, rows_[rowIndex].c_str(), -1, &textRect,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
@@ -343,7 +356,8 @@ void CandidateWindow::paint(HDC target) {
         RECT footer{1, h - footerHeight_, w - 1, h - 1};
         fillRect(memory, footer, colors.footer);
         wchar_t pageText[32]{};
-        wsprintfW(pageText, L"%d/%d", page_ + 1, pageCount_);
+        wsprintfW(pageText, L"%d/%d", static_cast<int>(page_.number + 1),
+                  static_cast<int>(page_.totalPages()));
         SetTextColor(memory, colors.muted);
         DrawTextW(memory, pageText, -1, &footer,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -364,12 +378,10 @@ void CandidateWindow::paint(HDC target) {
 }
 
 int CandidateWindow::rowAtPoint(POINT point) const {
-    const int rows = std::min(kPageSize, static_cast<int>(candidates_.size()) - page_ * kPageSize);
-    if (point.x < 0 || point.x >= width_ || point.y < paddingY_ || rows <= 0) {
+    if (point.x < 0 || point.x >= width_ || point.y < paddingY_) {
         return -1;
     }
-    const int row = (point.y - paddingY_) / rowHeight_;
-    return row >= 0 && row < rows ? row : -1;
+    return (point.y - paddingY_) / rowHeight_;
 }
 
 } // namespace kotoha
