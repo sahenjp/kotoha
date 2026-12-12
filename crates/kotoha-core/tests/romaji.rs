@@ -58,6 +58,8 @@ fn mozc_romaji_spellings_and_punctuation() {
         ("[,.-]", "「、。ー」"),
         ("!", "！"),
         ("koreha!", "これは！"),
+        ("?", "？"),
+        ("koreha?", "これは？"),
         ("3.14", "3.14"),
         ("1,000", "1,000"),
         ("2026.", "2026。"),
@@ -97,6 +99,7 @@ fn mixed_detection_keeps_code_tokens_and_addresses_with_byte_offsets() {
         "C:\\src\\main.rs",
         "www.example.com",
         "you@example.com",
+        "you?tag@example.com",
     ];
     let input = format!("かな {} nihon [kana]", words.join(" "));
     let detector = EnglishDetector;

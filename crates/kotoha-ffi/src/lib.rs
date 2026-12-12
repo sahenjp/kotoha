@@ -2808,19 +2808,26 @@ mod tests {
     }
 
     #[test]
-    fn ascii_exclamation_becomes_fullwidth_in_japanese_composition() {
+    fn japanese_composition_widens_punctuation_and_preserves_addresses() {
         let path = fixture_path();
         let engine = engine_for(&path, None);
         let session = session_for(engine);
 
-        let view = unsafe { type_text(session, "!") };
-        assert_eq!(view["reading"], "！");
-        assert_eq!(view["display_text"], "！");
-        assert_eq!(view["raw_ascii"], "!");
-        assert_eq!(view["passthrough"], false);
-        let commit = unsafe { take_json(kotoha_session_commit(session)) };
-        assert_eq!(commit["text"], "！");
-        assert_eq!(commit["reading"], "！");
+        for (input, expected) in [
+            ("!", "！"),
+            ("?", "？"),
+            ("https://example.com/?a=1", "https://example.com/?a=1"),
+            ("you?tag@example.com", "you?tag@example.com"),
+        ] {
+            let view = unsafe { type_text(session, input) };
+            assert_eq!(view["reading"], expected);
+            assert_eq!(view["display_text"], expected);
+            assert_eq!(view["raw_ascii"], input);
+            assert_eq!(view["passthrough"], false);
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(commit["text"], expected);
+            assert_eq!(commit["reading"], expected);
+        }
 
         unsafe {
             kotoha_session_free(session);
@@ -3089,11 +3096,13 @@ mod tests {
             kotoha_session_set_context(session, app.as_ptr(), left.as_ptr(), true);
         }
         assert!(!unsafe { kotoha_session_is_composing(session) });
-        let view = unsafe { take_json(kotoha_session_key_ascii(session, b'!')) };
-        assert_eq!(view["passthrough"], true);
-        assert_eq!(view["is_password_field"], true);
-        assert_eq!(view["display_text"], "");
-        assert_eq!(view["raw_ascii"], "");
+        for &ch in b"!?" {
+            let view = unsafe { take_json(kotoha_session_key_ascii(session, ch)) };
+            assert_eq!(view["passthrough"], true);
+            assert_eq!(view["is_password_field"], true);
+            assert_eq!(view["display_text"], "");
+            assert_eq!(view["raw_ascii"], "");
+        }
 
         unsafe {
             kotoha_session_free(session);
