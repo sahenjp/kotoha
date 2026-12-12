@@ -66,12 +66,10 @@ if(BUILD_TESTING)
         "Optional real mozc.kdict used by the neural worker smoke test")
     set(KOTOHA_NEURAL_TEST_GGUF "" CACHE FILEPATH
         "Optional real GGUF used by the neural worker smoke test")
-    if(NOT KOTOHA_NEURAL_TEST_KDICT AND NOT DEFINED ENV{KOTOHA_TEST_KDICT}
-       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../data/mozc.kdict")
-        set(KOTOHA_NEURAL_TEST_KDICT "${CMAKE_CURRENT_SOURCE_DIR}/../../data/mozc.kdict")
-    endif()
+    # Keep the checkout fallback separate so ctest can override it at runtime.
     add_test(NAME neural_worker
-        COMMAND test_neural_worker "${KOTOHA_NEURAL_TEST_KDICT}" "${KOTOHA_NEURAL_TEST_GGUF}")
+        COMMAND test_neural_worker "${KOTOHA_NEURAL_TEST_KDICT}" "${KOTOHA_NEURAL_TEST_GGUF}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../../data/mozc.kdict")
     set_tests_properties(neural_worker PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
     set(KOTOHA_TEST_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/test.kdict")

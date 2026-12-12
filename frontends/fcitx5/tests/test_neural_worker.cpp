@@ -105,6 +105,9 @@ std::string argumentOrEnv(int argc, char **argv, int index, const char *envName)
 int main(int argc, char **argv) {
     std::string dict = argumentOrEnv(argc, argv, 1, "KOTOHA_TEST_KDICT");
     std::string model = argumentOrEnv(argc, argv, 2, "KOTOHA_TEST_GGUF");
+    if (dict.empty() && argc > 3) {
+        dict = argv[3];
+    }
     if (dict.empty() || model.empty() || !std::filesystem::is_regular_file(dict) ||
         !std::filesystem::is_regular_file(model)) {
         std::cout << "SKIP neural worker smoke: real dictionary or GGUF is unavailable\n";
