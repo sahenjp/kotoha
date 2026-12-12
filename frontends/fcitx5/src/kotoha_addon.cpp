@@ -474,21 +474,17 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
                               ? utf8ByteOffsetForChars(preeditStr, view.cursorChar)
                               : preeditStr.size();
     preedit.setCursor(static_cast<int>(cursor));
-    panel.setPreedit(preedit);
-    panel.setClientPreedit(preedit);
+    if (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
+        panel.setClientPreedit(preedit);
+    } else {
+        panel.setPreedit(preedit);
+    }
     if (!view.candidates.empty()) {
         auto candidates = std::make_unique<fcitx::CommonCandidateList>();
         const size_t pageSize = std::min(view.maxCandidates, size_t{9});
         candidates->setPageSize(static_cast<int>(pageSize));
-        std::vector<std::string> labels;
-        for (size_t i = 1; i <= pageSize; ++i) {
-            if (view.mode == "Selecting") {
-                labels.push_back(std::to_string(i) + ".");
-            } else {
-                labels.emplace_back();
-            }
-        }
-        candidates->setLabels(labels);
+        candidates->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
+        candidates->setLabels({"1. ", "2. ", "3. ", "4. ", "5. ", "6. ", "7. ", "8. ", "9. "});
         for (size_t index = 0; index < view.candidates.size(); ++index) {
             candidates->append<KotohaCandidateWord>(this, index, view.candidates[index]);
         }
