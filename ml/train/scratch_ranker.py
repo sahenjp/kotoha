@@ -32,6 +32,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ml.bench.datasets import SUITES, load_kotoha_hard, load_suite, resolve_ajimee_path
+from ml.bench.eval_runner import file_sha256, suite_dataset_path
 from ml.bench.metrics import aggregate_metrics, score_item
 from ml.train.colab_train_kotoha_v2 import kata_to_hira, load_banned_strings, normalize_text
 
@@ -707,15 +708,20 @@ def evaluate(args: argparse.Namespace, device: torch.device) -> None:
     started = time.perf_counter()
     predictor = Predictor.load(args.checkpoint, device)
     suites, rows = {}, []
+    datasets = {}
     names = SUITES if args.suite == "all" else (args.suite,)
     with Lattice(args.binary, args.dict) as lattice:
         for _ in range(3):
             sample = lattice.convert("きょうはいいてんきです", "")
             predictor.rerank("きょうはいいてんきです", "", sample)
         for name in names:
-            items = load_suite(name, ajimee_path=args.ajimee_path)
+            dataset_path = suite_dataset_path(name, args.ajimee_path).resolve()
+            items = load_suite(name, ajimee_path=dataset_path, hard_path=dataset_path)
             if not items:
                 raise ValueError(f"suite {name!r} produced no items")
+            datasets[name] = {
+                "path": str(dataset_path), "sha256": file_sha256(dataset_path), "items": len(items),
+            }
             records = []
             for item in items:
                 t0 = time.perf_counter()
@@ -747,9 +753,13 @@ def evaluate(args: argparse.Namespace, device: torch.device) -> None:
             suites[name] = {"overall": summary.pop("overall"), "subgroups": summary, "items": records}
 
     payload = {
-        "config": {"backend": "scratch_ranker", "suite": args.suite, "device": str(device),
-                   "model": str(args.checkpoint), "rank_prior": predictor.prior, "nbest": NBEST},
-        "wall_s": time.perf_counter() - started, "suites": suites, "rows": rows,
+        "config": {
+            "backend": "scratch_ranker", "suite": args.suite, "device": str(device),
+            "model": str(args.checkpoint), "rank_prior": predictor.prior, "nbest": NBEST,
+            "parameters": sum(weight.numel() for weight in predictor.model.parameters()),
+            "send_metadata": False,
+        },
+        "datasets": datasets, "wall_s": time.perf_counter() - started, "suites": suites, "rows": rows,
     }
     if args.out:
         with atomic_output(args.out) as temporary:
@@ -769,7 +779,9 @@ def parser() -> argparse.ArgumentParser:
     commands = result.add_subparsers(dest="command", required=True)
     training = commands.add_parser("train", help="prepare lattice lists and fit a character model")
     inference = commands.add_parser("infer", help="rerank JSONL requests")
-    evaluation = commands.add_parser("eval", help="test official suites using exact benchmark matching")
+    evaluation = commands.add_parser(
+        "eval", help="score the official suites using only reading and preceding context",
+    )
     for command in (training, inference, evaluation):
         command.add_argument("--binary", type=Path, default=ROOT / "target/release/kotoha-cli")
         command.add_argument("--dict", type=Path, default=ROOT / "data/mozc.kdict")

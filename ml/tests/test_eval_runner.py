@@ -60,7 +60,7 @@ def _kotoha_args(*extra: str) -> list[str]:
 class TestKotohaProvenance:
     """``kotoha_cli`` runs report the child CLI's settings, not llama-server's."""
 
-    def test_defaults_come_from_the_kotoha_cli(self) -> None:
+    def test_default_lattice_leaves_neural_settings_unset(self) -> None:
         args = build_parser().parse_args(_kotoha_args())
         provenance = backend_provenance(args)
         assert provenance["binary"] == "/opt/kotoha/kotoha-cli"
@@ -68,22 +68,35 @@ class TestKotohaProvenance:
         assert provenance["model_name"] is None
         assert provenance["mode"] == "lattice"
         assert provenance["mode_source"] == "cli-default"
-        assert provenance["ngl"] == 99
-        assert provenance["ngl_source"] == "cli-default"
-        assert provenance["threads"] == 4
-        assert provenance["threads_source"] == "cli-default"
+        assert provenance["ngl"] is None
+        assert provenance["ngl_source"] is None
+        assert provenance["threads"] is None
+        assert provenance["threads_source"] is None
         assert provenance["device"] is None
         assert provenance["extra_args"] == []
         assert provenance["send_metadata"] is False
 
     def test_runner_server_flags_are_not_attributed_to_kotoha(self) -> None:
         args = build_parser().parse_args(
-            _kotoha_args("--ngl", "0", "--threads", "8", "--device", "Vulkan0")
+            _kotoha_args(
+                "--extra-arg=--model=/data/synth.gguf",
+                "--ngl", "0", "--threads", "8", "--device", "Vulkan0",
+            )
         )
         provenance = backend_provenance(args)
         assert provenance["ngl"] == 99
         assert provenance["threads"] == 4
         assert provenance["device"] is None
+
+    def test_explicit_lattice_keeps_raw_args_and_clears_neural_settings(self) -> None:
+        extra_args = ["--model", "/data/synth.gguf", "--mode=lattice", "--ngl=0", "--threads", "8"]
+        args = build_parser().parse_args(_kotoha_args(*(f"--extra-arg={arg}" for arg in extra_args)))
+        provenance = backend_provenance(args)
+
+        assert (provenance["mode"], provenance["mode_source"]) == ("lattice", "cli-arg")
+        assert provenance["extra_args"] == args.extra_args == extra_args
+        for field in ("model", "model_name", "ngl", "ngl_source", "threads", "threads_source"):
+            assert provenance[field] is None
 
     def test_model_separate_value_form(self) -> None:
         args = build_parser().parse_args(

@@ -20,14 +20,13 @@ kotoha_hard category) and optionally writes the same numbers to JSON.
 The written JSON carries the provenance of the conversions that produced it:
 
 ``config``
-    the backend the run actually used. For ``kotoha_cli`` that is the model
-    passed through ``--extra-arg=--model`` (either ``--model X`` or
-    ``--model=X``), the binary, ``--extra-arg`` list, ``--send-metadata``, and
-    the effective ``--ngl`` / ``--threads`` / ``--mode`` of the child CLI,
-    flagged ``cli-arg`` when the run passed them or ``cli-default`` when the
-    Kotoha CLI default applied. The runner's own ``--ngl`` / ``--threads`` /
-    ``--device`` are ``llama-server`` settings and are not reported for
-    ``kotoha_cli``.
+    the backend the run actually used. For ``kotoha_cli`` this includes the
+    binary, ``--extra-arg`` list, ``--send-metadata``, and effective mode,
+    flagged ``cli-arg`` when the run passed it or ``cli-default`` when the
+    Kotoha CLI default applied. Neural modes include the model and the
+    effective ``--ngl`` / ``--threads`` with their sources. Lattice mode sets
+    those neural fields to null. The runner's own ``--ngl`` / ``--threads`` /
+    ``--device`` describe ``llama-server``.
 ``datasets``
     resolved path, SHA-256 and item count of every corpus file read.
 ``exact``
@@ -130,6 +129,10 @@ def backend_provenance(args: argparse.Namespace) -> dict[str, Any]:
         mode_source = "cli-arg" if mode is not None else "cli-default"
         if mode is None:
             mode = "speculative" if model else "lattice"
+        if mode == "lattice":
+            model = None
+            ngl, ngl_source = None, None
+            threads, threads_source = None, None
         return {
             "binary": str(args.binary) if args.binary else None,
             "model": model,
