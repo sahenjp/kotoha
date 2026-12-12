@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 use kotoha_config::{CompositionStyle, KotohaConfig};
 #[cfg(feature = "neural")]
 use kotoha_context::domain_dynamic_entries;
+use kotoha_context::manager::truncate_tail;
 use kotoha_context::{
     AppDomain, ContextManager, ContextSnapshot, HistoryDb, SpecialDictOptions,
     SystemClipboardProvider, UserDict, spawn_background_refresh_if_stale,
@@ -66,6 +67,9 @@ use config::{
 /// Verifier rounds per explicit conversion.
 #[cfg(feature = "neural")]
 const NEURAL_MAX_ROUNDS: usize = 3;
+/// Committed text retained as fallback left context when the focused
+/// application cannot report surrounding text.
+const PREVIOUS_COMMITTED_CONTEXT_CHARS: usize = 48;
 /// Minimum spacing between opt-in clipboard reads; the addon calls
 /// `set_context` on every key event and clipboard helpers must not run per keystroke.
 const CLIPBOARD_INGEST_INTERVAL: Duration = Duration::from_secs(2);
@@ -90,6 +94,7 @@ pub struct KotohaSession {
     live: LiveSession,
     embedding: EmbeddingPredictor,
     previous_committed_surface: Option<String>,
+    previous_transition_surface: Option<String>,
     selected_context_prediction: Option<(String, String)>,
     app_program: String,
     surrounding_left: String,
@@ -282,6 +287,7 @@ impl KotohaSession {
             live: LiveSession::with_options(session_options_from_config(&config)),
             embedding: EmbeddingPredictor::new(),
             previous_committed_surface: None,
+            previous_transition_surface: None,
             selected_context_prediction: None,
             app_program: String::new(),
             surrounding_left: String::new(),
@@ -335,8 +341,11 @@ impl KotohaSession {
             }
             configure_context(context, &config, Some(&self.config));
         }
-        if history_transition || !config.enable_auto_learning {
+        if history_transition {
             self.previous_committed_surface = None;
+        }
+        if history_transition || !config.enable_auto_learning {
+            self.previous_transition_surface = None;
         }
         if history_transition && !config.enable_history {
             self.embedding = EmbeddingPredictor::new();
@@ -485,6 +494,23 @@ impl KotohaSession {
                 .is_some_and(ContextManager::is_sensitive)
     }
 
+    fn effective_left_context<'a>(&'a self, snapshot: &'a ContextSnapshot) -> &'a str {
+        if !self.surrounding_left.is_empty() {
+            return snapshot.left_context.as_str();
+        }
+        self.previous_committed_surface
+            .as_deref()
+            .filter(|previous| !previous.is_empty())
+            .unwrap_or(snapshot.left_context.as_str())
+    }
+
+    fn append_previous_committed_surface(&mut self, surface: &str) {
+        let mut committed = self.previous_committed_surface.take().unwrap_or_default();
+        committed.push_str(surface);
+        let committed = truncate_tail(&committed, PREVIOUS_COMMITTED_CONTEXT_CHARS);
+        self.previous_committed_surface = (!committed.is_empty()).then_some(committed);
+    }
+
     /// Reading the composition will hold once `extra` romaji arrives, so the
     /// snapshot describes the text the lattice is about to convert.
     fn predicted_reading(&self, extra: &str) -> String {
@@ -603,11 +629,8 @@ impl KotohaSession {
         if view.mode != SessionMode::Selecting || view.reading.is_empty() {
             return;
         }
-        if should_bypass_neural(
-            &view.reading,
-            &snapshot.left_context,
-            self.lattice_draft(&view),
-        ) {
+        let left_context = self.effective_left_context(snapshot);
+        if should_bypass_neural(&view.reading, left_context, self.lattice_draft(&view)) {
             return;
         }
         let dict = Arc::clone(&self.dict);
@@ -642,8 +665,7 @@ impl KotohaSession {
         } else {
             neural_app_domain(self.prompt_format, snapshot.app_domain)
         };
-        let input =
-            PromptInput::new(&view.reading, &snapshot.left_context).with_metadata(app_domain, &rag);
+        let input = PromptInput::new(&view.reading, left_context).with_metadata(app_domain, &rag);
         match converter.convert_with_metadata(input, self.prompt_format, &ConvertOptions::default())
         {
             Ok(conversion) => {
@@ -678,12 +700,17 @@ impl KotohaSession {
             .iter()
             .map(|segment| segment.surface.as_str())
             .collect::<String>();
+        let fallback_context = if self.surrounding_left.is_empty() {
+            self.previous_committed_surface.as_deref().unwrap_or("")
+        } else {
+            self.surrounding_left.as_str()
+        };
         let context = self
             .last_snapshot
             .as_ref()
-            .map(|snapshot| snapshot.left_context.as_str())
+            .map(|snapshot| self.effective_left_context(snapshot))
             .filter(|left| !left.is_empty())
-            .unwrap_or(&self.surrounding_left);
+            .unwrap_or(fallback_context);
         let Some(surface) =
             sanitize_with_context(&view.reading, &lattice_surface, &surface, context)
         else {
@@ -980,31 +1007,34 @@ impl KotohaSession {
             warn_once(|| format!("history write failed ({error}); continuing without learning"));
             return;
         }
-        if !self.config.enable_auto_learning || !context.history_enabled() {
-            return;
-        }
         let surface = text.trim();
         let reading = kotoha_context::history::normalize_reading(reading);
         if surface.is_empty() || reading.is_empty() {
             return;
         }
-        if let Some(previous) = self.previous_committed_surface.as_deref()
-            && context
-                .history()
-                .predict_next_words(previous, &reading, context.app_domain(), 16)
-                .is_ok_and(|candidates| {
-                    candidates.iter().any(|candidate| {
-                        candidate.reading == reading && candidate.surface == surface
+        if self.config.enable_auto_learning && context.history_enabled() {
+            if let Some(previous) = self.previous_transition_surface.as_deref()
+                && context
+                    .history()
+                    .predict_next_words(previous, &reading, context.app_domain(), 16)
+                    .is_ok_and(|candidates| {
+                        candidates.iter().any(|candidate| {
+                            candidate.reading == reading && candidate.surface == surface
+                        })
                     })
-                })
-        {
-            // Observe transitions accepted by the history store's learning filters.
-            self.embedding
-                .observe_transition(previous, &reading, surface);
+            {
+                // Observe transitions accepted by the history store's learning filters.
+                self.embedding
+                    .observe_transition(previous, &reading, surface);
+            }
+            self.previous_transition_surface = (!surface
+                .ends_with(['。', '！', '？', '.', '!', '?'])
+                && surface.chars().count() <= context.max_context_chars())
+            .then(|| surface.to_owned());
+        } else {
+            self.previous_transition_surface = None;
         }
-        self.previous_committed_surface = (!surface.ends_with(['。', '！', '？', '.', '!', '?'])
-            && surface.chars().count() <= context.max_context_chars())
-        .then(|| surface.to_owned());
+        self.append_previous_committed_surface(surface);
     }
 
     fn decorated_view(&self) -> SessionView {
@@ -1960,16 +1990,17 @@ pub unsafe extern "C" fn kotoha_session_set_context(
         let program = c_string_lossy(app_program);
         let left = c_string_lossy(surrounding_left);
         let focus_changed = session.app_program != program;
-        if focus_changed
-            || (!left.is_empty()
-                && session
-                    .previous_committed_surface
-                    .as_ref()
-                    .is_some_and(|previous| {
-                        !left.trim_end_matches([' ', '\t']).ends_with(previous)
-                    }))
-        {
+        let context_mismatch = !left.is_empty()
+            && session
+                .previous_committed_surface
+                .as_ref()
+                .is_some_and(|previous| {
+                    let left = left.trim_end_matches([' ', '\t']);
+                    !left.ends_with(previous) && !previous.ends_with(left)
+                });
+        if focus_changed || context_mismatch {
             session.previous_committed_surface = None;
+            session.previous_transition_surface = None;
         }
         session.app_program = program;
         session.surrounding_left = left;
@@ -1990,6 +2021,7 @@ pub unsafe extern "C" fn kotoha_session_set_context(
         }
         if session.is_sensitive() {
             session.previous_committed_surface = None;
+            session.previous_transition_surface = None;
         }
     });
 }
@@ -2449,7 +2481,7 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
             .last_snapshot
             .as_deref()
             .filter(|_| !session.is_sensitive());
-        let context = snapshot.map_or("", |snapshot| snapshot.left_context.as_str());
+        let context = snapshot.map_or("", |snapshot| session.effective_left_context(snapshot));
         if should_bypass_neural(&view.reading, context, session.lattice_draft(&view)) {
             return ptr::null_mut();
         }
@@ -3668,6 +3700,97 @@ mod tests {
             assert!(json.get(key).is_some(), "request carries {key}");
         }
         json
+    }
+
+    #[test]
+    fn committed_sentence_survives_as_fallback_neural_context() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        set_app(session, "editor");
+
+        unsafe { type_text(session, "kyouhaame!") };
+        let first_commit = unsafe { take_json(kotoha_session_commit(session)) };
+        let first_text = first_commit["text"]
+            .as_str()
+            .expect("commit text")
+            .to_owned();
+        assert!(
+            first_text.ends_with('！'),
+            "commit ends a sentence: {first_text}"
+        );
+        assert_eq!(
+            unsafe { &*session }.previous_committed_surface.as_deref(),
+            Some(first_text.as_str())
+        );
+
+        set_app(session, "editor");
+        assert_eq!(
+            unsafe { &*session }.previous_committed_surface.as_deref(),
+            Some(first_text.as_str()),
+            "an empty surrounding-text update keeps the rolling commit context"
+        );
+
+        unsafe { type_text(session, "kyou") };
+        let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+        assert_eq!(request["context"], first_text);
+
+        let second_commit = unsafe { take_json(kotoha_session_commit(session)) };
+        let second_text = second_commit["text"].as_str().expect("commit text");
+        let expected_context = format!("{first_text}{second_text}");
+        assert_eq!(
+            unsafe { &*session }.previous_committed_surface.as_deref(),
+            Some(expected_context.as_str()),
+            "the fallback is a rolling buffer, not only the latest phrase"
+        );
+
+        set_app(session, "other-editor");
+        assert_eq!(
+            unsafe { &*session }.previous_committed_surface.as_deref(),
+            None,
+            "a real application focus change drops the rolling context"
+        );
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn previous_committed_context_is_bounded_to_the_recent_tail() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        set_app(session, "editor");
+
+        let first = format!("{}。", "あ".repeat(40));
+        let second = "い".repeat(20);
+        unsafe {
+            let session = &mut *session;
+            session.record_commit(&first, &first, false);
+            session.record_commit(&second, &second, false);
+            let rolling = session
+                .previous_committed_surface
+                .as_deref()
+                .expect("rolling context");
+            assert_eq!(rolling.chars().count(), PREVIOUS_COMMITTED_CONTEXT_CHARS);
+            assert!(
+                rolling.contains('。'),
+                "sentence punctuation survives: {rolling}"
+            );
+            assert!(
+                rolling.ends_with(&second),
+                "recent commit is kept: {rolling}"
+            );
+        }
+
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
     }
 
     #[test]
