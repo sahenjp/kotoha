@@ -1027,3 +1027,129 @@ fn live_ascii_prefix_single_kana_does_not_convert_in_preedit() {
     assert!(commit.text.starts_with("1,000え"), "got {}", commit.text);
     assert!(!commit.text.contains('絵'));
 }
+
+fn japanese_lexicon() -> MemoryLexicon {
+    let mut dict = MemoryLexicon::new();
+    dict.insert("にち", "日", 2011, 2011, 1800);
+    dict
+}
+
+#[test]
+fn dates_and_counters_preserve_style_and_boundaries() {
+    let dict = japanese_lexicon();
+    for (reading, expected, kanji) in [
+        (
+            "にせんにじゅうよねんしがつはつか",
+            "2024年4月20日",
+            "二〇二四年四月二十日",
+        ),
+        ("じゅうにがつさんじゅうにち", "12月30日", "十二月三十日"),
+        ("はっぴゃくにじゅうごてん", "825点", "八百二十五点"),
+        ("１１がつみっか", "１１月３日", "十一月三日"),
+        ("6月ついたち", "6月1日", "六月一日"),
+    ] {
+        let paths = Lattice.convert_nbest(&dict, reading, 8, Default::default());
+        assert_eq!(paths[0].surface, expected);
+        assert!(!paths[0].nodes[0].is_unknown);
+        assert!(paths.iter().any(|p| p.surface == kanji));
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.surface == kotoha_core::to_fullwidth(expected))
+        );
+        assert_eq!(
+            Lattice.convert_nbest(&dict, reading, 1, Default::default())[0],
+            paths[0]
+        );
+        let forced = Lattice.convert_nbest(
+            &dict,
+            reading,
+            3,
+            ConvertOptions {
+                prefix_constraint: Some(kanji),
+                ..Default::default()
+            },
+        );
+        assert_eq!(forced[0].surface, kanji);
+    }
+    let month = "ごがつ";
+    let date = format!("{month}むいか");
+    let split = Lattice.convert_nbest(
+        &dict,
+        &date,
+        5,
+        ConvertOptions {
+            forced_boundaries: &[month.len()],
+            ..Default::default()
+        },
+    );
+    assert!(!split.is_empty());
+    for p in &split {
+        assert_path(&dict, &date, p, &[month.len()]);
+    }
+    for reading in ["0007ねん", "13がつ", "32にち", "12345てん"] {
+        let result = Lattice.convert_nbest(&dict, reading, 1, Default::default());
+        // The literal number may still combine with a dictionary counter.
+        assert!(result[0].nodes.iter().all(|n| n.lid != 2044));
+        assert!(
+            result[0]
+                .surface
+                .starts_with(reading.trim_end_matches(|c: char| !c.is_ascii_digit()))
+        );
+    }
+}
+
+#[test]
+fn loanwords_and_initialisms_do_not_absorb_particles() {
+    let mut dict = japanese_lexicon();
+    dict.insert("・", "・", 2644, 2644, 100);
+    dict.insert("が", "が", 369, 369, 0);
+    dict.insert("(", "(", 2656, 2656, 500);
+    dict.insert(")", ")", 2655, 2655, 500);
+    let paths = Lattice.convert_nbest(
+        &dict,
+        "・ふぃれーらが（えーびーわん）",
+        3,
+        Default::default(),
+    );
+    assert_eq!(paths[0].surface, "・フィレーラが（AB1）");
+    assert!(paths[0].nodes[1].is_unknown);
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.surface == "・フィレーラが（ＡＢ１）")
+    );
+    assert!(
+        paths[0]
+            .nodes
+            .iter()
+            .any(|n| n.surface == "（" && n.lid == 2656)
+    );
+}
+
+#[test]
+fn lexical_preferences_remain_overridable_and_keep_alternatives() {
+    let mut dict = japanese_lexicon();
+    dict.insert("べるが", "ベルが", 1, 1, 100);
+    dict.insert("なる", "なる", 2, 2, 300);
+    dict.insert("なる", "鳴る", 2, 2, 1000);
+    let reading = "べるがなる";
+    let paths = Lattice.convert_nbest(&dict, reading, 2, Default::default());
+    assert_eq!(paths[0].surface, "ベルが鳴る");
+    assert_eq!(paths[1].surface, "ベルがなる");
+    let boosts = HashMap::from([(("なる".to_owned(), "なる".to_owned()), -4000)]);
+    let boosted = Lattice.convert_nbest(
+        &dict,
+        reading,
+        1,
+        ConvertOptions {
+            history_boosts: Some(&boosts),
+            ..Default::default()
+        },
+    );
+    assert_eq!(boosted[0].surface, "ベルがなる");
+    assert_eq!(
+        Lattice.convert_nbest(&dict, "なる", 1, Default::default())[0].surface,
+        "なる"
+    );
+}

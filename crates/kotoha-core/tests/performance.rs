@@ -186,3 +186,69 @@ fn real_dictionary_lattice_embedding_and_typo_latencies() {
         percentile(&embedding_samples, 50.0)
     );
 }
+
+/// Context-free exact match on an external AJIMEE-Bench evaluation_items.json.
+#[test]
+#[ignore = "requires KOTOHA_TEST_KDICT and AJIMEE_BENCH_PATH"]
+fn ajimee_lattice() {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        input: String,
+        expected_output: Vec<String>,
+    }
+    let dict = CompiledDict::open(&PathBuf::from(
+        std::env::var_os("KOTOHA_TEST_KDICT").unwrap(),
+    ))
+    .unwrap();
+    let lexicon = DictLexicon(&dict);
+    let data = std::fs::read(std::env::var_os("AJIMEE_BENCH_PATH").unwrap()).unwrap();
+    let items: Vec<Item> = serde_json::from_slice(&data).unwrap();
+    assert!(!items.is_empty());
+    let mut top1 = 0;
+    let mut oracle32 = 0;
+    let mut oracle64 = 0;
+    let mut single = Vec::with_capacity(items.len() * 5);
+    let mut multi = Vec::with_capacity(items.len() * 5);
+    let readings: Vec<_> = items
+        .iter()
+        .map(|item| kotoha_core::kata_to_hira(&item.input))
+        .collect();
+    let convert =
+        |reading: &str, n| Lattice.convert_nbest(&lexicon, reading, n, ConvertOptions::default());
+    for (i, (item, reading)) in items.iter().zip(&readings).enumerate() {
+        let paths = convert(reading, 64);
+        assert_eq!(paths.first(), convert(reading, 1).first(), "item {i}");
+        let first32 = convert(reading, 32);
+        assert_eq!(first32, &paths[..32.min(paths.len())], "item {i}");
+        let rank = paths
+            .iter()
+            .position(|p| item.expected_output.contains(&p.surface))
+            .map_or(65, |i| i + 1);
+        top1 += usize::from(rank == 1);
+        oracle32 += usize::from(rank <= 32);
+        oracle64 += usize::from(rank <= 64);
+        if rank > 32 {
+            println!(
+                "miss@32 item={i} reading={reading} best={}",
+                paths[0].surface
+            );
+        }
+    }
+    for n in [1, 32] {
+        let samples = if n == 1 { &mut single } else { &mut multi };
+        for _ in 0..5 {
+            for reading in &readings {
+                let start = Instant::now();
+                black_box(convert(reading, n));
+                samples.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+    }
+    println!(
+        "items={} top1={top1} oracle32={oracle32} oracle64={oracle64} p50_us={:.2} n32_p50_us={:.2}",
+        items.len(),
+        percentile(&single, 50.),
+        percentile(&multi, 50.)
+    );
+}

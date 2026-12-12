@@ -109,7 +109,6 @@ pub struct CompiledDict {
     entry_count: usize,
     trie_node_count: usize,
     trie_edge_count: usize,
-    surfaces_valid_utf8: bool,
 }
 
 impl CompiledDict {
@@ -151,7 +150,6 @@ impl CompiledDict {
             entry_count: header.entry_count as usize,
             trie_node_count: header.trie_node_count as usize,
             trie_edge_count: header.trie_edge_count as usize,
-            surfaces_valid_utf8: true,
         };
         dict.validate_computed_sections()?;
         Ok(dict)
@@ -267,18 +265,15 @@ impl CompiledDict {
     where
         F: FnMut(usize, EntryRef<'a>),
     {
-        let mut node_index = 0_usize;
+        let Some(mut node) = self.node(0) else { return };
         for (byte_index, ch) in reading.char_indices() {
-            let Some(node) = self.node(node_index) else {
-                return;
-            };
             let Some(child_index) = self.find_child(node, u32::from(ch)) else {
                 return;
             };
-            node_index = child_index;
-            let Some(node) = self.node(node_index) else {
+            let Some(child) = self.node(child_index) else {
                 return;
             };
+            node = child;
             let byte_end = byte_index + ch.len_utf8();
             self.for_each_entry_at_node(node, |entry| f(byte_end, entry));
         }
@@ -553,47 +548,31 @@ impl CompiledDict {
         let Some(entry_end) = entry_start.checked_add(entry_len) else {
             return;
         };
-        if entry_end > self.entry_count {
+        if entry_end > self.entry_count || entry_len == 0 {
             return;
         }
-        for index in entry_start..entry_end {
-            if let Some(entry) = self.entry(index) {
-                f(entry);
-            }
-        }
-    }
-
-    fn entry(&self, index: usize) -> Option<EntryRef<'_>> {
-        if index >= self.entry_count {
-            return None;
-        }
-        let offset = self.entries_offset + index * PACKED_ENTRY_SIZE;
+        // Header validation bounds both sections. Check the entry range
+        // once per trie node, then decode fixed-size records.
         let bytes = self.bytes();
-        let surface_off = usize::try_from(read_u32(bytes, offset)?).ok()?;
-        let surface_len = usize::from(read_u16(bytes, offset + 4)?);
-        let lid = read_u16(bytes, offset + 6)?;
-        let rid = read_u16(bytes, offset + 8)?;
-        let cost = read_i16(bytes, offset + 10)?;
-        let surface_end = surface_off.checked_add(surface_len)?;
-        let surface = if self.surfaces_valid_utf8 {
-            let surface_bytes = slice_at(bytes, self.surfaces_offset, self.surfaces_len)?;
-            // SAFETY: `validate_header` proves the complete surfaces section is
-            // valid UTF-8 before `surfaces_valid_utf8` is set. `str::get` still
-            // checks entry boundaries and length, so corrupt entry offsets cannot
-            // slice outside the section or split a scalar value.
-            let surfaces = unsafe { std::str::from_utf8_unchecked(surface_bytes) };
-            surfaces.get(surface_off..surface_end)?
-        } else {
-            let surface_start = self.surfaces_offset.checked_add(surface_off)?;
-            let surface_bytes = slice_at(bytes, surface_start, surface_len)?;
-            std::str::from_utf8(surface_bytes).unwrap_or("")
-        };
-        Some(EntryRef {
-            surface,
-            lid,
-            rid,
-            cost,
-        })
+        let begin = self.entries_offset + entry_start * PACKED_ENTRY_SIZE;
+        let end = self.entries_offset + entry_end * PACKED_ENTRY_SIZE;
+        let section = &bytes[self.surfaces_offset..self.surfaces_offset + self.surfaces_len];
+        // SAFETY: validate_header checks UTF-8 across this entire section.
+        // str::get below also checks individual offsets and character boundaries.
+        let surfaces = unsafe { std::str::from_utf8_unchecked(section) };
+        for raw in bytes[begin..end].as_chunks::<PACKED_ENTRY_SIZE>().0 {
+            let start = read_u32(raw, 0).unwrap() as usize;
+            let len = usize::from(read_u16(raw, 4).unwrap());
+            let Some(surface) = surfaces.get(start..start.saturating_add(len)) else {
+                continue;
+            };
+            f(EntryRef {
+                surface,
+                lid: read_u16(raw, 6).unwrap(),
+                rid: read_u16(raw, 8).unwrap(),
+                cost: read_i16(raw, 10).unwrap(),
+            });
+        }
     }
 }
 

@@ -203,3 +203,20 @@ fn compile_mozc_dir_merges_overlays_and_compiles_rules() {
     assert!(!dict.is_segment_boundary(1, 2));
     assert!(dict.is_segment_boundary(2, 1));
 }
+
+#[test]
+fn invalid_surface_offsets_skip_only_the_bad_record() {
+    let original = fixture_bytes(&[
+        InputEntry::new("あ", "阿", 1, 1, 10),
+        InputEntry::new("あ", "亜", 1, 1, 20),
+    ]);
+    let offset = u64::from_le_bytes(original[64..72].try_into().unwrap()) as usize;
+    for invalid in [1u32, u32::MAX] {
+        let mut bytes = original.clone();
+        bytes[offset..offset + 4].copy_from_slice(&invalid.to_le_bytes());
+        let dict = CompiledDict::from_bytes(bytes).unwrap();
+        let matches = dict.exact_lookup("あ");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].surface, "亜");
+    }
+}

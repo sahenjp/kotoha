@@ -1,5 +1,8 @@
 //! Exact shortest paths over dictionary entries and unknown tokens.
 
+mod japanese;
+mod numbers;
+
 use crate::lexicon::Lexicon;
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -137,7 +140,7 @@ pub struct LatticeNode {
     pub surface: String,
     pub lid: u16,
     pub rid: u16,
-    /// Includes the optional history adjustment.
+    /// Includes lexical priors and the optional history adjustment.
     pub word_cost: i64,
     pub is_unknown: bool,
 }
@@ -191,7 +194,7 @@ impl Lattice {
         if limit == 1 {
             return search.best_path().into_iter().collect();
         }
-        search.nbest(limit)
+        search.nbest(limit, lexicon)
     }
 }
 
@@ -260,6 +263,8 @@ struct Search<'a> {
     states: Vec<State<'a>>,
     eos: Option<usize>,
     keep_incoming: bool,
+    // Unconstrained A* can reconstruct edges lazily at the few nodes it visits.
+    all_at: Vec<Vec<usize>>,
 }
 
 impl<'a> Search<'a> {
@@ -292,6 +297,13 @@ impl<'a> Search<'a> {
             states,
             eos: None,
             keep_incoming,
+            all_at: if keep_incoming && prefix.is_empty() {
+                let mut all = vec![Vec::new(); reading.len() + 1];
+                all[0].push(0);
+                all
+            } else {
+                Vec::new()
+            },
         };
         let mut ending_at = vec![Vec::new(); char_count + 1];
         ending_at[0].push(0);
@@ -304,11 +316,15 @@ impl<'a> Search<'a> {
             .skip_while(|&offset| offset == 0)
             .peekable();
         let mut run_ends = RunEnds::default();
+        let mozc = !reading.is_empty() && japanese::mozc(lexicon);
+        let has_loanwords = reading.contains(['ー', 'ゔ', 'ぁ', 'ぃ', 'ぇ', 'ぉ']);
         let mut active_progress = HashMap::new();
         const TRANSITION_TABLE_SIZE: usize = 256;
         let mut transition_slots = vec![0_u32; TRANSITION_TABLE_SIZE];
         let mut transition_data = vec![(0_u16, 0_i64, 0_usize); TRANSITION_TABLE_SIZE];
         let mut transition_stamp = 0_u32;
+        // Direct-mapped hint only. A collision falls back to the full RID scan.
+        let mut last_rid = [0usize; 512];
         let boost_lookup: Option<HashMap<(&str, &str), i32>> = options
             .history_boosts
             .filter(|boosts| !boosts.is_empty())
@@ -369,110 +385,90 @@ impl<'a> Search<'a> {
                 };
 
                 if prefix.is_empty() {
-                    let mut best = None;
-                    let mut incoming = if search.keep_incoming {
-                        Vec::with_capacity(ending_at[index].len())
+                    let hash = (node.lid as usize)
+                        .wrapping_mul(0x9e37_79b9)
+                        .wrapping_add(transition_stamp as usize)
+                        & (TRANSITION_TABLE_SIZE - 1);
+                    let mut slot = hash;
+                    let mut cached = None;
+                    let mut empty_slot = None;
+                    for _ in 0..TRANSITION_TABLE_SIZE {
+                        if transition_slots[slot] != transition_stamp {
+                            empty_slot = Some(slot);
+                            break;
+                        }
+                        if transition_data[slot].0 == node.lid {
+                            let (_, cost, prev) = transition_data[slot];
+                            cached = Some((cost, prev));
+                            break;
+                        }
+                        slot = (slot + 1) & (TRANSITION_TABLE_SIZE - 1);
+                    }
+                    let (base_cost, best_prev) = if let Some(cached) = cached {
+                        cached
                     } else {
-                        Vec::new()
-                    };
-                    if search.keep_incoming {
+                        let mut best_base = None;
                         for &prev in &ending_at[index] {
                             let before = &search.states[prev];
-                            let edge_cost =
-                                i64::from(lexicon.connection_cost(before.node.rid, node.lid))
-                                    + node.word_cost
-                                    + prefix_cost;
-                            let edge = Incoming {
-                                prev,
-                                cost: edge_cost,
-                            };
-                            incoming.push(edge);
-                            let total_cost = before.best_cost + edge_cost;
-                            if best.is_none_or(|(best_cost, _)| total_cost < best_cost) {
-                                best = Some((total_cost, prev));
+                            let total_cost = before.best_cost
+                                + i64::from(lexicon.connection_cost(before.node.rid, node.lid))
+                                + prefix_cost;
+                            if best_base.is_none_or(|(best_cost, _)| total_cost < best_cost) {
+                                best_base = Some((total_cost, prev));
                             }
                         }
+                        if let (Some(slot), Some((cost, prev))) = (empty_slot, best_base) {
+                            transition_slots[slot] = transition_stamp;
+                            transition_data[slot] = (node.lid, cost, prev);
+                        }
+                        match best_base {
+                            Some(best_base) => best_base,
+                            None => return,
+                        }
+                    };
+                    let best_cost = base_cost + node.word_cost;
+                    let end_char = node.end_char;
+                    let bucket = &mut ending_at[end_char];
+                    // Equal RIDs have identical continuations. Keep just the
+                    // cheapest one in the forward pass, even for N-best.
+                    let slot = (node.rid as usize ^ end_char.wrapping_mul(31)) & 511;
+                    let pos = last_rid[slot];
+                    let same = |&i: &usize| search.states[i].node.rid == node.rid;
+                    let old = if bucket.get(pos).is_some_and(same) {
+                        Some(pos)
                     } else {
-                        let hash = (node.lid as usize)
-                            .wrapping_mul(0x9e37_79b9)
-                            .wrapping_add(transition_stamp as usize)
-                            & (TRANSITION_TABLE_SIZE - 1);
-                        let mut slot = hash;
-                        let mut cached = None;
-                        let mut empty_slot = None;
-                        for _ in 0..TRANSITION_TABLE_SIZE {
-                            if transition_slots[slot] != transition_stamp {
-                                empty_slot = Some(slot);
-                                break;
-                            }
-                            if transition_data[slot].0 == node.lid {
-                                let (_, cost, prev) = transition_data[slot];
-                                cached = Some((cost, prev));
-                                break;
-                            }
-                            slot = (slot + 1) & (TRANSITION_TABLE_SIZE - 1);
-                        }
-                        let (base_cost, best_prev) = if let Some(cached) = cached {
-                            cached
-                        } else {
-                            let mut best_base = None;
-                            for &prev in &ending_at[index] {
-                                let before = &search.states[prev];
-                                let total_cost = before.best_cost
-                                    + i64::from(lexicon.connection_cost(before.node.rid, node.lid))
-                                    + prefix_cost;
-                                if best_base.is_none_or(|(best_cost, _)| total_cost < best_cost) {
-                                    best_base = Some((total_cost, prev));
-                                }
-                            }
-                            if let (Some(slot), Some((cost, prev))) = (empty_slot, best_base) {
-                                transition_slots[slot] = transition_stamp;
-                                transition_data[slot] = (node.lid, cost, prev);
-                            }
-                            match best_base {
-                                Some(best_base) => best_base,
-                                None => return,
-                            }
-                        };
-                        best = Some((base_cost + node.word_cost, best_prev));
+                        bucket.iter().position(same)
+                    };
+                    let state = State {
+                        node,
+                        prefix_len: 0,
+                        best_cost,
+                        best_prev,
+                        incoming: Vec::new(),
+                    };
+                    if search.keep_incoming {
+                        search.all_at[state.node.end].push(first);
                     }
-                    if let Some((best_cost, best_prev)) = best {
-                        search.states.push(State {
-                            node,
-                            prefix_len: 0,
-                            best_cost,
-                            best_prev,
-                            incoming,
-                        });
-                        let end_char = search.states[first].node.end_char;
-                        if search.keep_incoming {
-                            ending_at[end_char].extend(first..search.states.len());
-                        } else {
-                            let new_index = first;
-                            let new_rid = search.states[new_index].node.rid;
-                            let new_cost = search.states[new_index].best_cost;
-                            let mut insert = true;
-                            let mut replace = None;
-                            for (position, &previous_index) in
-                                ending_at[end_char].iter().enumerate()
-                            {
-                                if search.states[previous_index].node.rid == new_rid {
-                                    if new_cost < search.states[previous_index].best_cost {
-                                        replace = Some(position);
-                                    } else {
-                                        insert = false;
-                                    }
-                                    break;
-                                }
+                    if let Some(pos) = old {
+                        let previous = bucket[pos];
+                        if best_cost >= search.states[previous].best_cost {
+                            if search.keep_incoming {
+                                search.states.push(state);
                             }
-                            if let Some(position) = replace {
-                                ending_at[end_char].remove(position);
-                            }
-                            if insert {
-                                ending_at[end_char].push(new_index);
-                            }
+                            return;
+                        }
+                        // Preserve insertion order on ties with other RIDs.
+                        bucket.remove(pos);
+                        if !search.keep_incoming {
+                            search.states[previous] = state;
+                            last_rid[slot] = bucket.len();
+                            bucket.push(previous);
+                            return;
                         }
                     }
+                    last_rid[slot] = bucket.len();
+                    bucket.push(first);
+                    search.states.push(state);
                     return;
                 }
 
@@ -517,12 +513,109 @@ impl<'a> Search<'a> {
                         surface: Cow::Borrowed(entry.surface),
                         lid: entry.lid,
                         rid: entry.rid,
-                        word_cost: i64::from(entry.cost),
+                        word_cost: i64::from(entry.cost)
+                            + if mozc {
+                                japanese::adjustment(
+                                    &reading[..start],
+                                    &reading[start..end],
+                                    &reading[end..cut],
+                                    entry,
+                                )
+                            } else {
+                                0
+                            },
                         is_unknown: false,
                     });
                 }
             });
 
+            let suffix = &reading[start..cut];
+            let mut variant = |len: usize, surface: String, lid, rid, word_cost, is_unknown| {
+                add(Node {
+                    start,
+                    end: start + len,
+                    end_char: byte_to_char[start + len],
+                    surface: Cow::Owned(surface),
+                    lid,
+                    rid,
+                    word_cost,
+                    is_unknown,
+                });
+            };
+            if mozc {
+                if matches!(
+                    ch,
+                    'い' | 'に'
+                        | 'さ'
+                        | 'し'
+                        | 'よ'
+                        | 'ご'
+                        | 'ろ'
+                        | 'な'
+                        | 'は'
+                        | 'き'
+                        | 'く'
+                        | 'じ'
+                        | 'ひ'
+                        | 'せ'
+                ) || (numbers::is_digit(ch) && !reading[..start].ends_with(numbers::is_digit))
+                {
+                    numbers::variants(suffix, |len, surface, cost| {
+                        variant(
+                            len,
+                            surface,
+                            japanese::NUMBER,
+                            japanese::COUNTER,
+                            cost,
+                            false,
+                        )
+                    });
+                }
+                if suffix.len() >= 18
+                    && let Some((len, name)) = japanese::initialism(suffix)
+                {
+                    variant(
+                        len,
+                        crate::to_fullwidth(&name),
+                        japanese::NOUN,
+                        japanese::NOUN,
+                        10500,
+                        false,
+                    );
+                    variant(len, name, japanese::NOUN, japanese::NOUN, 8300, false);
+                }
+                if has_loanwords
+                    && (start == 0
+                        || reading[..start].ends_with([
+                            '・', '「', '（', '、', 'の', 'は', 'を', 'が', 'と', 'に',
+                        ]))
+                {
+                    japanese::loanword(
+                        suffix,
+                        reading[..start].ends_with('・'),
+                        |len, surface, cost| {
+                            variant(len, surface, japanese::NOUN, japanese::NOUN, cost, true)
+                        },
+                    );
+                }
+                if matches!(ch, '（' | '）' | '［' | '］' | '｛' | '｝') {
+                    lexicon.visit_prefix_matches(
+                        &crate::to_halfwidth(&reading[start..start + ch.len_utf8()]),
+                        &mut |_, entry| {
+                            if entry.surface.is_ascii() {
+                                variant(
+                                    ch.len_utf8(),
+                                    ch.to_string(),
+                                    entry.lid,
+                                    entry.rid,
+                                    i64::from(entry.cost),
+                                    false,
+                                );
+                            }
+                        },
+                    );
+                }
+            }
             for entry in &options.dynamic_entries {
                 if !entry.reading.is_empty() && reading[start..].starts_with(&entry.reading) {
                     let end = start + entry.reading.len();
@@ -557,7 +650,12 @@ impl<'a> Search<'a> {
         let end = reading.len();
         let eos = Node::sentinel(end, char_count, context.right_lid.unwrap_or(0), 0);
         let first = search.states.len();
-        for &prev in &ending_at[char_count] {
+        // EOS also needs the alternative surfaces with the same final RID.
+        let finals = search
+            .all_at
+            .get_mut(end)
+            .unwrap_or(&mut ending_at[char_count]);
+        for prev in std::mem::take(finals) {
             let before = &search.states[prev];
             // A shorter surface is legal when all its bytes matched the prefix.
             let suffix_cost = if prev != 0 && context.right_lid.is_none() {
@@ -615,37 +713,44 @@ impl<'a> Search<'a> {
         })
     }
 
-    fn nbest(&self, limit: usize) -> Vec<LatticePath> {
+    fn nbest(mut self, limit: usize, lexicon: &dyn Lexicon) -> Vec<LatticePath> {
         let Some(eos) = self.eos else {
             return Vec::new();
         };
         let mut found = Vec::new();
-        let mut visited = vec![HashSet::new(); self.states.len()];
+        let mut visited = HashSet::new();
+        let mut ranked = vec![false; self.states.len()];
         let mut agenda = BinaryHeap::new();
-        let mut traces = vec![Trace { next: None }];
-        agenda.push((
-            Reverse((self.states[eos].best_cost, false, eos, 0)),
-            String::new(),
-        ));
+        let mut traces = vec![Trace {
+            state: eos,
+            next: 0,
+            surface: std::rc::Rc::from(""),
+        }];
+        agenda.push(Reverse((self.states[eos].best_cost, false, eos, 0, 0)));
 
-        while let Some((Reverse((estimate, off_best, current, trace)), surface)) = agenda.pop() {
-            // At this state the heuristic is constant. The cheapest suffix
-            // with this surface dominates any later copy of the same suffix.
+        while let Some(Reverse((estimate, off_best, current, trace, sibling))) = agenda.pop() {
+            let tail = &traces[trace];
+            // Only the next-best sibling is queued. This avoids cloning a
+            // suffix and pushing every homophone for each partial path.
+            if trace != 0 {
+                let edges = &self.states[tail.state].incoming;
+                if let Some(next) = edges.get(sibling + 1) {
+                    let rank = estimate + next.cost - edges[sibling].cost;
+                    agenda.push(Reverse((rank, true, next.prev, trace, sibling + 1)));
+                }
+            }
+            if !visited.insert((current, tail.surface.clone())) {
+                continue;
+            }
             if current == 0 {
-                if visited[0].contains(&surface) {
-                    continue;
-                }
                 let mut nodes = Vec::new();
-                let mut cursor = traces[trace].next;
-                while let Some((state, index)) = cursor {
-                    if state != eos {
-                        nodes.push(self.states[state].node.to_public());
-                    }
-                    cursor = traces[index].next;
+                let mut cursor = trace;
+                while traces[cursor].state != eos {
+                    nodes.push(self.states[traces[cursor].state].node.to_public());
+                    cursor = traces[cursor].next;
                 }
-                visited[0].insert(surface.clone());
                 found.push(LatticePath {
-                    surface,
+                    surface: tail.surface.to_string(),
                     nodes,
                     total_cost: estimate,
                 });
@@ -654,36 +759,61 @@ impl<'a> Search<'a> {
                 }
                 continue;
             }
-            if !visited[current].insert(surface.clone()) {
-                continue;
-            }
 
             let state = &self.states[current];
-            let suffix_cost = estimate - state.best_cost;
             let next_trace = traces.len();
+            let mut surface = String::with_capacity(state.node.surface.len() + tail.surface.len());
+            surface.push_str(&state.node.surface);
+            surface.push_str(&tail.surface);
             traces.push(Trace {
-                next: Some((current, trace)),
+                state: current,
+                next: trace,
+                surface: surface.into(),
             });
-            let mut next_surface = String::with_capacity(state.node.surface.len() + surface.len());
-            next_surface.push_str(state.node.surface.as_ref());
-            next_surface.push_str(&surface);
-            for edge in &state.incoming {
-                let rank = suffix_cost + edge.cost + self.states[edge.prev].best_cost;
-                // Follow the Viterbi predecessor first on equal scores so
-                // the top path stays stable when callers change N.
-                let off_best = off_best || edge.prev != state.best_prev;
-                agenda.push((
-                    Reverse((rank, off_best, edge.prev, next_trace)),
-                    next_surface.clone(),
-                ));
+            // Rank incoming edges only on the first expansion. At a fixed
+            // node all prefix/word costs are constant across predecessors.
+            if !self.all_at.is_empty() && current != eos && state.incoming.is_empty() {
+                let edges = self.all_at[state.node.start]
+                    .iter()
+                    .map(|&prev| Incoming {
+                        prev,
+                        cost: i64::from(
+                            lexicon.connection_cost(self.states[prev].node.rid, state.node.lid),
+                        ),
+                    })
+                    .collect();
+                self.states[current].incoming = edges;
             }
+            if !ranked[current] {
+                ranked[current] = true;
+                let mut edges = std::mem::take(&mut self.states[current].incoming);
+                let best = self.states[current].best_prev;
+                for edge in &mut edges {
+                    edge.cost += self.states[edge.prev].best_cost;
+                }
+                edges.sort_unstable_by_key(|edge| (edge.cost, edge.prev != best, edge.prev));
+                let min = edges[0].cost;
+                for edge in &mut edges {
+                    edge.cost -= min;
+                }
+                self.states[current].incoming = edges;
+            }
+            agenda.push(Reverse((
+                estimate,
+                off_best,
+                self.states[current].best_prev,
+                next_trace,
+                0,
+            )));
         }
         found
     }
 }
 
 struct Trace {
-    next: Option<(usize, usize)>,
+    state: usize,
+    next: usize,
+    surface: std::rc::Rc<str>,
 }
 
 fn advance_prefix(prefix: &str, progress: usize, surface: &str) -> Option<usize> {
