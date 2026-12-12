@@ -435,6 +435,19 @@ impl KotohaSession {
         self.whole_candidates = self.compute_whole_candidates(&self.live.view().reading);
     }
 
+    fn drop_pending_romaji(&mut self) {
+        let pending_chars = self.live.view().pending_romaji.chars().count();
+        if pending_chars == 0 {
+            return;
+        }
+        let reading = self.live.view().reading;
+        self.apply_edit(&reading, |live, lexicon| {
+            for _ in 0..pending_chars {
+                live.backspace(lexicon);
+            }
+        });
+    }
+
     fn clear_selection_tracking(&mut self) {
         self.initial_selection_surface = None;
         self.selection_manual_choice = false;
@@ -879,10 +892,7 @@ impl KotohaSession {
     /// Candidate 0 converts the typed reading. The rest includes dictionary
     /// alternatives, prefix completions, and context predictions.
     fn build_live_suggestions(&self, view: &SessionView) -> Vec<(String, String)> {
-        if view.mode != SessionMode::LiveComposing
-            || !view.pending_romaji.is_empty()
-            || view.reading.is_empty()
-        {
+        if view.mode != SessionMode::LiveComposing || view.reading.is_empty() {
             return Vec::new();
         }
         let reading = view.reading.clone();
@@ -943,7 +953,8 @@ impl KotohaSession {
         }
         suggestions.truncate(self.config.max_candidates);
         if suggestions.len() < self.config.max_candidates && self.script_override.is_none() {
-            for prediction in self.context_predictions(&reading, &view.display_text) {
+            let display_without_pending = active_display_text(view);
+            for prediction in self.context_predictions(&reading, &display_without_pending) {
                 if suggestions
                     .iter()
                     .all(|(surface, _)| surface != &prediction.0)
@@ -2134,6 +2145,12 @@ fn select_visible_candidate(
     session.script_override = None;
     session.selected_context_prediction = None;
     if view.mode == SessionMode::LiveComposing {
+        if !view.pending_romaji.is_empty() {
+            session.drop_pending_romaji();
+            if session.live.view().mode != SessionMode::LiveComposing {
+                return false;
+            }
+        }
         convert_session(session, false);
         let converted = session.live.view();
         if converted.mode != SessionMode::Selecting
@@ -4048,23 +4065,32 @@ mod tests {
     }
 
     #[test]
-    fn mozc_pending_romaji_hides_suggestions_and_click_is_a_noop() {
+    fn mozc_pending_romaji_keeps_suggestions_and_click_drops_pending() {
         let path = fixture_path();
         let engine = engine_for_style(&path, None, CompositionStyle::Mozc);
         let session = session_for(engine);
-        let typed = unsafe { type_text(session, "kyoun") };
+        let complete = unsafe { type_text(session, "kyou") };
+        let typed = unsafe { type_text(session, "n") };
         assert_eq!(typed["pending_romaji"], "n");
         assert_eq!(typed["display_text"], "きょうn");
-        assert_eq!(typed["candidates"].as_array().expect("candidates").len(), 0);
+        assert_eq!(typed["candidates"], complete["candidates"]);
+        let candidates = typed["candidates"].as_array().expect("candidates");
+        assert!(!candidates.is_empty());
+        let selected_surface = candidates[0].as_str().expect("candidate text").to_owned();
 
         let clicked = unsafe { take_json(kotoha_session_select_candidate(session, 0)) };
-        assert_eq!(clicked["revision"], typed["revision"]);
-        assert_eq!(clicked["pending_romaji"], "n");
-        assert_eq!(clicked["display_text"], "きょうn");
-        assert_eq!(
-            clicked["candidates"].as_array().expect("candidates").len(),
-            0
+        assert_ne!(clicked["revision"], typed["revision"]);
+        assert_eq!(clicked["mode"], "Selecting");
+        assert_eq!(clicked["pending_romaji"], "");
+        assert_eq!(clicked["display_text"], selected_surface.as_str());
+        assert!(
+            !clicked["candidates"]
+                .as_array()
+                .expect("candidates")
+                .is_empty()
         );
+        let committed = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(committed["text"], selected_surface.as_str());
 
         unsafe {
             kotoha_session_free(session);
@@ -4074,23 +4100,32 @@ mod tests {
     }
 
     #[test]
-    fn live_pending_romaji_hides_suggestions_and_click_is_a_noop() {
+    fn live_pending_romaji_keeps_suggestions_and_click_drops_pending() {
         let path = fixture_path();
         let engine = engine_for_style(&path, None, CompositionStyle::Live);
         let session = session_for(engine);
-        let typed = unsafe { type_text(session, "kyoun") };
+        let complete = unsafe { type_text(session, "kyou") };
+        let typed = unsafe { type_text(session, "n") };
         assert_eq!(typed["pending_romaji"], "n");
         assert_eq!(typed["display_text"], "今日n");
-        assert_eq!(typed["candidates"].as_array().expect("candidates").len(), 0);
+        assert_eq!(typed["candidates"], complete["candidates"]);
+        let candidates = typed["candidates"].as_array().expect("candidates");
+        assert!(!candidates.is_empty());
+        let selected_surface = candidates[0].as_str().expect("candidate text").to_owned();
 
         let clicked = unsafe { take_json(kotoha_session_select_candidate(session, 0)) };
-        assert_eq!(clicked["revision"], typed["revision"]);
-        assert_eq!(clicked["pending_romaji"], "n");
-        assert_eq!(clicked["display_text"], "今日n");
-        assert_eq!(
-            clicked["candidates"].as_array().expect("candidates").len(),
-            0
+        assert_ne!(clicked["revision"], typed["revision"]);
+        assert_eq!(clicked["mode"], "Selecting");
+        assert_eq!(clicked["pending_romaji"], "");
+        assert_eq!(clicked["display_text"], selected_surface.as_str());
+        assert!(
+            !clicked["candidates"]
+                .as_array()
+                .expect("candidates")
+                .is_empty()
         );
+        let committed = unsafe { take_json(kotoha_session_commit(session)) };
+        assert_eq!(committed["text"], selected_surface.as_str());
 
         unsafe {
             kotoha_session_free(session);

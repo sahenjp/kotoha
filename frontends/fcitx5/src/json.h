@@ -329,7 +329,8 @@ struct SessionViewData {
     size_t maxCandidates = 9;
 
     bool showsCandidatePopup() const {
-        return valid && composing && !passthrough && mode == "Selecting" &&
+        return valid && composing && !passthrough &&
+               (mode == "LiveComposing" || mode == "Composing" || mode == "Selecting") &&
                !displayText.empty() && !candidates.empty();
     }
 };

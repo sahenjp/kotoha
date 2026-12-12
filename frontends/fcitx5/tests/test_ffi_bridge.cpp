@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
     ok &= view.displayText == "きょう" || fail("Mozc live preedit is not きょう: " + view.displayText);
     ok &= std::find(view.candidates.begin(), view.candidates.end(), "今日") != view.candidates.end() ||
           fail("Mozc live suggestions do not contain 今日");
-    ok &= !view.showsCandidatePopup() || fail("live suggestions opened the candidate popup");
+    ok &= view.showsCandidatePopup() || fail("live suggestions did not open the candidate popup");
     ok &= view.cursorChar == 3 || fail("initial cursor is not at the end");
     ok &= view.autoCommitOnCandidatePick && view.autoCommitOnSentenceEnd &&
               view.autoCommitOnFocusOut && view.shiftSpaceFullwidth ||
@@ -208,7 +208,7 @@ int main(int argc, char **argv) {
     ok &= std::find(view.candidates.begin(), view.candidates.end(), "今日") !=
               view.candidates.end() ||
           fail("default live suggestions do not contain 今日");
-    ok &= !view.showsCandidatePopup() || fail("default live conversion opened the popup");
+    ok &= view.showsCandidatePopup() || fail("default live conversion did not open the popup");
     if (!view.candidates.empty()) {
         const auto lastCandidate = view.candidates.back();
         view = viewFrom(kotoha_session_prev_candidate(liveSession));
@@ -259,8 +259,8 @@ int main(int argc, char **argv) {
 
     // Mozc-style Escape: back to the preedit first, clear only on the second.
     view = viewFrom(kotoha_session_escape(session));
-    ok &= view.mode == "LiveComposing" && !view.showsCandidatePopup() ||
-          fail("Escape did not close the popup and return to live composition");
+    ok &= view.mode == "LiveComposing" && view.showsCandidatePopup() ||
+          fail("Escape did not return to live composition with live candidates");
     ok &= view.displayText == "きょう" || fail("Escape dropped the typed text: " + view.displayText);
     view = viewFrom(kotoha_session_escape(session));
     ok &= view.mode == "Direct" || fail("the second Escape did not clear the composition");

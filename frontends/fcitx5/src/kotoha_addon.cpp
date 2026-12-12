@@ -259,6 +259,105 @@ std::optional<kotoha::CandidatePage> displayedCandidatePage(const fcitx::InputCo
     return std::nullopt;
 }
 
+bool sameText(const fcitx::Text &left, const fcitx::Text &right) {
+    if (left.cursor() != right.cursor() || left.size() != right.size()) {
+        return false;
+    }
+    for (size_t index = 0; index < left.size(); ++index) {
+        if (left.stringAt(index) != right.stringAt(index) ||
+            left.formatAt(index) != right.formatAt(index)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool sameCandidates(const fcitx::CandidateList *list,
+                    const std::vector<std::string> &candidates) {
+    const auto *bulk = list ? list->toBulk() : nullptr;
+    if (!bulk || bulk->totalSize() != static_cast<int>(candidates.size())) {
+        return false;
+    }
+    for (size_t index = 0; index < candidates.size(); ++index) {
+        if (bulk->candidateFromAll(static_cast<int>(index)).text().toString() !=
+            candidates[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool syncPreedit(fcitx::InputPanel &panel, const fcitx::Text &preedit, bool useClientPreedit) {
+    bool changed = false;
+    if (useClientPreedit) {
+        if (!sameText(panel.clientPreedit(), preedit)) {
+            panel.setClientPreedit(preedit);
+            changed = true;
+        }
+        if (!panel.preedit().empty()) {
+            panel.setPreedit(fcitx::Text());
+            changed = true;
+        }
+    } else {
+        if (!sameText(panel.preedit(), preedit)) {
+            panel.setPreedit(preedit);
+            changed = true;
+        }
+        if (!panel.clientPreedit().empty()) {
+            panel.setClientPreedit(fcitx::Text());
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+bool syncCandidateList(fcitx::InputPanel &panel, KotohaAddon *addon,
+                       const kotoha::SessionViewData &view) {
+    if (!view.showsCandidatePopup()) {
+        if (!panel.candidateList()) {
+            return false;
+        }
+        panel.setCandidateList(nullptr);
+        return true;
+    }
+
+    const auto page = kotoha::CandidatePage::containing(view.candidates.size(),
+                                                       view.candidateIndex);
+    const int wantedCursor = page.contains(static_cast<size_t>(view.candidateIndex))
+                                 ? view.candidateIndex
+                                 : -1;
+    if (const auto existing = panel.candidateList();
+        existing && existing->layoutHint() == fcitx::CandidateLayoutHint::Vertical &&
+        sameCandidates(existing.get(), view.candidates)) {
+        auto *pageable = existing->toPageable();
+        auto *bulkCursor = existing->toBulkCursor();
+        if (pageable && bulkCursor) {
+            bool changed = false;
+            if (pageable->currentPage() != static_cast<int>(page.number)) {
+                pageable->setPage(static_cast<int>(page.number));
+                changed = true;
+            }
+            if (bulkCursor->globalCursorIndex() != wantedCursor) {
+                bulkCursor->setGlobalCursorIndex(wantedCursor);
+                changed = true;
+            }
+            return changed;
+        }
+    }
+
+    auto candidates = std::make_unique<fcitx::CommonCandidateList>();
+    candidates->setPageSize(static_cast<int>(kotoha::kCandidatePageSize));
+    candidates->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
+    candidates->setLabels({"1. ", "2. ", "3. "});
+    for (size_t index = 0; index < view.candidates.size(); ++index) {
+        candidates->append<KotohaCandidateWord>(addon, index, view.candidates[index]);
+    }
+    candidates->setPage(static_cast<int>(page.number));
+    candidates->setGlobalCursorIndex(wantedCursor);
+    panel.setCandidateList(std::move(candidates));
+    return true;
+}
+
 } // namespace
 
 namespace kotoha {
@@ -457,7 +556,6 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
         state->setLastDisplayText(view.displayText);
     }
     auto &panel = ic->inputPanel();
-    panel.reset();
 
     fcitx::Text preedit;
     std::string preeditStr;
@@ -484,30 +582,18 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
                               ? utf8ByteOffsetForChars(preeditStr, view.cursorChar)
                               : preeditStr.size();
     preedit.setCursor(static_cast<int>(cursor));
-    if (ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
-        panel.setClientPreedit(preedit);
-    } else {
-        panel.setPreedit(preedit);
-    }
-    if (view.showsCandidatePopup()) {
-        auto candidates = std::make_unique<fcitx::CommonCandidateList>();
-        const auto page = kotoha::CandidatePage::containing(view.candidates.size(),
-                                                           view.candidateIndex);
-        candidates->setPageSize(static_cast<int>(kotoha::kCandidatePageSize));
-        candidates->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
-        candidates->setLabels({"1. ", "2. ", "3. "});
-        for (size_t index = 0; index < view.candidates.size(); ++index) {
-            candidates->append<KotohaCandidateWord>(this, index, view.candidates[index]);
-        }
-        candidates->setPage(static_cast<int>(page.number));
-        if (page.contains(static_cast<size_t>(view.candidateIndex))) {
-            candidates->setGlobalCursorIndex(view.candidateIndex);
-        }
-        panel.setCandidateList(std::move(candidates));
-    }
+    preedit = preedit.normalize();
 
-    ic->updatePreedit();
-    ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+    const bool useClientPreedit = ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit);
+    const bool preeditChanged = syncPreedit(panel, preedit, useClientPreedit);
+    const bool candidatesChanged = syncCandidateList(panel, this, view);
+
+    if (preeditChanged) {
+        ic->updatePreedit();
+    }
+    if (preeditChanged || candidatesChanged) {
+        ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+    }
 }
 
 void KotohaAddon::noteUnusableEngine(fcitx::InputContext *ic) {
@@ -640,7 +726,7 @@ void KotohaAddon::selectCandidate(fcitx::InputContext *ic, size_t index) {
         return;
     }
     auto *state = ic->propertyFor(&stateFactory_);
-    if (!state || !state->session() || !state->selecting()) {
+    if (!state || !state->session() || state->lastCandidateCount() == 0) {
         return;
     }
     const auto page = displayedCandidatePage(*ic, state->lastCandidateCount());
@@ -906,12 +992,14 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         return;
     }
 
-    if (state->selecting() && !blockingModifier(key) &&
+    if (composing && !blockingModifier(key) &&
         (sym == FcitxKey_Page_Down || sym == FcitxKey_Page_Up)) {
         const auto page = displayedCandidatePage(*ic, state->lastCandidateCount());
-        const auto target = page ? page->adjacentIndex(state->lastCandidateIndex(),
-                                                       sym == FcitxKey_Page_Down)
-                                 : std::nullopt;
+        if (!page) {
+            return;
+        }
+        const auto target = page->adjacentIndex(state->lastCandidateIndex(),
+                                                sym == FcitxKey_Page_Down);
         if (!target) {
             keyEvent.filterAndAccept();
             return;

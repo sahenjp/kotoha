@@ -907,7 +907,7 @@ bool KotohaTextService::applyView(ITfContext *context, const std::string &json) 
         return false;
     }
 
-    if (showCandidates && context == context_ && mode_ == "Selecting") {
+    if (showCandidates && context == context_) {
         POINT point{anchor.left, anchor.bottom + 4};
         if (anchor.left == 0 && anchor.right == 0 && anchor.top == 0 && anchor.bottom == 0) {
             POINT caret{};
@@ -1290,7 +1290,7 @@ uint32_t KotohaTextService::mozcCtrlShortcut(WPARAM wParam, LPARAM lParam) const
 }
 
 const CandidatePage *KotohaTextService::visibleCandidatePage(ITfContext *context) const {
-    if (!context_ || (context && context != context_) || mode_ != "Selecting") {
+    if (!context_ || (context && context != context_)) {
         return nullptr;
     }
     return candidateWindow_.visiblePage();
