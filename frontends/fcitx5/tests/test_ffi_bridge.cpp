@@ -130,9 +130,19 @@ int main(int argc, char **argv) {
     const std::string committed = commitText(kotoha_session_commit(session));
     ok &= committed == "キョウ" || fail("commit after F7 is not キョウ: " + committed);
 
+    view = typeAscii(session, "ame");
+    view = viewFrom(kotoha_session_convert_fast(session));
+    ok &= view.displayText == "雨" || fail("previous commit leaked into the new conversion");
+    ok &= std::none_of(view.candidates.begin(), view.candidates.end(), [](const auto &candidate) {
+        return candidate.find("キョウ") != std::string::npos;
+    }) || fail("previous script conversion leaked into candidates");
+    view = viewFrom(kotoha_session_reset(session));
+    ok &= (view.valid && view.mode == "Direct" && view.displayText.empty() &&
+           view.candidates.empty() && view.segments.empty() && view.pendingRomaji.empty()) ||
+          fail("reset retained conversion state");
+
     // Mozc live prediction: picking a sentence completion adopts the complete
     // surface rather than the typed prefix.
-    view = viewFrom(kotoha_session_reset(session));
     view = typeAscii(session, "yoroshi");
     const auto prediction = std::find(view.candidates.begin(), view.candidates.end(),
                                       "よろしくお願いします");

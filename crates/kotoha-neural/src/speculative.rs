@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use kotoha_core::{ConvertOptions, Lattice, LatticePath, Lexicon};
 
 use crate::engine::{LlamaEngine, Result};
-use crate::guard::{is_kana, sanitize_neural_surface, should_bypass_neural};
+use crate::guard::{is_kana, sanitize_with_context, should_bypass_neural};
 use crate::prompt::{PromptFormat, PromptInput};
 use crate::rescorer::LatticeRescorer;
 
@@ -193,7 +193,8 @@ impl<'a> SpeculativeConverter<'a> {
         raw_surface: &str,
     ) -> String {
         let lattice_surface = draft.map_or("", |path| path.surface.as_str());
-        let Some(surface) = sanitize_neural_surface(input.reading, lattice_surface, raw_surface)
+        let Some(surface) =
+            sanitize_with_context(input.reading, lattice_surface, raw_surface, input.context)
         else {
             return lattice_surface.to_owned();
         };
@@ -207,7 +208,12 @@ impl<'a> SpeculativeConverter<'a> {
                 .ok()
                 .and_then(|result| {
                     result.candidates.iter().find_map(|candidate| {
-                        sanitize_neural_surface(input.reading, lattice_surface, &candidate.surface)
+                        sanitize_with_context(
+                            input.reading,
+                            lattice_surface,
+                            &candidate.surface,
+                            input.context,
+                        )
                     })
                 })
                 .unwrap_or_else(|| lattice_surface.to_owned());

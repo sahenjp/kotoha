@@ -7,7 +7,7 @@ mod config;
 #[path = "../../kotoha-neural/src/guard.rs"]
 mod guard;
 #[cfg(not(feature = "neural"))]
-use guard::{sanitize_neural_surface, should_bypass_neural};
+use guard::{sanitize_with_context, should_bypass_neural};
 
 #[cfg(unix)]
 use std::ffi::c_long;
@@ -38,7 +38,7 @@ use kotoha_core::{
 };
 use kotoha_dict::{CompiledDict, DictError};
 #[cfg(feature = "neural")]
-use kotoha_neural::guard::{sanitize_neural_surface, should_bypass_neural};
+use kotoha_neural::guard::{sanitize_with_context, should_bypass_neural};
 #[cfg(feature = "neural")]
 use kotoha_neural::{
     LlamaEngine, LlamaEngineConfig, PromptFormat, PromptInput, SpeculativeConverter,
@@ -117,7 +117,8 @@ pub struct KotohaSession {
     last_snapshot: Option<Arc<ContextSnapshot>>,
     /// Request IDs survive replacements of the underlying live composition.
     next_request_id: u64,
-    pending_request_id: Option<u64>,
+    /// (Request ID, live revision at dispatch).
+    pending_request: Option<(u64, u64)>,
 }
 
 /// The request a frontend hands to `kotoha_engine_infer_neural()`. It carries
@@ -302,7 +303,7 @@ impl KotohaSession {
             neural_available: engine.neural.is_some(),
             last_snapshot: None,
             next_request_id: 1,
-            pending_request_id: None,
+            pending_request: None,
         }
     }
 
@@ -380,6 +381,12 @@ impl KotohaSession {
 
     fn reset_live(&mut self) {
         self.live = LiveSession::with_options(self.live.options());
+        self.clear_composition_state();
+    }
+
+    // Request IDs must remain monotonic across compositions.
+    fn clear_composition_state(&mut self) {
+        self.last_snapshot = None;
         self.script_override = None;
         self.neural_presentation = None;
         self.initial_selection_surface = None;
@@ -387,7 +394,7 @@ impl KotohaSession {
         self.cached_neural = None;
         self.whole_candidates.clear();
         self.selected_prediction_reading = None;
-        self.pending_request_id = None;
+        self.pending_request = None;
         self.selected_context_prediction = None;
     }
 
@@ -424,8 +431,8 @@ impl KotohaSession {
         self.selection_manual_choice = false;
         self.selected_prediction_reading = None;
         self.selected_context_prediction = None;
-        self.pending_request_id = None;
-        self.refresh_whole_candidates();
+        self.pending_request = None;
+        self.whole_candidates = self.compute_whole_candidates(&self.live.view().reading);
     }
 
     fn clear_selection_tracking(&mut self) {
@@ -505,7 +512,7 @@ impl KotohaSession {
         reading: &str,
         operation: impl FnOnce(&mut LiveSession, &dyn Lexicon),
     ) -> Arc<ContextSnapshot> {
-        self.pending_request_id = None;
+        self.pending_request = None;
         self.selected_prediction_reading = None;
         self.selected_context_prediction = None;
         let snapshot = Arc::new(self.snapshot_for(reading));
@@ -516,8 +523,21 @@ impl KotohaSession {
             self.config.enable_datetime_candidates,
         );
         operation(&mut self.live, &lexicon);
+        let view = self.live.view();
+        if view.mode == SessionMode::Direct {
+            self.clear_composition_state();
+            return snapshot;
+        }
+        self.neural_presentation = None;
+        if self
+            .cached_neural
+            .as_ref()
+            .is_some_and(|(reading, _)| *reading != view.reading)
+        {
+            self.cached_neural = None;
+        }
         self.last_snapshot = Some(Arc::clone(&snapshot));
-        self.refresh_whole_candidates();
+        self.whole_candidates = self.compute_whole_candidates(&view.reading);
         snapshot
     }
 
@@ -545,11 +565,6 @@ impl KotohaSession {
         push_unique(&mut candidates, kata_to_hira(reading));
         push_unique(&mut candidates, hira_to_kata(reading));
         candidates
-    }
-
-    fn refresh_whole_candidates(&mut self) {
-        let reading = self.live.view().reading;
-        self.whole_candidates = self.compute_whole_candidates(&reading);
     }
 
     fn cached_neural_surface(&self, reading: &str) -> Option<String> {
@@ -650,7 +665,14 @@ impl KotohaSession {
             .iter()
             .map(|segment| segment.surface.as_str())
             .collect::<String>();
-        let Some(surface) = sanitize_neural_surface(&view.reading, &lattice_surface, &surface)
+        let context = self
+            .last_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.left_context.as_str())
+            .filter(|left| !left.is_empty())
+            .unwrap_or(&self.surrounding_left);
+        let Some(surface) =
+            sanitize_with_context(&view.reading, &lattice_surface, &surface, context)
         else {
             return false;
         };
@@ -2007,7 +2029,7 @@ fn apply_cursor_edit(
 ) {
     session.script_override = None;
     session.neural_presentation = None;
-    session.pending_request_id = None;
+    session.pending_request = None;
     session.clear_selection_tracking();
     let reading = session.predicted_reading("");
     session.apply_edit(&reading, operation);
@@ -2108,7 +2130,7 @@ fn select_visible_candidate(
     if view.mode == SessionMode::Direct || index >= count {
         return false;
     }
-    session.pending_request_id = None;
+    session.pending_request = None;
     session.script_override = None;
     session.selected_context_prediction = None;
     if view.mode == SessionMode::LiveComposing {
@@ -2189,6 +2211,7 @@ pub unsafe extern "C" fn kotoha_session_escape(session: *mut KotohaSession) -> *
     guard_ptr(|| {
         session_view_response(session, |session| {
             if session.live.view().mode == SessionMode::Selecting {
+                session.cached_neural = None;
                 session.revert_selection();
             } else {
                 session.reset_live();
@@ -2230,7 +2253,7 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
 pub unsafe extern "C" fn kotoha_session_next_segment(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            session.pending_request_id = None;
+            session.pending_request = None;
             session.script_override = None;
             session.drop_neural_preview();
             session.live.next_segment();
@@ -2242,7 +2265,7 @@ pub unsafe extern "C" fn kotoha_session_next_segment(session: *mut KotohaSession
 pub unsafe extern "C" fn kotoha_session_prev_segment(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            session.pending_request_id = None;
+            session.pending_request = None;
             session.script_override = None;
             session.drop_neural_preview();
             session.live.prev_segment();
@@ -2281,7 +2304,7 @@ pub unsafe extern "C" fn kotoha_session_convert_script(
             return ptr::null_mut();
         }
         session_view_response(session, |session| {
-            session.pending_request_id = None;
+            session.pending_request = None;
             let view = session.live.view();
             if view.mode != SessionMode::Direct && !view.reading.is_empty() {
                 session.script_override = Some(ScriptOverride {
@@ -2306,7 +2329,6 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
         }
         let session = unsafe { &mut *session };
         session.maybe_reload_config();
-        session.pending_request_id = None;
         let view = session.decorated_view();
         let live_prediction_reading = session.selected_prediction_reading.take();
         let prediction_reading = session
@@ -2321,12 +2343,8 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
             .script_override
             .is_some_and(|script| script.revision == view.revision);
         let core_commit = session.live.commit();
-        session.script_override = None;
-        session.neural_presentation = None;
-        session.cached_neural = None;
-        session.whole_candidates.clear();
         let initial_selection_surface = session.initial_selection_surface.take();
-        session.selection_manual_choice = false;
+        session.clear_composition_state();
 
         let mut text = active;
         text.push_str(&romaji_to_hiragana_with_options(
@@ -2436,7 +2454,7 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
             neural_max_context_chars: session.config.neural_max_context_chars,
         };
         session.next_request_id = next_id;
-        session.pending_request_id = Some(id);
+        session.pending_request = Some((id, view.revision));
         string_or_null(serde_json::to_string(&request))
     })
 }
@@ -2540,15 +2558,16 @@ pub unsafe extern "C" fn kotoha_session_apply_neural(
         }
         let session = unsafe { &mut *session };
         session.maybe_reload_config();
-        if session.pending_request_id != Some(revision) {
+        let live_revision = session.live.view().revision;
+        if session.pending_request != Some((revision, live_revision)) {
             return ptr::null_mut();
         }
         let surface = c_string_lossy(surface);
         if surface.is_empty() {
             return ptr::null_mut();
         }
-        session.pending_request_id = None;
-        if !session.adopt_neural_surface(session.live.view().revision, surface) {
+        session.pending_request = None;
+        if !session.adopt_neural_surface(live_revision, surface) {
             return ptr::null_mut();
         }
         session.refresh_selection_baseline_for_neural();
@@ -2568,9 +2587,13 @@ pub unsafe extern "C" fn kotoha_string_free(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "neural"))]
+    use guard::sanitize_neural_surface;
     use kotoha_config::{HISTORY_DB_ENV, IN_MEMORY_HISTORY};
     use kotoha_context::{AppDomain, HistoryDb};
     use kotoha_dict::{InputEntry, compile_from_entries};
+    #[cfg(feature = "neural")]
+    use kotoha_neural::guard::sanitize_neural_surface;
     use serde_json::Value;
     use std::fs;
     use std::path::PathBuf;
@@ -3606,6 +3629,74 @@ mod tests {
             assert!(json.get(key).is_some(), "request carries {key}");
         }
         json
+    }
+
+    #[test]
+    fn new_conversion_rejects_previous_requests_and_context_echoes() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        let request_id = || {
+            parse_neural_request(unsafe { kotoha_session_prepare_neural(session) })["revision"]
+                .as_u64()
+                .unwrap()
+        };
+        unsafe {
+            for finish in [kotoha_session_commit, kotoha_session_reset] {
+                type_text(session, "kyou");
+                take_json(kotoha_session_convert_fast(session));
+                let old = request_id();
+                take_json(finish(session));
+                kotoha_session_set_context(session, c"test".as_ptr(), c"今日".as_ptr(), false);
+                type_text(session, "ame");
+                let view = take_json(kotoha_session_convert_fast(session));
+                let fresh = request_id();
+                assert!(kotoha_session_apply_neural(session, old, c"今日".as_ptr()).is_null());
+                assert!(kotoha_session_apply_neural(session, fresh, c"今日雨".as_ptr()).is_null());
+                assert_eq!(current_view(session), view);
+                assert_eq!(preedit_text(&view), "雨");
+                assert!(candidate_position(&view, "雨").is_some());
+                assert!(
+                    view["candidates"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|candidate| !candidate.as_str().unwrap().contains("今日"))
+                );
+                take_json(kotoha_session_reset(session));
+            }
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn deleting_entire_composition_discards_neural_preview_for_same_reading() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            type_text(session, "kyou");
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            let id = request["revision"].as_u64().unwrap();
+            take_json(kotoha_session_apply_neural(session, id, c"今日は".as_ptr()));
+            for _ in 0..4 {
+                if !kotoha_session_is_composing(session) {
+                    break;
+                }
+                take_json(kotoha_session_backspace(session));
+            }
+            assert!(!kotoha_session_is_composing(session));
+            assert!((*session).last_snapshot.is_none());
+            let view = type_text(session, "kyou");
+            assert_ne!(view["candidates"][0], "今日は");
+            let next = parse_neural_request(kotoha_session_prepare_neural(session));
+            assert_ne!(next["revision"], id);
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
     }
 
     #[test]

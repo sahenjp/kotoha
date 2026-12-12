@@ -426,6 +426,9 @@ std::vector<fcitx::InputMethodEntry> KotohaAddon::listInputMethods() {
 
 void KotohaAddon::clearUI(fcitx::InputContext *ic) {
     if (auto *state = ic->propertyFor(&stateFactory_)) {
+        state->setMode("Direct");
+        state->resetScript();
+        state->setLastCandidates(-1, 0);
         state->clearLastDisplay();
     }
     ic->inputPanel().reset();
@@ -582,9 +585,6 @@ bool KotohaAddon::commitSession(fcitx::InputContext *ic, KotohaState *state) {
     if (!text.empty()) {
         ic->commitString(text);
     }
-    state->setMode("Direct");
-    state->resetScript();
-    state->clearLastDisplay();
     clearUI(ic);
     return true;
 }
@@ -664,7 +664,6 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     const std::string left = sensitive ? std::string() : surroundingLeft(ic);
     kotoha_session_set_context(session, program.c_str(), left.c_str(), sensitive);
     if (sensitive) {
-        state->setMode("Direct");
         clearUI(ic);
         return;
     }
@@ -851,11 +850,15 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         if (state->selecting()) {
             // Mozc type-to-commit: the conversion is committed as-is and the
             // printable key starts a fresh composition.
-            commitSession(ic, state);
+            if (!commitSession(ic, state)) {
+                return;
+            }
         } else if (composing && state->autoCommitOnSentenceEnd() &&
                    endsWithSentenceTerminal(state->lastDisplayText()) &&
                    !sentenceContinuationAscii(ascii)) {
-            commitSession(ic, state);
+            if (!commitSession(ic, state)) {
+                return;
+            }
         }
         FfiString json(kotoha_session_key_ascii(session, ascii), &kotoha_string_free);
         if (finishView(this, state, keyEvent, ic, std::move(json))) {
@@ -979,26 +982,6 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
 
 void KotohaAddon::deactivate(const fcitx::InputMethodEntry &entry,
                              fcitx::InputContextEvent &event) {
-    auto *ic = event.inputContext();
-    if (!ic) {
-        return;
-    }
-    auto *state = ic->propertyFor(&stateFactory_);
-    if (state && state->session()) {
-        refreshRuntimePrefs(state);
-    }
-    if (state && state->session() && kotoha_session_is_composing(state->session())) {
-        if (state->autoCommitOnFocusOut()) {
-            commitSession(ic, state);
-        } else {
-            FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
-            state->setMode("Direct");
-            state->resetScript();
-            state->clearLastDisplay();
-        }
-        clearUI(ic);
-        return;
-    }
     reset(entry, event);
 }
 
@@ -1015,9 +998,6 @@ void KotohaAddon::reset(const fcitx::InputMethodEntry &entry, fcitx::InputContex
             return;
         }
         FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
-        state->setMode("Direct");
-        state->resetScript();
-        state->clearLastDisplay();
     }
     clearUI(ic);
 }

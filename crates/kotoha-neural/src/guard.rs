@@ -155,6 +155,45 @@ pub fn should_bypass_neural(reading: &str, context: &str, lattice_draft: &str) -
             .any(|words| words.contains(&base_reading))
 }
 
+/// Reject prompt echoes rather than guessing where a new conversion starts.
+/// The reading and lattice may themselves repeat a word from the context.
+pub fn sanitize_with_context(
+    reading: &str,
+    lattice_draft: &str,
+    candidate: &str,
+    context: &str,
+) -> Option<String> {
+    let surface = sanitize_neural_surface(reading, lattice_draft, candidate)?;
+    let context = context.trim_end();
+    if context.is_empty() || surface == reading || surface == lattice_draft {
+        return Some(surface);
+    }
+    // Only suffixes short enough to fit in the output can overlap it.
+    for (start, _) in context
+        .char_indices()
+        .rev()
+        .take_while(|(i, _)| context.len() - i <= surface.len())
+    {
+        let prefix = &context[start..];
+        let Some(rest) = surface.strip_prefix(prefix) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if !rest.is_empty() && (rest == reading || rest == lattice_draft) {
+            return None;
+        }
+        // A lone matching character is common across Japanese word boundaries.
+        if prefix.chars().nth(1).is_some()
+            && !reading.starts_with(prefix)
+            && !lattice_draft.starts_with(prefix)
+            && !kotoha_core::kata_to_hira(reading).starts_with(&kotoha_core::kata_to_hira(prefix))
+        {
+            return None;
+        }
+    }
+    Some(surface)
+}
+
 /// Rejects corrupt or implausible neural output and removes trailing punctuation
 /// that the reading did not request.
 pub fn sanitize_neural_surface(
@@ -263,7 +302,32 @@ fn has_repetition_loop(surface: &str, reading: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_neural_surface;
+    use super::{sanitize_neural_surface, sanitize_with_context};
+
+    #[test]
+    fn rejects_echoed_context_but_preserves_repeated_readings() {
+        for (context, output) in [
+            ("昨日は今日", "今日雨"),
+            ("昨日は今日 ", "今日 飴"),
+            ("昨日は", "は雨"),
+            ("昨日は今日", "今日"),
+            ("前の文。", "文。雨"),
+        ] {
+            assert_eq!(sanitize_with_context("あめ", "雨", output, context), None);
+        }
+        for (reading, draft, output, context) in [
+            ("きょう", "今日", "今日", "昨日も今日"),
+            ("きょうは", "今日は", "今日ハ", "昨日も今日"),
+            ("あめです", "雨です", "あめデス", "あめ"),
+            ("あめ", "雨", "飴", "飴"),
+            ("あめ", "雨", "アメ", "前もアメ"),
+        ] {
+            assert_eq!(
+                sanitize_with_context(reading, draft, output, context).as_deref(),
+                Some(output)
+            );
+        }
+    }
 
     #[test]
     fn rejects_accidental_consecutive_repetition() {
