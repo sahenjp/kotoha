@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use kotoha_core::{ConvertOptions, DynamicEntry, HistoryBoosts, MemoryLexicon, kata_to_hira};
@@ -10,6 +11,15 @@ use kotoha_neural::{
 };
 
 const MAX_ROUNDS: usize = 4;
+
+// Concurrent llama tests can crash in the NVIDIA Vulkan compiler during process shutdown.
+static REAL_LLAMA_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_real_llama_test() -> MutexGuard<'static, ()> {
+    REAL_LLAMA_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 fn model_path() -> PathBuf {
     std::env::var_os("KOTOHA_TEST_GGUF")
@@ -78,6 +88,7 @@ fn real_llama_alternative_search_preserves_the_greedy_cache() {
     let Some((model, dict_path)) = test_assets() else {
         return;
     };
+    let _guard = lock_real_llama_test();
     let dict = CompiledDict::open(&dict_path).expect("open compiled dictionary");
     let lexicon = CompiledDictLexicon(&dict);
     let format = PromptFormat::ZenzV3;
@@ -117,6 +128,7 @@ fn real_llama_speculative_rescorer_and_cache() {
         );
         return;
     };
+    let _guard = lock_real_llama_test();
     let dict = CompiledDict::open(&dict_path).expect("open compiled dictionary");
     let lexicon = CompiledDictLexicon(&dict);
 
@@ -227,6 +239,7 @@ fn real_llama_hybrid_fast_path_and_ambiguous_rescore() {
         eprintln!("SKIP real_llama_hybrid_fast_path_and_ambiguous_rescore: missing model");
         return;
     }
+    let _guard = lock_real_llama_test();
     let reading = "きょうはいいてんきです";
     let correct = "今日はいい天気です";
     let wrong = "今日はいい天気だ";
@@ -277,6 +290,7 @@ fn real_llama_lcp_suffix_scoring_preserves_relative_differences() {
         );
         return;
     }
+    let _guard = lock_real_llama_test();
     let mut engine = LlamaEngine::new(engine_config(model.clone())).expect("open llama model");
     let prompt = PromptFormat::ZenzV3.render(PromptInput::new("きょうはいいてんきです", ""));
     let prompt_tokens = engine.tokenize(&prompt).expect("tokenize prompt");
@@ -333,6 +347,7 @@ fn real_llama_preserves_cache_after_oversized_inputs() {
         eprintln!("SKIP real_llama_preserves_cache_after_oversized_inputs: missing model");
         return;
     }
+    let _guard = lock_real_llama_test();
     let mut config = engine_config(model);
     config.n_ctx = 128;
     let mut engine = LlamaEngine::new(config).expect("open llama model");
@@ -402,6 +417,7 @@ fn real_llama_converts_and_rescores_kotoha_prompts_with_lfm2_hybrid_memory() {
         );
         return;
     };
+    let _guard = lock_real_llama_test();
 
     let format = PromptFormat::detect_from_path(&model);
     assert_eq!(format, PromptFormat::KotohaV1);
