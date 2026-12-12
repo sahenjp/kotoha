@@ -30,6 +30,8 @@ public:
     void show(const std::vector<std::string> &candidatesUtf8, int selectedIndex,
               POINT anchor);
 
+    const CandidatePage *visiblePage() const;
+    int selectedIndex() const { return selectedIndex_; }
     HWND hwnd() const { return hwnd_; }
 
 private:

@@ -101,6 +101,7 @@ bool CandidateWindow::create(HINSTANCE instance) {
 }
 
 void CandidateWindow::destroy() {
+    hide();
     if (hwnd_) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
@@ -115,6 +116,10 @@ void CandidateWindow::hide() {
     if (hwnd_ && IsWindowVisible(hwnd_)) {
         ShowWindow(hwnd_, SW_HIDE);
     }
+}
+
+const CandidatePage *CandidateWindow::visiblePage() const {
+    return !rows_.empty() && hwnd_ && IsWindowVisible(hwnd_) ? &page_ : nullptr;
 }
 
 void CandidateWindow::setClickCallback(ClickCallback callback) {
@@ -298,7 +303,7 @@ void CandidateWindow::layoutAndShow(POINT anchor) {
     }
 
     if (SetWindowPos(hwnd_, HWND_TOPMOST, point.x, point.y, width_, height_,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW) && IsWindowVisible(hwnd_)) {
         InvalidateRect(hwnd_, nullptr, FALSE);
     } else {
         hide();
