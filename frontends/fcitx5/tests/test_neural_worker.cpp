@@ -105,19 +105,10 @@ std::string argumentOrEnv(int argc, char **argv, int index, const char *envName)
 int main(int argc, char **argv) {
     std::string dict = argumentOrEnv(argc, argv, 1, "KOTOHA_TEST_KDICT");
     std::string model = argumentOrEnv(argc, argv, 2, "KOTOHA_TEST_GGUF");
-    if (model.empty()) {
-        if (const char *home = std::getenv("HOME"); home && *home) {
-            const auto candidate = std::filesystem::path(home) / "models" /
-                                   "kotoha-ultra-310m-v1-s3-Q8_0.gguf";
-            if (std::filesystem::is_regular_file(candidate)) {
-                model = candidate.string();
-            }
-        }
-    }
     if (dict.empty() || model.empty() || !std::filesystem::is_regular_file(dict) ||
         !std::filesystem::is_regular_file(model)) {
         std::cout << "SKIP neural worker smoke: real dictionary or GGUF is unavailable\n";
-        return 0;
+        return 77;
     }
 
     const std::string configFile =
@@ -150,8 +141,8 @@ int main(int argc, char **argv) {
     }
     if (!kotoha_engine_has_neural(engine)) {
         kotoha_engine_free(engine);
-        std::cout << "SKIP neural worker smoke: this libkotoha_ffi did not load neural inference\n";
-        return 0;
+        std::cerr << "FAIL: could not load neural inference with the supplied assets\n";
+        return 1;
     }
     bool ok = true;
 
