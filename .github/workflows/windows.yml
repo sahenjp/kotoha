@@ -6,6 +6,7 @@ on:
     paths:
       - 'crates/**'
       - 'frontends/windows-tsf/**'
+      - 'frontends/fcitx5/src/candidate_page.h'
       - 'frontends/fcitx5/src/json.h'
       - 'packaging/windows/**'
       - 'packaging/config.json.example'
@@ -16,6 +17,7 @@ on:
     paths:
       - 'crates/**'
       - 'frontends/windows-tsf/**'
+      - 'frontends/fcitx5/src/candidate_page.h'
       - 'frontends/fcitx5/src/json.h'
       - 'packaging/windows/**'
       - 'packaging/config.json.example'

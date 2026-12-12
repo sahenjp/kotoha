@@ -112,8 +112,10 @@ private:
     ContextProbe probeContext(ITfContext *context);
     std::string focusedProgramName(ITfContext *context) const;
 
-    bool shouldEatKeyDown(WPARAM wParam, LPARAM lParam);
+    bool shouldEatKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam);
     bool handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam);
+    const CandidatePage *visibleCandidatePage(ITfContext *context) const;
+    std::optional<size_t> visibleCandidateIndex(ITfContext *context, uint8_t digit) const;
     uint32_t mozcCtrlShortcut(WPARAM wParam, LPARAM lParam) const;
     bool asciiFromKey(WPARAM wParam, LPARAM lParam, uint8_t *ascii) const;
     bool modifiers(bool *shift, bool *ctrl, bool *alt) const;
@@ -174,8 +176,7 @@ private:
     std::string mode_ = "Direct";
     std::string lastDisplayText_;
     bool katakana_ = false;
-    int lastCandidateIndex_ = -1;
-    size_t lastCandidateCount_ = 0;
+    bool hasSessionCandidates_ = false;
     bool autoCommitOnCandidatePick_ = true;
     bool autoCommitOnSentenceEnd_ = true;
     bool autoCommitOnFocusOut_ = true;

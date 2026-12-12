@@ -295,7 +295,6 @@ HRESULT KotohaTextService::activateInternal(ITfThreadMgr *threadMgr, TfClientId 
 HRESULT STDMETHODCALLTYPE KotohaTextService::Deactivate() {
     commitOnFocusLoss(false);
     stopNeuralWorker();
-    candidateWindow_.hide();
     candidateWindow_.destroy();
     destroyMessageWindow();
     clearDocument();
@@ -871,18 +870,18 @@ bool KotohaTextService::finishView(ITfContext *context, FfiString json, bool *pa
 bool KotohaTextService::applyView(ITfContext *context, const std::string &json) {
     const SessionViewData view = parseSessionView(json);
     if (!view.valid) {
+        candidateWindow_.hide();
         return false;
     }
     mode_ = view.mode;
-    lastCandidateIndex_ = view.candidateIndex;
-    lastCandidateCount_ = view.candidates.size();
+    hasSessionCandidates_ = !view.candidates.empty();
     lastDisplayText_ = view.displayText;
     autoCommitOnCandidatePick_ = view.autoCommitOnCandidatePick;
     autoCommitOnSentenceEnd_ = view.autoCommitOnSentenceEnd;
     autoCommitOnFocusOut_ = view.autoCommitOnFocusOut;
     shiftSpaceFullwidth_ = view.shiftSpaceFullwidth;
 
-    const bool showCandidates = view.showsCandidatePopup();
+    const bool showCandidates = context == context_ && view.showsCandidatePopup();
     if (!showCandidates) {
         candidateWindow_.hide();
     }
@@ -944,8 +943,7 @@ void KotohaTextService::resetSessionState() {
     mode_ = "Direct";
     katakana_ = false;
     lastDisplayText_.clear();
-    lastCandidateIndex_ = -1;
-    lastCandidateCount_ = 0;
+    hasSessionCandidates_ = false;
     candidateWindow_.hide();
 }
 
@@ -978,7 +976,8 @@ bool KotohaTextService::applyCandidateSelection(ITfContext *context, size_t inde
 }
 
 void KotohaTextService::OnCandidateClicked(size_t index) {
-    if (!context_ || !session_ || mode_ != "Selecting" || index >= lastCandidateCount_) {
+    const auto *page = visibleCandidatePage(context_);
+    if (!session_ || !page || !page->contains(index)) {
         return;
     }
     applyCandidateSelection(context_, index);
@@ -1290,7 +1289,20 @@ uint32_t KotohaTextService::mozcCtrlShortcut(WPARAM wParam, LPARAM lParam) const
     return 0;
 }
 
-bool KotohaTextService::shouldEatKeyDown(WPARAM wParam, LPARAM lParam) {
+const CandidatePage *KotohaTextService::visibleCandidatePage(ITfContext *context) const {
+    if (!context_ || (context && context != context_) || mode_ != "Selecting") {
+        return nullptr;
+    }
+    return candidateWindow_.visiblePage();
+}
+
+std::optional<size_t> KotohaTextService::visibleCandidateIndex(ITfContext *context,
+                                                               uint8_t digit) const {
+    const auto *page = visibleCandidatePage(context);
+    return page ? page->indexAt(digit - '1') : std::nullopt;
+}
+
+bool KotohaTextService::shouldEatKeyDown(ITfContext *context, WPARAM wParam, LPARAM lParam) {
     if (!session_) {
         return false;
     }
@@ -1307,6 +1319,9 @@ bool KotohaTextService::shouldEatKeyDown(WPARAM wParam, LPARAM lParam) {
     }
     uint8_t ascii = 0;
     if (asciiFromKey(wParam, lParam, &ascii)) {
+        if (selecting && ascii >= '1' && ascii <= '9') {
+            return !blocked && visibleCandidateIndex(context, ascii).has_value();
+        }
         return true;
     }
     if (!blocked && shift && wParam == VK_SPACE && !composing && shiftSpaceFullwidth_) {
@@ -1325,8 +1340,11 @@ bool KotohaTextService::shouldEatKeyDown(WPARAM wParam, LPARAM lParam) {
         (wParam == VK_DELETE || wParam == VK_HOME || wParam == VK_END)) {
         return true;
     }
+    if (wParam == VK_PRIOR || wParam == VK_NEXT) {
+        return !blocked && visibleCandidatePage(context);
+    }
     if (!blocked && (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP ||
-                     wParam == VK_DOWN || wParam == VK_PRIOR || wParam == VK_NEXT)) {
+                     wParam == VK_DOWN)) {
         if (selecting) {
             return true;
         }
@@ -1350,7 +1368,7 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::OnTestKeyDown(ITfContext *context, 
     if (!ensureEngineAndSession() || sensitiveContext(context)) {
         return S_OK;
     }
-    *eaten = shouldEatKeyDown(wParam, lParam) ? TRUE : FALSE;
+    *eaten = shouldEatKeyDown(context, wParam, lParam) ? TRUE : FALSE;
     return S_OK;
 }
 
@@ -1538,9 +1556,8 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
     uint8_t ascii = 0;
     if (asciiFromKey(wParam, lParam, &ascii)) {
         if (selecting && ascii >= '1' && ascii <= '9') {
-            const auto page = CandidatePage::containing(lastCandidateCount_, lastCandidateIndex_);
-            const auto target = page.indexAt(ascii - '1');
-            return !target || applyCandidateSelection(context, *target);
+            const auto target = visibleCandidateIndex(context, ascii);
+            return !blocked && target && applyCandidateSelection(context, *target);
         }
         if (selecting) {
             commitComposition();
@@ -1576,7 +1593,7 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
         FfiString json(reverse ? kotoha_session_prev_candidate(session)
                                : kotoha_session_tab_complete(session),
                        &kotoha_string_free);
-        if (!json && !selecting && lastCandidateCount_ == 0) {
+        if (!json && !selecting && !hasSessionCandidates_) {
             json.reset(kotoha_session_convert_fast(session));
             if (reverse && json) {
                 FfiString previous(kotoha_session_prev_candidate(session), &kotoha_string_free);
@@ -1592,9 +1609,13 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
         return updated;
     }
 
-    if (selecting && !blocked && (wParam == VK_NEXT || wParam == VK_PRIOR)) {
-        const auto page = CandidatePage::containing(lastCandidateCount_, lastCandidateIndex_);
-        const auto target = page.adjacentIndex(lastCandidateIndex_, wParam == VK_NEXT);
+    if (composing && !blocked && (wParam == VK_NEXT || wParam == VK_PRIOR)) {
+        const auto *page = visibleCandidatePage(context);
+        if (!page) {
+            return false;
+        }
+        const auto target =
+            page->adjacentIndex(candidateWindow_.selectedIndex(), wParam == VK_NEXT);
         if (!target) {
             return true;
         }
@@ -1644,7 +1665,7 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::OnKeyDown(ITfContext *context, WPAR
     }
     *eaten = FALSE;
     if (!ensureEngineAndSession() || sensitiveContext(context) ||
-        !shouldEatKeyDown(wParam, lParam)) {
+        !shouldEatKeyDown(context, wParam, lParam)) {
         return S_OK;
     }
     *eaten = handleKeyDown(context, wParam, lParam) ? TRUE : FALSE;
