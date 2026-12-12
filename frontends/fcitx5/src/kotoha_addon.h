@@ -21,6 +21,8 @@ extern "C" {
 #include "kotoha.h"
 }
 
+#include "neural_completion.h"
+
 namespace fcitx {
 class InputContext;
 class Instance;
@@ -66,12 +68,21 @@ public:
     const std::string &failure() const { return failure_; }
 
     /// Queues a prepared request; a pending request is replaced, not stacked.
-    void submit(fcitx::TrackableObjectReference<fcitx::InputContext> ic, std::string request);
+    /// Returns the per-request completion object owned by the submitting state,
+    /// or nullptr when the request cannot be queued.
+    kotoha::NeuralCompletionPtr submit(
+        fcitx::TrackableObjectReference<fcitx::InputContext> ic, std::string request);
     /// Stops and joins the worker thread. Idempotent.
     void stop();
 
 private:
     void run();
+
+    struct NeuralJob {
+        fcitx::TrackableObjectReference<fcitx::InputContext> focus;
+        std::string request;
+        kotoha::NeuralCompletionPtr completion;
+    };
 
     using EnginePtr = std::unique_ptr<::KotohaEngine, decltype(&kotoha_engine_free)>;
 
@@ -83,8 +94,7 @@ private:
 
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::optional<std::pair<fcitx::TrackableObjectReference<fcitx::InputContext>, std::string>>
-        pending_;
+    std::optional<NeuralJob> pending_;
     bool stopping_ = false;
     std::thread thread_;
 };
@@ -104,12 +114,16 @@ public:
 
     /// Applies a candidate chosen by clicking it in the candidate list.
     void selectCandidate(fcitx::InputContext *ic, size_t index);
-    /// Applies a worker result on the main thread; stale revisions are ignored.
-    void applyNeural(fcitx::InputContext *ic, uint64_t revision, std::string surface);
+    /// Applies a worker result on the main thread; superseded, consumed, and
+    /// stale revisions are ignored.
+    void applyNeural(fcitx::InputContext *ic, kotoha::NeuralCompletionPtr completion);
 
 private:
     void clearUI(fcitx::InputContext *ic);
-    bool commitSession(fcitx::InputContext *ic, KotohaState *state);
+    bool commitSession(fcitx::InputContext *ic, KotohaState *state,
+                       kotoha::NeuralCommitPolicy neuralPolicy);
+    bool applyNeuralSurface(fcitx::InputContext *ic, KotohaState *state, uint64_t revision,
+                            const std::string &surface);
     bool applyCandidateSelection(fcitx::InputContext *ic, KotohaState *state, size_t index);
     /// Hands the current composition to the background verifier, if enabled.
     void dispatchNeural(fcitx::InputContext *ic);

@@ -1,6 +1,7 @@
 #include "kotoha_addon.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -68,6 +69,12 @@ public:
     void setLastDisplayText(std::string text) { lastDisplayText_ = std::move(text); }
     void clearLastDisplay() { lastDisplayText_.clear(); }
 
+    /// The neural job currently valid for this input context. Object identity
+    /// is part of the stale-result guard, so older queued callbacks cannot
+    /// cross into a newer composition.
+    kotoha::NeuralCompletionResolver &neuralResolver() { return neuralResolver_; }
+    void invalidateNeuralCompletion() { neuralResolver_.invalidate(); }
+
     /// The missing-dictionary notice is shown once per focus.
     bool notified() const { return notified_; }
     void markNotified() { notified_ = true; }
@@ -85,9 +92,12 @@ private:
     bool autoCommitOnSentenceEnd_ = true;
     bool autoCommitOnFocusOut_ = true;
     bool shiftSpaceFullwidth_ = true;
+    kotoha::NeuralCompletionResolver neuralResolver_;
 };
 
 namespace {
+
+constexpr auto kNeuralCommitWait = std::chrono::milliseconds(15);
 
 std::string defaultDictionaryPath() {
     FfiString path(kotoha_default_dict_path(), &kotoha_string_free);
@@ -392,13 +402,20 @@ KotohaEngine::KotohaEngine(std::shared_ptr<AddonLifetime> lifetime,
 KotohaEngine::~KotohaEngine() { stop(); }
 
 void KotohaEngine::stop() {
+    kotoha::NeuralCompletionPtr dropped;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_) {
             return;
         }
         stopping_ = true;
-        pending_.reset();
+        if (pending_) {
+            dropped = std::move(pending_->completion);
+            pending_.reset();
+        }
+    }
+    if (dropped) {
+        dropped->supersede();
     }
     wake_.notify_all();
     if (thread_.joinable()) {
@@ -406,26 +423,47 @@ void KotohaEngine::stop() {
     }
 }
 
-void KotohaEngine::submit(fcitx::TrackableObjectReference<fcitx::InputContext> ic,
-                          std::string request) {
+kotoha::NeuralCompletionPtr
+KotohaEngine::submit(fcitx::TrackableObjectReference<fcitx::InputContext> ic,
+                     std::string request) {
     if (!hasNeural_ || ic.isNull() || request.empty()) {
-        return;
+        return nullptr;
     }
+    kotoha::JsonValue root;
+    if (!kotoha::parseJson(request, root)) {
+        return nullptr;
+    }
+    const auto *revisionField = root.get("revision");
+    const auto *revision = revisionField ? revisionField->unsignedInteger() : nullptr;
+    if (!revision) {
+        return nullptr;
+    }
+    auto completion = std::make_shared<kotoha::NeuralCompletion>(*revision);
+    kotoha::NeuralCompletionPtr replaced;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_) {
-            return;
+            return nullptr;
         }
         // Coalescing: newer input supersedes pending work, so rapid typing never
-        // builds a backlog.
-        pending_.emplace(std::make_pair(std::move(ic), std::move(request)));
+        // builds a backlog. The displaced completion is terminal too, which
+        // keeps a commit in its input context from waiting for a job that will
+        // never start.
+        if (pending_) {
+            replaced = std::move(pending_->completion);
+        }
+        pending_.emplace(NeuralJob{std::move(ic), std::move(request), completion});
+    }
+    if (replaced) {
+        replaced->supersede();
     }
     wake_.notify_one();
+    return completion;
 }
 
 void KotohaEngine::run() {
     for (;;) {
-        std::pair<fcitx::TrackableObjectReference<fcitx::InputContext>, std::string> job;
+        NeuralJob job;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             wake_.wait(lock, [this] { return stopping_ || pending_.has_value(); });
@@ -436,34 +474,49 @@ void KotohaEngine::run() {
             pending_.reset();
         }
 
-        FfiString result(kotoha_engine_infer_neural(engine_.get(), job.second.c_str()),
+        if (job.completion->status() != kotoha::NeuralCompletionStatus::Pending) {
+            continue;
+        }
+
+        std::optional<std::string> surface;
+        FfiString result(kotoha_engine_infer_neural(engine_.get(), job.request.c_str()),
                          &kotoha_string_free);
-        if (!result) {
+        if (result) {
+            kotoha::JsonValue root;
+            if (kotoha::parseJson(result.get(), root)) {
+                const auto *revisionField = root.get("revision");
+                const auto *revision = revisionField ? revisionField->unsignedInteger() : nullptr;
+                const auto *surfaceField = root.get("surface");
+                const auto *text = surfaceField ? surfaceField->string() : nullptr;
+                if (revision && *revision == job.completion->revision() && text &&
+                    !text->empty()) {
+                    surface = *text;
+                }
+            }
+        }
+        if (!surface) {
+            job.completion->publishFailed();
             continue;
         }
-        kotoha::JsonValue root;
-        if (!kotoha::parseJson(result.get(), root)) {
-            continue;
-        }
-        const auto *revisionField = root.get("revision");
-        const auto *revision = revisionField ? revisionField->unsignedInteger() : nullptr;
-        const auto *surface = root.get("surface");
-        if (!revision || !surface || !surface->string() || surface->string()->empty()) {
-            continue;
-        }
-        auto text = *surface->string();
-        auto focus = std::move(job.first);
+
+        // Publish before entering the event-loop queue. This is the handshake
+        // that lets a commit already running on the main loop adopt exactly
+        // this completed worker result instead of losing to callback latency.
+        job.completion->publishReady(std::move(*surface));
+        auto completion = job.completion;
+        auto focus = std::move(job.focus);
         // EventDispatcher::schedule is thread-safe by contract (5.1.x). The focus
-        // reference and the addon pointer are both re-checked on the main loop,
-        // so a closed window or a shutting-down addon is a no-op.
-        dispatcher_.schedule([lifetime = lifetime_, focus = std::move(focus), revision = *revision,
-                              text = std::move(text)] {
+        // reference, completion identity, and addon pointer are all re-checked
+        // on the main loop, so a closed window, superseded job, or shutdown is
+        // a no-op.
+        dispatcher_.schedule([lifetime = lifetime_, focus = std::move(focus),
+                              completion = std::move(completion)] {
             auto *context = focus.get();
             auto *addon = lifetime->addon.load(std::memory_order_acquire);
             if (!context || !addon) {
                 return;
             }
-            addon->applyNeural(context, revision, text);
+            addon->applyNeural(context, completion);
         });
     }
 }
@@ -474,6 +527,10 @@ namespace {
 
 bool finishView(KotohaAddon *addon, KotohaState *state, fcitx::KeyEvent &keyEvent,
                 fcitx::InputContext *ic, FfiString json) {
+    // Every caller has just mutated the session. Retire the prior job before
+    // the FFI revision check would ever see a callback, so commit never waits
+    // on a conversion the user already edited, cancelled, or explicitly chose.
+    state->invalidateNeuralCompletion();
     if (!json) {
         return false;
     }
@@ -623,14 +680,38 @@ void KotohaAddon::dispatchNeural(fcitx::InputContext *ic) {
     if (!state || !state->session()) {
         return;
     }
+    state->invalidateNeuralCompletion();
     FfiString request(kotoha_session_prepare_neural(state->session()), &kotoha_string_free);
     if (!request) {
         return;
     }
-    engine_->submit(ic->watch(), std::string(request.get()));
+    if (auto completion = engine_->submit(ic->watch(), std::string(request.get()))) {
+        state->neuralResolver().arm(std::move(completion));
+    }
 }
 
-void KotohaAddon::applyNeural(fcitx::InputContext *ic, uint64_t revision, std::string surface) {
+bool KotohaAddon::applyNeuralSurface(fcitx::InputContext *ic, KotohaState *state,
+                                     uint64_t revision, const std::string &surface) {
+    if (!ic || !state || !state->session()) {
+        return false;
+    }
+    FfiString json(
+        kotoha_session_apply_neural(state->session(), revision, surface.c_str()),
+        &kotoha_string_free);
+    if (!json) {
+        return false;
+    }
+    const auto view = kotoha::parseSessionView(json.get());
+    if (!view.valid) {
+        return false;
+    }
+    state->setMode(view.mode);
+    updateUI(ic, view);
+    return true;
+}
+
+void KotohaAddon::applyNeural(fcitx::InputContext *ic,
+                              kotoha::NeuralCompletionPtr completion) {
     if (!ic || !ic->hasFocus() || instance_->inputMethod(ic) != "kotoha" ||
         ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive)) {
         return;
@@ -639,18 +720,10 @@ void KotohaAddon::applyNeural(fcitx::InputContext *ic, uint64_t revision, std::s
     if (!state || !state->session()) {
         return;
     }
-    FfiString json(
-        kotoha_session_apply_neural(state->session(), revision, surface.c_str()),
-        &kotoha_string_free);
-    if (!json) {
-        return;
-    }
-    const auto view = kotoha::parseSessionView(json.get());
-    if (!view.valid) {
-        return;
-    }
-    state->setMode(view.mode);
-    updateUI(ic, view);
+    state->neuralResolver().applyFromCallback(
+        completion, [this, ic, state](uint64_t revision, const std::string &surface) {
+            return applyNeuralSurface(ic, state, revision, surface);
+        });
 }
 
 static void refreshRuntimePrefs(KotohaState *state) {
@@ -667,11 +740,22 @@ static void refreshRuntimePrefs(KotohaState *state) {
     }
 }
 
-bool KotohaAddon::commitSession(fcitx::InputContext *ic, KotohaState *state) {
+bool KotohaAddon::commitSession(fcitx::InputContext *ic, KotohaState *state,
+                                kotoha::NeuralCommitPolicy neuralPolicy) {
     if (!ic || !state || !state->session()) {
         return false;
     }
+    const bool sensitive =
+        ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive);
+    if (!sensitive) {
+        state->neuralResolver().applyForCommit(
+            neuralPolicy, kNeuralCommitWait,
+            [this, ic, state](uint64_t revision, const std::string &surface) {
+                return applyNeuralSurface(ic, state, revision, surface);
+            });
+    }
     FfiString json(kotoha_session_commit(state->session()), &kotoha_string_free);
+    state->invalidateNeuralCompletion();
     if (!json) {
         return false;
     }
@@ -688,6 +772,9 @@ bool KotohaAddon::applyCandidateSelection(fcitx::InputContext *ic, KotohaState *
     if (!ic || !state || !state->session()) {
         return false;
     }
+    // Clicking or typing a candidate number is an explicit choice. Never let
+    // the older whole-composition job override it or make the commit wait.
+    state->invalidateNeuralCompletion();
     auto *session = state->session();
     FfiString json(kotoha_session_select_candidate(session, index), &kotoha_string_free);
     if (!json) {
@@ -700,7 +787,7 @@ bool KotohaAddon::applyCandidateSelection(fcitx::InputContext *ic, KotohaState *
 
     if (view.segments.size() <= 1 || view.focusedSegment + 1 >= view.segments.size()) {
         if (state->autoCommitOnCandidatePick()) {
-            return commitSession(ic, state);
+            return commitSession(ic, state, kotoha::NeuralCommitPolicy::Skip);
         }
         state->setMode(view.mode);
         updateUI(ic, view);
@@ -771,7 +858,7 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     const bool shift = key.states().test(fcitx::KeyState::Shift);
 
     auto commitComposition = [&]() {
-        commitSession(ic, state);
+        commitSession(ic, state, kotoha::NeuralCommitPolicy::BoundedWait);
         keyEvent.filterAndAccept();
     };
 
@@ -933,13 +1020,13 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         if (state->selecting()) {
             // Mozc type-to-commit: the conversion is committed as-is and the
             // printable key starts a fresh composition.
-            if (!commitSession(ic, state)) {
+            if (!commitSession(ic, state, kotoha::NeuralCommitPolicy::BoundedWait)) {
                 return;
             }
         } else if (composing && state->autoCommitOnSentenceEnd() &&
                    endsWithSentenceTerminal(state->lastDisplayText()) &&
                    !sentenceContinuationAscii(ascii)) {
-            if (!commitSession(ic, state)) {
+            if (!commitSession(ic, state, kotoha::NeuralCommitPolicy::BoundedWait)) {
                 return;
             }
         }
@@ -1075,9 +1162,10 @@ void KotohaAddon::reset(const fcitx::InputMethodEntry &entry, fcitx::InputContex
     if (auto *state = ic->propertyFor(&stateFactory_); state && state->session()) {
         refreshRuntimePrefs(state);
         if (kotoha_session_is_composing(state->session()) && state->autoCommitOnFocusOut() &&
-            commitSession(ic, state)) {
+            commitSession(ic, state, kotoha::NeuralCommitPolicy::ReadyOnly)) {
             return;
         }
+        state->invalidateNeuralCompletion();
         FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
     }
     clearUI(ic);
