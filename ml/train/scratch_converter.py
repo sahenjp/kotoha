@@ -3,6 +3,7 @@
 Use python -m ml.train.scratch_converter {train,infer,eval} from the repo root.
 Training reads JSONL with input, output, and optional left_context. Inference
 reads JSONL with input and optional left_context (or context).
+Pass --nbest 32 to infer or eval to score Mozc dictionary candidates.
 """
 
 from __future__ import annotations
@@ -26,10 +27,11 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ml.bench.datasets import SUITES, load_suite, resolve_ajimee_path
+from ml.bench.eval_runner import file_sha256, suite_dataset_path
 from ml.bench.metrics import aggregate_metrics
 from ml.train.colab_train_kotoha_v2 import hira_to_kata, kata_to_hira, load_banned_strings, normalize_text
 from ml.train.scratch_ranker import (
-    ROOT, LeakFilter, atomic_output, batched, compact, log, open_text, positive_int,
+    ROOT, Lattice, LeakFilter, atomic_output, batched, compact, log, open_text, positive_int,
     read_jsonl, reading_key, score_prediction, source_rows,
 )
 
@@ -290,20 +292,43 @@ class Predictor:
         model.load_state_dict(checkpoint["state_dict"])
         return cls(model.to(device), vocab, device)
 
+    def select_candidate(self, reading: str, logits: Tensor, candidates: Sequence[str]) -> str:
+        aligned = [(rank, labels) for rank, surface in enumerate(candidates)
+                   if (labels := align(reading, surface)) is not None]
+        if not aligned:
+            return candidates[0]
+
+        log_probs = logits.log_softmax(dim=-1)
+        # Charge each unseen label the least likely known label's score at its position.
+        unknown_id = len(self.vocab.labels)
+        log_probs = torch.cat((log_probs, log_probs.amin(dim=-1, keepdim=True)), dim=-1)
+        ids = logits.new_tensor([
+            [self.vocab.label_ids.get(label, unknown_id) for label in labels] for _, labels in aligned
+        ], dtype=torch.long)
+        scores = log_probs.gather(1, ids.T).sum(dim=0).tolist()
+        ranks = (rank for rank, _ in aligned)
+        best_rank, _ = max(zip(ranks, scores, strict=True), key=lambda pair: pair[1] - math.log1p(pair[0]))
+        return candidates[best_rank]
+
     @torch.inference_mode()
-    def convert(self, pairs: Sequence[tuple[str, str]]) -> list[str]:
+    def convert(self, pairs: Sequence[tuple[str, str]], lattice: Lattice | None = None) -> list[str]:
         if not pairs:
             return []
         readings = [hira_to_kata(reading) for reading, _ in pairs]
         sequences = [self.vocab.encode(reading, context)
                      for reading, (_, context) in zip(readings, pairs, strict=True)]
         tokens, positions = pack(sequences, list(map(len, readings)), self.device)
-        labels = self.model(tokens, positions).argmax(dim=-1).tolist()
+        logits = self.model(tokens, positions)
+        labels = logits.argmax(dim=-1).tolist()
         predictions = []
         start = 0
-        for reading in readings:
+        for reading, (original, context) in zip(readings, pairs, strict=True):
             end = start + len(reading)
-            predictions.append(render(reading, [self.vocab.labels[index] for index in labels[start:end]]))
+            if lattice is not None and (candidates := lattice.convert(original, context)):
+                prediction = self.select_candidate(reading, logits[start:end], candidates)
+            else:
+                prediction = render(reading, [self.vocab.labels[index] for index in labels[start:end]])
+            predictions.append(prediction)
             start = end
         return predictions
 
@@ -385,15 +410,19 @@ def train(args: argparse.Namespace, device: torch.device) -> None:
     log(event="saved", checkpoint=str(best_path), best_acc_at_1=best / len(validation))
 
 
+def open_lattice(args: argparse.Namespace):
+    return Lattice(args.binary, args.dict, nbest=args.nbest) if args.nbest else nullcontext()
+
+
 def infer(args: argparse.Namespace, device: torch.device) -> None:
     predictor = Predictor.load(args.checkpoint, device)
     source = (nullcontext(sys.stdin) if args.input == "-"
               else open_text(Path(args.input).expanduser()))
-    with source as handle:
+    with source as handle, open_lattice(args) as lattice:
         for batch in batched(read_jsonl(handle), args.batch_size):
             predictions = predictor.convert([
                 (row["input"], row.get("left_context", row.get("context")) or "") for row in batch
-            ])
+            ], lattice)
             for row, prediction in zip(batch, predictions, strict=True):
                 result = {"output": prediction}
                 if "id" in row:
@@ -403,28 +432,37 @@ def infer(args: argparse.Namespace, device: torch.device) -> None:
 
 def evaluate(args: argparse.Namespace, device: torch.device) -> None:
     predictor = Predictor.load(args.checkpoint, device)
-    items = load_suite(args.suite, ajimee_path=args.ajimee_path)
-    records = {name: [] for name in SUITES if args.suite in (name, "all")}
-    predictor.convert([("キョウハイイテンキデス", "")])
-    for item in items:
-        started = time.perf_counter()
-        prediction, = predictor.convert([(item.input, item.context_text)])
-        latency_ms = (time.perf_counter() - started) * 1000
-        records[item.suite].append({
-            **item.to_dict(), "prediction": prediction,
-            **score_prediction(prediction, item.expected_output, latency_ms),
-        })
-    suites = {}
-    for name, suite_rows in records.items():
-        subgroups = {}
-        for row in suite_rows:
-            subgroups.setdefault(row["subgroup"], []).append(row)
-        suites[name] = {
-            "overall": aggregate_metrics(suite_rows), "items": suite_rows,
-            "subgroups": {key: aggregate_metrics(group) for key, group in subgroups.items()},
-        }
-    report = {"config": {"backend": "scratch_converter", "device": str(device),
-                         "model": str(args.checkpoint), "suite": args.suite}, "suites": suites}
+    suites, datasets = {}, {}
+    names = SUITES if args.suite == "all" else (args.suite,)
+    with open_lattice(args) as lattice:
+        predictor.convert([("キョウハイイテンキデス", "")], lattice)
+        for name in names:
+            path = suite_dataset_path(name, args.ajimee_path).resolve()
+            items = load_suite(name, ajimee_path=path, hard_path=path)
+            datasets[name] = {"path": str(path), "sha256": file_sha256(path), "items": len(items)}
+            suite_rows, subgroups = [], {}
+            for item in items:
+                started = time.perf_counter()
+                prediction, = predictor.convert([(item.input, item.context_text)], lattice)
+                latency_ms = (time.perf_counter() - started) * 1000
+                record = {
+                    **item.to_dict(), "prediction": prediction,
+                    **score_prediction(prediction, item.expected_output, latency_ms),
+                }
+                suite_rows.append(record)
+                subgroups.setdefault(item.subgroup, []).append(record)
+            suites[name] = {
+                "overall": aggregate_metrics(suite_rows), "items": suite_rows,
+                "subgroups": {key: aggregate_metrics(group) for key, group in subgroups.items()},
+            }
+    report = {
+        "config": {
+            "backend": "scratch_converter", "device": str(device), "model": str(args.checkpoint),
+            "suite": args.suite, "nbest": args.nbest, "send_metadata": False,
+            "parameters": sum(weight.numel() for weight in predictor.model.parameters()),
+        },
+        "datasets": datasets, "suites": suites,
+    }
     if args.out:
         with atomic_output(args.out.expanduser()) as temporary:
             temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -441,6 +479,10 @@ def main() -> None:
     for command in (training, inference, evaluation):
         command.add_argument("--device", default="auto" if command is training else "cpu")
         command.add_argument("--threads", type=positive_int, default=4 if command is training else 1)
+    for command in (inference, evaluation):
+        command.add_argument("--nbest", type=int, default=0, help="Mozc candidate limit (0 disables the dictionary)")
+        command.add_argument("--binary", type=Path, default=ROOT / "target/release/kotoha-cli")
+        command.add_argument("--dict", type=Path, default=ROOT / "data/mozc.kdict")
     training.add_argument("--input", type=Path, action="extend", nargs="+", required=True)
     training.add_argument("--out-dir", type=Path, required=True)
     training.add_argument("--banned", type=Path, help="optional banned strings file")
@@ -461,6 +503,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "train" and not (0 < args.val_fraction < 1 and 0 < args.lr < math.inf):
         parser.error("train requires 0 < --val-fraction < 1 and a positive finite --lr")
+    if args.command != "train" and args.nbest < 0:
+        parser.error("--nbest must be nonnegative")
     torch.set_num_threads(args.threads)
     device = args.device
     if device == "auto":

@@ -1,11 +1,12 @@
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 try:
     import torch
@@ -63,6 +64,31 @@ class ScratchConverterTests(unittest.TestCase):
             batched = model(*converter.pack([short, long], [2, 3], cpu))
         torch.testing.assert_close(single, batched[:2], atol=1e-6, rtol=1e-5)
 
+    def test_dictionary_candidates_use_tag_scores_rank_and_fallbacks(self):
+        class FixedTagger(torch.nn.Module):
+            def forward(self, tokens, positions):
+                logits = torch.tensor([
+                    [6, 0, -2, 1, 4, 3.5],
+                    [0, 0, 4, 0, 0, 0],
+                    [4, 0, 0, 0, 0, 0],
+                ])
+                return logits.repeat(positions.numel() // 3, 1)
+
+        vocab = converter.Vocabulary(converter.INPUT_SPECIALS, (*converter.OUTPUT_SPECIALS, "橋", "箸", "端"))
+        predictor = converter.Predictor(FixedTagger(), vocab, torch.device("cpu"))
+        lattice = Mock()
+        lattice.convert.side_effect = [
+            ("橋、", "箸、"),     # Tag evidence outweighs Mozc's rank.
+            ("嘴、", "橋、"),     # An unseen label still has a cost.
+            ("端、", "箸、"),     # The rank prior outweighs a small tag score difference.
+            ("箸", "橋、"),       # An impossible candidate cannot beat an aligned one.
+            ("箸", "橋"),         # All impossible: keep Mozc's first candidate.
+            (),                  # No candidates: use the direct tagger.
+        ]
+        pairs = [("はし、", "食事")] * 6
+        self.assertEqual(predictor.convert(pairs, lattice), ["箸、", "橋、", "端、", "橋、", "箸", "ハ、"])
+        self.assertEqual(lattice.convert.call_args_list, [call("はし、", "食事")] * 6)
+
     def test_train_infer_and_eval_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -118,6 +144,10 @@ class ScratchConverterTests(unittest.TestCase):
 
             report = json.loads(self.run_cli("eval", "--checkpoint", checkpoint, "--ajimee-path", official))
             self.assertEqual(report["config"]["device"], "cpu")
+            self.assertEqual(report["config"]["nbest"], 0)
+            self.assertIs(report["config"]["send_metadata"], False)
+            self.assertEqual(report["config"]["parameters"], saved["parameters"])
+            self.assertEqual(report["datasets"]["ajimee"]["sha256"], hashlib.sha256(official.read_bytes()).hexdigest())
             self.assertEqual(report["suites"]["ajimee"]["overall"]["count"], 1)
             self.assertEqual(report["suites"]["kotoha_hard"]["overall"]["count"], len(load_kotoha_hard()))
             self.assertIn("cer", report["suites"]["ajimee"]["overall"])

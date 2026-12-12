@@ -188,25 +188,27 @@ def benchmark_strings(banned_path: Path, ajimee_path: Path | None) -> set[str]:
     return strings
 
 
-def candidate_list(values: Any) -> tuple[str, ...]:
+def candidate_list(values: Any, nbest: int = NBEST) -> tuple[str, ...]:
     if not isinstance(values, list) or not all(isinstance(text, str) and text for text in values):
         raise ValueError("expected a list of nonempty lattice candidate strings")
-    return tuple(dict.fromkeys(values))[:NBEST]
+    return tuple(dict.fromkeys(values))[:nbest]
 
 
 class Lattice:
     """One Mozc subprocess, with a deadline on each JSONL response."""
 
-    def __init__(self, binary: Path, dictionary: Path):
+    def __init__(self, binary: Path, dictionary: Path, nbest: int = NBEST):
         self.binary = binary.expanduser().resolve()
         self.dictionary = dictionary.expanduser().resolve()
+        self.nbest = nbest
 
     def __enter__(self) -> Lattice:
         env = os.environ.copy()
         env.pop("LD_LIBRARY_PATH", None)
         self.process = subprocess.Popen(
             [str(self.binary), "convert", "--dict", str(self.dictionary),
-             "--mode", "lattice", "--jsonl", "--nbest", str(NBEST)],
+             # kotoha-cli emits the candidates field only for nbest > 1.
+             "--mode", "lattice", "--jsonl", "--nbest", str(max(2, self.nbest))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=env,
         )
         self.reader = ThreadPoolExecutor(max_workers=1)
@@ -223,7 +225,7 @@ class Lattice:
         result = json.loads(line)
         if result.get("error"):
             raise RuntimeError(f"kotoha-cli: {result['error']}")
-        candidates = candidate_list(result.get("candidates"))
+        candidates = candidate_list(result.get("candidates"), self.nbest)
         if result.get("output") != (candidates[0] if candidates else ""):
             raise RuntimeError("kotoha-cli top-1 disagrees with its n-best list")
         return candidates
