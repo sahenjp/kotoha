@@ -205,13 +205,15 @@ ml/.venv/bin/python -m ml.bench.eval_runner --suite ajimee --backend kotoha_cli 
 The written JSON records the configuration that actually ran, so a score can be
 traced back to a model and a corpus:
 
-- `config.model` and `config.model_name`: the GGUF handed to the CLI, whether it
-  arrived as `--model X` or as `--model=X`.
+- `config.model` and `config.model_name` identify the GGUF used by a neural
+  mode. Both `--model X` and `--model=X` are supported.
 - `config.binary`, `config.extra_args`, `config.send_metadata`, `config.mode`.
-- `config.ngl` and `config.threads`, each with a `*_source` of `cli-arg` when the
-  run passed the flag or `cli-default` when the CLI default applied (`--ngl 99`,
-  `--threads 4`). The runner's own `--ngl`, `--threads` and `--device` describe
-  `llama-server`, so this backend does not report them.
+- In a neural mode, `config.ngl` and `config.threads` record the effective values.
+  Each has a `*_source` of `cli-arg` for an explicit flag or `cli-default` for a
+  CLI default (`--ngl 99`, `--threads 4`). The runner's top-level offload, thread,
+  and device flags apply to `llama-server`.
+- In lattice mode, the effective model fields, `ngl`, `threads`, and their
+  sources are `null`. `config.extra_args` preserves all arguments passed to the CLI.
 - `datasets.ajimee.sha256` and `datasets.ajimee.items`: the corpus behind the
   score. The AJIMEE-Bench items used here hash to
   `e9eb668fd6aa14b1e26436f429b5550108af0a1dfd443b8cea0bcb3ab3028fca` over 200
@@ -236,6 +238,25 @@ Offload changes latency, not the comparison: the same command with
 order of magnitude slower per conversion than the Vulkan rows above. A CPU run
 therefore answers the accuracy question but not the latency one, and the
 `ngl` / `ngl_source` fields have to travel with any number quoted from a run.
+
+### Reproducing scratch reranker evaluations
+
+The scratch reranker evaluates reading and preceding context only. Its report
+records `config.send_metadata` as `false`. History and `app_domain` are included
+in the item records for reference, and the `kotoha_hard` category scores reflect
+predictions based on reading and context alone.
+
+```bash
+python -m ml.train.scratch_ranker eval --suite kotoha_hard \
+  --checkpoint path/to/best.pt --binary target/release/kotoha-cli \
+  --dict data/mozc.kdict --out data/bench_scratch_hard.json
+```
+
+The JSON report counts parameters from the loaded checkpoint in
+`config.parameters`. Each `datasets` entry records the resolved reference file
+path, the SHA-256 of the file's bytes, and the number of evaluated items.
+Use `--suite all --ajimee-path data/ajimee_bench/evaluation_items.json` to include
+AJIMEE-Bench in the same report.
 
 ### Takeaways
 

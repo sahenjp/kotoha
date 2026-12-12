@@ -2,13 +2,14 @@
 
 from argparse import Namespace
 from contextlib import redirect_stdout, redirect_stderr
+import hashlib
 import io
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ML_ROOT = Path(__file__).resolve().parents[1]
@@ -20,10 +21,10 @@ try:
     import torch
 except ImportError:
     torch = None
-    BenchItem = None
+    HARD_SUITE_PATH = None
     ranker = None
 else:
-    from ml.bench.datasets import BenchItem
+    from ml.bench.datasets import HARD_SUITE_PATH
     from ml.train import scratch_ranker as ranker
 
 
@@ -205,16 +206,19 @@ class ScratchRankerTests(unittest.TestCase):
                 return batch.slots.remainder(ranker.NBEST).eq(1).float()
 
         items = [
-            BenchItem("1", "前の文", "せんたく", ("正答", "選択"), "ajimee", subgroup="with_ctx"),
-            BenchItem("2", "", "えーびーしー", ("ａｂｃ",), "ajimee", subgroup="no_ctx"),
+            {"input": "せんたく", "context_text": "前の文", "expected_output": ["正答", "選択"]},
+            {"input": "えーびーしー", "expected_output": ["ａｂｃ"]},
         ]
         predict = ranker.Predictor(PreferSecond(), ranker.Vocabulary(ranker.SPECIALS), 0.0, CPU)
-        args = Namespace(suite="ajimee", ajimee_path=None, checkpoint=Path("best.pt"),
-                         binary=Path("cli"), dict=Path("dict"), out=None)
-        with patch.object(ranker, "Lattice", FakeLattice), patch.object(
-            ranker.Predictor, "load", return_value=predict,
-        ), patch.object(ranker, "load_suite", return_value=items), redirect_stdout(io.StringIO()) as stdout:
-            ranker.evaluate(args, CPU)
+        with tempfile.TemporaryDirectory() as directory:
+            corpus = Path(directory) / "evaluation_items.json"
+            corpus.write_text(json.dumps(items), encoding="utf-8")
+            args = Namespace(suite="ajimee", ajimee_path=corpus, checkpoint=Path("best.pt"),
+                             binary=Path("cli"), dict=Path("dict"), out=None)
+            with patch.object(ranker, "Lattice", FakeLattice), patch.object(
+                ranker.Predictor, "load", return_value=predict,
+            ), redirect_stdout(io.StringIO()) as stdout:
+                ranker.evaluate(args, CPU)
         report = json.loads(stdout.getvalue())["suites"]["ajimee"]
         self.assertEqual(report["overall"]["acc_at_1"], 0.5)
         self.assertEqual(report["overall"]["lattice"]["acc_at_1"], 0)
@@ -222,6 +226,42 @@ class ScratchRankerTests(unittest.TestCase):
         for record in report["items"]:
             self.assertIn(record["prediction"], record["lattice_candidates"])
         self.assertEqual(ranker.training_positives(ranker.Example("よみ", "ａｂｃ", "", ("abc",))), (True,))
+
+    def test_eval_records_loaded_parameters_corpus_hashes_and_metadata_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "evaluation_items.json"
+            corpus.write_text('[{"input": "はし", "expected_output": ["橋"]}]\n', encoding="utf-8")
+            checkpoint = root / "best.pt"
+            model = ranker.ScratchRanker(len(ranker.SPECIALS))
+            torch.save({
+                "version": ranker.CHECKPOINT_VERSION, "state_dict": model.state_dict(),
+                "vocab": list(ranker.SPECIALS), "rank_prior": None,
+            }, checkpoint)
+            args = Namespace(suite="all", ajimee_path=None, checkpoint=checkpoint,
+                             binary=root / "cli", dict=root / "dict", out=root / "results.json")
+            with patch.dict("os.environ", {"AJIMEE_BENCH_PATH": str(corpus)}), patch.object(
+                ranker, "Lattice",
+            ) as lattice, redirect_stdout(io.StringIO()):
+                convert = lattice.return_value.__enter__.return_value.convert
+                convert.return_value = ("橋", "箸")
+                ranker.evaluate(args, CPU)
+
+            report = json.loads(args.out.read_text(encoding="utf-8"))
+            self.assertIs(report["config"]["send_metadata"], False)
+            self.assertEqual(report["config"]["parameters"], sum(weight.numel() for weight in model.parameters()))
+            for suite, path in (("ajimee", corpus), ("kotoha_hard", HARD_SUITE_PATH)):
+                data = path.read_bytes()
+                self.assertEqual(report["datasets"][suite], {
+                    "path": str(path.resolve()), "sha256": hashlib.sha256(data).hexdigest(),
+                    "items": len(json.loads(data)),
+                })
+            hard_items = report["suites"]["kotoha_hard"]["items"]
+            self.assertTrue(any(item["history"] for item in hard_items))
+            self.assertTrue(any(item["app_domain"] != "generic" for item in hard_items))
+            self.assertEqual(convert.call_args_list[-len(hard_items):], [
+                call(item["input"], item["context_text"]) for item in hard_items
+            ])
 
     def test_jsonl_inference_accepts_supplied_candidates_without_subprocess(self):
         with tempfile.TemporaryDirectory() as directory:
