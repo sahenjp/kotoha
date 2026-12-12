@@ -458,3 +458,29 @@ fn www_literal_controls_w_runs_before_vowels() {
     );
     assert_ne!(interpreted, literal);
 }
+
+#[test]
+fn ascii_separators_preserve_a_following_particle() {
+    let lexicon = MemoryLexicon::new();
+    for separator in ['-', '/', ':', '.', '_'] {
+        let mut live = LiveSession::new();
+        for ch in format!("API{separator}no").chars() {
+            live.push_ascii(ch, &lexicon);
+        }
+        assert_eq!(live.view().reading, format!("API{separator}の"));
+        assert_eq!(live.commit().text, format!("API{separator}の"));
+    }
+}
+
+#[test]
+fn resolving_n_keeps_the_previous_preview_while_the_next_key_is_pending() {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    for ch in "kyou".chars() {
+        live.push_ascii(ch, &lexicon);
+    }
+    assert!(live.apply_neural_result(live.view().revision, "今日".into()));
+    assert_eq!(live.push_ascii('n', &lexicon).display_text, "今日n");
+    assert_eq!(live.push_ascii('k', &lexicon).display_text, "今日んk");
+    assert_eq!(live.push_ascii('a', &lexicon).display_text, "きょうんか");
+}

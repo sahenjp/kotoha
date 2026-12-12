@@ -33,8 +33,8 @@ use kotoha_context::{
     SystemClipboardProvider, UserDict, spawn_background_refresh_if_stale,
 };
 use kotoha_core::{
-    CommitResult, ConvertOptions, DynamicEntry, EmbeddingPredictor, HistoryBoosts, Lattice,
-    Lexicon, LiveSession, SessionMode, SessionView, align_surface_segments, hira_to_kata,
+    CommitResult, ConvertOptions, DynamicEntry, EmbeddingPredictor, EnglishDetector, HistoryBoosts,
+    Lattice, Lexicon, LiveSession, SessionMode, SessionView, align_surface_segments, hira_to_kata,
     kata_to_hira, romaji_to_hiragana_with_options, to_fullwidth, to_halfwidth,
 };
 use kotoha_dict::{CompiledDict, DictError};
@@ -993,23 +993,34 @@ impl KotohaSession {
                 }
             }
         }
-        // Keep Japanese suggestions first. Pending keys do not belong to
-        // the reading selected by a live candidate click.
-        if suggestions.len() < self.config.max_candidates
-            && let Some(raw) = view.raw_ascii.strip_suffix(&view.pending_romaji)
-            && (2..=5).contains(&raw.len())
+        // Keep the exact conversion first and exclude unfinished keys. Known
+        // words get a slot before predictions, even when the popup is full.
+        if let Some(raw) = view.raw_ascii.strip_suffix(&view.pending_romaji)
             && raw.bytes().all(|byte| byte.is_ascii_lowercase())
             && (raw == reading
                 || romaji_to_hiragana_with_options(raw, romaji_options_from_config(&self.config))
                     == reading)
         {
-            for spelling in [raw.to_owned(), raw.to_ascii_uppercase()] {
-                if !suggestions.iter().any(|(surface, _)| surface == &spelling) {
-                    suggestions.push((spelling, reading.clone()));
-                    if suggestions.len() == self.config.max_candidates {
+            let preferred = EnglishDetector.is_english(raw) || matches!(raw, "ai" | "ui");
+            if preferred || (2..=5).contains(&raw.len()) {
+                let mut position = if preferred { 1 } else { suggestions.len() };
+                for spelling in [raw.to_owned(), raw.to_ascii_uppercase()] {
+                    if position >= self.config.max_candidates {
                         break;
                     }
+                    if let Some(index) = suggestions
+                        .iter()
+                        .position(|(surface, _)| surface == &spelling)
+                    {
+                        if index < position {
+                            continue;
+                        }
+                        suggestions.remove(index);
+                    }
+                    suggestions.insert(position, (spelling, reading.clone()));
+                    position += 1;
                 }
+                suggestions.truncate(self.config.max_candidates);
             }
         }
         suggestions
@@ -1076,9 +1087,7 @@ impl KotohaSession {
                 .iter()
                 .map(|(surface, _)| surface.clone())
                 .collect();
-            if self.composition_style == CompositionStyle::Mozc
-                && self.selected_prediction_reading.is_none()
-            {
+            if self.composition_style == CompositionStyle::Mozc {
                 let mapped_cursor = reading_cursor_for_surface_cursor(&view);
                 apply_mozc_live_view(&mut view, candidates);
                 let display_chars = view.display_text.chars().count();
@@ -2844,11 +2853,22 @@ mod tests {
             let commit = unsafe { take_json(kotoha_session_commit(session)) };
             assert_eq!(commit["text"], expected);
         }
-        for raw in ["ime", "ai"] {
+        for raw in [
+            "ime", "api", "git", "cpu", "gpu", "ram", "ssd", "usb", "url", "ssh", "http", "https",
+            "json", "yaml", "rust", "python", "linux", "arch", "mac", "win", "ai", "llm", "ui",
+            "ux", "ok", "ng", "pc", "os",
+        ] {
             let view = unsafe { type_text(session, raw) };
-            assert!(candidate_position(&view, raw).is_some());
+            assert!(
+                candidate_position(&view, raw).is_some_and(|i| i <= 1),
+                "{raw}"
+            );
+            if matches!(raw, "ai" | "ui") {
+                assert_eq!(view["reading"], if raw == "ai" { "あい" } else { "うい" });
+            }
             let upper = raw.to_ascii_uppercase();
             let index = candidate_position(&view, &upper).expect("uppercase candidate");
+            assert!(index <= 2, "{raw}");
             unsafe { take_json(kotoha_session_select_candidate(session, index)) };
             let commit = unsafe { take_json(kotoha_session_commit(session)) };
             assert_eq!(commit["text"], upper);
@@ -3343,6 +3363,40 @@ mod tests {
         unsafe { kotoha_engine_free(engine) };
         let _ = fs::remove_file(dict);
         let _ = fs::remove_file(history);
+    }
+
+    #[test]
+    fn pending_keys_hold_the_visible_prefix_until_the_syllable_completes() {
+        let path = fixture_path();
+        for (style, prefix) in [
+            (CompositionStyle::Live, "今日は"),
+            (CompositionStyle::Mozc, "きょう"),
+        ] {
+            let engine = engine_for_style(&path, None, style);
+            let session = unsafe { neural_session(engine) };
+            unsafe { type_text(session, "kyou") };
+            let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
+            let id = request["revision"].as_u64().unwrap();
+            let surface = CString::new("今日は").unwrap();
+            unsafe { take_json(kotoha_session_apply_neural(session, id, surface.as_ptr())) };
+            for (key, pending) in [("k", "k"), ("y", "ky")] {
+                let view = unsafe { type_text(session, key) };
+                assert_eq!(view["display_text"], format!("{prefix}{pending}"));
+                assert_eq!(view["segments"][0]["surface"], prefix);
+                assert_eq!(view["cursor_char"], prefix.chars().count() + pending.len());
+            }
+            let back = unsafe { take_json(kotoha_session_backspace(session)) };
+            assert_eq!(back["display_text"], format!("{prefix}k"));
+            let completed = unsafe { type_text(session, "ya") };
+            assert_eq!(completed["pending_romaji"], "");
+            assert_eq!(completed["reading"], "きょうきゃ");
+            assert_ne!(completed["display_text"], "今日はきゃ");
+            unsafe {
+                kotoha_session_free(session);
+                kotoha_engine_free(engine);
+            }
+        }
+        let _ = fs::remove_file(path);
     }
 
     #[test]

@@ -496,7 +496,7 @@ impl LiveSession {
         push_input_run(&mut self.input, &target_reading, false, true, None);
         self.mode = SessionMode::LiveComposing;
         self.focus = 0;
-        self.refresh_draft(lexicon, true);
+        self.refresh_draft(lexicon);
         self.segments = aligned
             .into_iter()
             .map(|group| Choice { group, selected: 0 })
@@ -553,6 +553,17 @@ impl LiveSession {
             }));
         }
 
+        if !pending.is_empty()
+            && let Some(surface) = &self.neural_surface
+        {
+            segments = vec![Segment {
+                start: 0,
+                end: reading.len(),
+                reading: reading.clone(),
+                surface: surface.clone(),
+            }];
+        }
+
         SessionView {
             revision: self.revision,
             mode: self.mode,
@@ -601,7 +612,7 @@ impl LiveSession {
                     raw: None,
                 });
             }
-            self.edit(lexicon);
+            self.edit_input(lexicon, ascii);
         }
         self.view()
     }
@@ -617,7 +628,7 @@ impl LiveSession {
             } else {
                 return self.view();
             }
-            self.edit(lexicon);
+            self.edit_input(lexicon, !self.composition.pending_romaji.is_empty());
             return self.view();
         }
         if !self.composition.pending_romaji.is_empty() {
@@ -638,7 +649,7 @@ impl LiveSession {
         } else {
             return self.view();
         }
-        self.edit(lexicon);
+        self.edit_input(lexicon, !self.composition.pending_romaji.is_empty());
         self.view()
     }
 
@@ -660,7 +671,7 @@ impl LiveSession {
         }
 
         if !self.composition.pending_romaji.is_empty() {
-            self.refresh_draft(lexicon, true);
+            self.refresh_draft(lexicon);
         }
         if delta < 0 {
             self.move_cursor_left(delta.unsigned_abs());
@@ -905,6 +916,12 @@ impl LiveSession {
     }
 
     fn edit(&mut self, lexicon: &dyn Lexicon) {
+        self.edit_input(lexicon, false);
+    }
+
+    fn edit_input(&mut self, lexicon: &dyn Lexicon, romaji_edit: bool) {
+        let preserve_prefix =
+            romaji_edit && self.mode == SessionMode::LiveComposing && self.tail_input.is_empty();
         self.tab_completion = None;
         self.mode = if self.input.is_empty() && self.tail_input.is_empty() {
             SessionMode::Direct
@@ -912,7 +929,28 @@ impl LiveSession {
             SessionMode::LiveComposing
         };
         self.focus = 0;
-        self.refresh_draft(lexicon, false);
+        let next = compose_runs(&self.input, false, self.options.romaji);
+        // A pending consonant can also resolve a preceding n or doubled consonant.
+        // Preserve the converted prefix and display any newly resolved kana.
+        if preserve_prefix
+            && !next.pending_romaji.is_empty()
+            && let Some(extra) = next.reading.strip_prefix(&self.composition.reading)
+        {
+            if !extra.is_empty() {
+                let mut stable = self.active_surface();
+                stable.push_str(extra);
+                self.draft.clone_from(&stable);
+                self.neural_surface = Some(stable);
+            }
+            let changed = self.composition.reading != next.reading;
+            self.composition = next;
+            if changed {
+                self.rebuild_segments(lexicon, None);
+            }
+        } else {
+            self.composition = next;
+            self.refresh_segments(lexicon);
+        }
         self.advance_revision();
     }
 
@@ -929,7 +967,7 @@ impl LiveSession {
         self.merge_tail_into_input(lexicon);
         if self.mode == SessionMode::LiveComposing {
             if !self.composition.pending_romaji.is_empty() {
-                self.refresh_draft(lexicon, true);
+                self.refresh_draft(lexicon);
             }
             self.mode = SessionMode::Selecting;
             select_natural_single_kana(&mut self.segments, &self.composition.reading);
@@ -938,8 +976,12 @@ impl LiveSession {
         }
     }
 
-    fn refresh_draft(&mut self, lexicon: &dyn Lexicon, flush: bool) {
-        self.composition = compose_runs(&self.input, flush, self.options.romaji);
+    fn refresh_draft(&mut self, lexicon: &dyn Lexicon) {
+        self.composition = compose_runs(&self.input, true, self.options.romaji);
+        self.refresh_segments(lexicon);
+    }
+
+    fn refresh_segments(&mut self, lexicon: &dyn Lexicon) {
         self.tail_composition = compose_runs(&self.tail_input, true, self.options.romaji);
         self.neural_surface = None;
         self.rebuild_segments(lexicon, None);

@@ -4,6 +4,7 @@ use std::ops::Range;
 
 const TECH_WORDS: &[&str] = &[
     "api",
+    "arch",
     "async",
     "await",
     "bool",
@@ -46,15 +47,19 @@ const TECH_WORDS: &[&str] = &[
     "linux",
     "llm",
     "log",
+    "mac",
     "main",
     "match",
     "merge",
     "mozc",
     "mut",
+    "ng",
     "none",
     "npm",
     "null",
     "ok",
+    "os",
+    "pc",
     "print",
     "pub",
     "pull",
@@ -69,6 +74,7 @@ const TECH_WORDS: &[&str] = &[
     "some",
     "sql",
     "ssh",
+    "ssd",
     "str",
     "string",
     "struct",
@@ -79,11 +85,15 @@ const TECH_WORDS: &[&str] = &[
     "true",
     "type",
     "typescript",
+    "url",
+    "usb",
     "use",
     "uv",
+    "ux",
     "vram",
     "warn",
     "wayland",
+    "win",
     "world",
     "yaml",
     "zenz",
@@ -201,6 +211,17 @@ impl EnglishDetector {
         for (start, token) in chunks(raw, |ch| {
             ch.is_ascii_graphic() && !matches!(ch, ',' | '<' | '>' | '"')
         }) {
+            // A separator after a code token belongs to the ASCII prefix.
+            // Split before path detection, which would consume e.g. API/no.
+            if let Some((head, suffix)) = token.rsplit_once(['-', '/', ':', '.', '_'])
+                && self.is_english(head)
+                && !is_address_or_path(head)
+                && (suffix.is_empty()
+                    || (starts_japanese_follower(suffix) && is_valid_romaji(suffix)))
+            {
+                spans.push(start..start + token.len() - suffix.len());
+                continue;
+            }
             let address = token.trim_end_matches(['.', ';', '!']);
             let (address, leading) = match address.as_bytes().first() {
                 Some(b'[') if address.ends_with(']') => (&address[1..address.len() - 1], 1),
@@ -232,7 +253,11 @@ impl EnglishDetector {
                 };
                 if len != 0 {
                     let begin = start + offset;
-                    spans.push(begin..begin + len);
+                    let mut end = begin + len;
+                    if raw[end..].starts_with(['-', ':', '.']) {
+                        end += 1;
+                    }
+                    spans.push(begin..end);
                 }
             }
         }
