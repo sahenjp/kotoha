@@ -71,7 +71,9 @@ BASE_TOKENS = (*SPECIALS, *BYTE_TOKENS)
 DEFAULT_TRAIN_DATA = ROOT / "data" / "scratch" / "train_clean.jsonl"
 
 
-def candidate_entries(values: Any, nbest: int = NBEST) -> tuple[tuple[str, ...], tuple[float, ...]]:
+def candidate_entries(
+    values: Any, nbest: int = NBEST, *, parallel_costs: list[Any] | None = None
+) -> tuple[tuple[str, ...], tuple[float, ...]]:
     """Normalize a JSON candidate array into surfaces and lattice costs.
 
     The current ``kotoha-cli`` JSONL protocol emits plain strings.  This also
@@ -85,7 +87,7 @@ def candidate_entries(values: Any, nbest: int = NBEST) -> tuple[tuple[str, ...],
     surfaces: list[str] = []
     costs: list[float] = []
     seen: set[str] = set()
-    for entry in values:
+    for index, entry in enumerate(values):
         cost: float | None = None
         if isinstance(entry, str):
             surface = entry
@@ -101,6 +103,9 @@ def candidate_entries(values: Any, nbest: int = NBEST) -> tuple[tuple[str, ...],
             raise TypeError("candidates must be strings or objects")
         if not surface or surface in seen:
             continue
+        # Parallel costs refer to the original list, including skipped entries.
+        if parallel_costs is not None and index < len(parallel_costs):
+            cost = float(parallel_costs[index])
         seen.add(surface)
         output_rank = len(surfaces)
         surfaces.append(surface)
@@ -488,17 +493,17 @@ def prepared_example(row: Any, path: Path, line_number: int, nbest: int) -> Exam
         context = row.get("left_context", "")
         if not isinstance(context, str):
             raise TypeError("left_context must be a string")
-        candidates, default_costs = candidate_entries(row["candidates"], nbest)
         raw_costs = row.get("costs")
-        if raw_costs is None:
-            costs = default_costs
-        elif isinstance(raw_costs, list) and len(raw_costs) >= len(candidates) and all(
-            isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(float(cost))
-            for cost in raw_costs[: len(candidates)]
+        if raw_costs is not None and (
+            not isinstance(raw_costs, list)
+            or len(raw_costs) != len(row["candidates"])
+            or not all(
+                isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(float(cost))
+                for cost in raw_costs
+            )
         ):
-            costs = tuple(float(cost) for cost in raw_costs[: len(candidates)])
-        else:
             raise TypeError("costs must be finite numbers matching the candidates")
+        candidates, costs = candidate_entries(row["candidates"], nbest, parallel_costs=raw_costs)
         return Example(reading.strip(), output, context.strip(), candidates, costs)
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         detail = str(exc).strip("'") or exc.__class__.__name__
@@ -508,6 +513,7 @@ def prepared_example(row: Any, path: Path, line_number: int, nbest: int) -> Exam
 def load_prepared(path: Path, nbest: int, max_rows: int, banned: set[str]) -> list[Example]:
     filter_ = LeakFilter(banned)
     counts: Counter[str] = Counter()
+    seen: set[tuple[str, str, str]] = set()
     examples: list[Example] = []
     with open_text(path.expanduser()) as handle:
         for line_number, line in enumerate(handle, 1):
@@ -528,6 +534,11 @@ def load_prepared(path: Path, nbest: int, max_rows: int, banned: set[str]) -> li
             ):
                 counts["blocked_candidates"] += 1
                 continue
+            identity = (reading_key(example.input), normalize_text(output_text), normalize_text(example.left_context))
+            if identity in seen:
+                counts["duplicate"] += 1
+                continue
+            seen.add(identity)
             examples.append(example)
             counts["rows"] += 1
             if len(examples) >= max_rows:
@@ -904,10 +915,11 @@ def infer(args: argparse.Namespace, device: torch.device) -> None:
                 reading = row["input"]
                 context = row.get("context", row.get("left_context")) or ""
                 if "candidates" in row:
-                    candidates, costs = candidate_entries(row["candidates"], args.nbest)
                     raw_costs = row.get("costs", row.get("candidate_costs"))
-                    if isinstance(raw_costs, list):
-                        costs = tuple(float(cost) for cost in raw_costs[: len(candidates)])
+                    candidates, costs = candidate_entries(
+                        row["candidates"], args.nbest,
+                        parallel_costs=raw_costs if isinstance(raw_costs, list) else None,
+                    )
                 else:
                     if lattice is None:
                         lattice = stack.enter_context(Lattice(args.binary, args.dict, nbest=args.nbest))

@@ -202,6 +202,25 @@ class KotohaNanoTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "malformed prepared row"):
                 nano.prepare(Namespace(prepared_data=malformed, nbest=32, max_rows=10), set())
 
+    def test_prepared_costs_follow_original_candidate_indices(self):
+        row = {"input": "かな", "output": "仮名", "candidates": ["金", "金", "", "仮名", "カナ"],
+               "costs": [0, 1000, 2000, 3000, 4000]}
+        example = nano.prepared_example(row, Path("prepared.jsonl"), 1, 2)
+        self.assertEqual(example.candidates, ("金", "仮名"))
+        self.assertEqual(example.costs, (0.0, 3000.0))
+        for invalid in ([0, 1000], [0, 1000, 2000, False, 4000]):
+            with self.assertRaisesRegex(ValueError, "prepared.jsonl:1: malformed prepared row"):
+                nano.prepared_example(dict(row, costs=invalid), Path("prepared.jsonl"), 1, 2)
+
+    def test_prepared_rows_deduplicate_without_losing_context(self):
+        row = {"input": "はし", "output": "橋", "candidates": ["橋", "箸"]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rows.jsonl"
+            rows = [row, row, dict(row, left_context="川の上の")]
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            examples = nano.load_prepared(path, 2, 2, set())
+            self.assertEqual([example.left_context for example in examples], ["", "川の上の"])
+
     def test_prepared_data_rejects_source_generation_flags(self):
         base = ["prog", "train", "--prepared-data", "prepared.jsonl.gz", "--out-dir", "out"]
         for incompatible in (("--train-data", "train.jsonl"), ("--cache-dir", "cache")):
@@ -236,6 +255,11 @@ class KotohaNanoTests(unittest.TestCase):
                 "candidates": ["橋", "箸"],
                 "lattice_output": "橋",
             })
+            for key in ("costs", "candidate_costs"):
+                row = {"input": "はし", "candidates": ["橋", "橋", "箸"], key: [1000, 2000, 0]}
+                with patch("sys.stdin", io.StringIO(json.dumps(row))), redirect_stdout(io.StringIO()) as output:
+                    nano.infer(args, CPU)
+                self.assertEqual(json.loads(output.getvalue())["output"], "箸")
 
     def test_eval_report_contains_accuracy_cer_oracle_parameters_and_latency(self):
         class FakeLattice:
