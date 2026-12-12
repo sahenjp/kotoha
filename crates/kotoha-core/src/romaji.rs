@@ -253,10 +253,19 @@ fn chunks(text: &str, accepts: impl Fn(char) -> bool) -> impl Iterator<Item = (u
 }
 
 fn mixed_word_prefix_len(word: &str) -> Option<usize> {
-    if word.len() < 2 || !word.is_ascii() {
+    if word.len() < 2 || !word.is_ascii() || !word.bytes().any(|b| b.is_ascii_lowercase()) {
         return None;
     }
-    structured_prefix_len(word).or_else(|| known_prefix_len(word))
+    // A later particle (or a pending final n) must not absorb kana into
+    // the identifier, e.g. IME + no + henkan.
+    let acronym = word.bytes().take_while(u8::is_ascii_uppercase).count();
+    if acronym >= 2
+        && starts_complete_japanese_follower(&word[acronym..])
+        && is_valid_romaji(&word[acronym..])
+    {
+        return Some(acronym);
+    }
+    known_prefix_len(word).or_else(|| structured_prefix_len(word))
 }
 
 fn structured_prefix_len(word: &str) -> Option<usize> {
@@ -538,13 +547,19 @@ impl Composition {
 }
 
 /// Converts a complete romaji string, flushing a trailing `n`.
-/// Use `LiveSession` for incremental input and English detection.
+/// Preserve detected uppercase identifiers. Use `LiveSession` for incremental
+/// input and detection of lowercase English words.
 pub fn romaji_to_hiragana(raw: &str) -> String {
     romaji_to_hiragana_with_options(raw, RomajiOptions::default())
 }
 
 /// Converts a complete romaji string with explicit input behavior options.
 pub fn romaji_to_hiragana_with_options(raw: &str, options: RomajiOptions) -> String {
+    if options.auto_english_mix && raw.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        let mut composition = Composition::default();
+        composition.push_ascii_with_options(raw, true, true, options);
+        return composition.reading;
+    }
     let mut result = String::with_capacity(raw.len());
     romanize_with_options(raw, true, options, |_, kana| result.push_str(kana));
     result

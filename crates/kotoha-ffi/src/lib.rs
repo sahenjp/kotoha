@@ -993,6 +993,25 @@ impl KotohaSession {
                 }
             }
         }
+        // Keep Japanese suggestions first. Pending keys do not belong to
+        // the reading selected by a live candidate click.
+        if suggestions.len() < self.config.max_candidates
+            && let Some(raw) = view.raw_ascii.strip_suffix(&view.pending_romaji)
+            && (2..=5).contains(&raw.len())
+            && raw.bytes().all(|byte| byte.is_ascii_lowercase())
+            && (raw == reading
+                || romaji_to_hiragana_with_options(raw, romaji_options_from_config(&self.config))
+                    == reading)
+        {
+            for spelling in [raw.to_owned(), raw.to_ascii_uppercase()] {
+                if !suggestions.iter().any(|(surface, _)| surface == &spelling) {
+                    suggestions.push((spelling, reading.clone()));
+                    if suggestions.len() == self.config.max_candidates {
+                        break;
+                    }
+                }
+            }
+        }
         suggestions
     }
 
@@ -2656,6 +2675,7 @@ mod tests {
             InputEntry::new("きょう", "京", 1, 1, 200),
             InputEntry::new("きょう", "教", 1, 1, 300),
             InputEntry::new("は", "は", 2, 2, 0),
+            InputEntry::new("へんかん", "変換", 1, 1, 0),
             InputEntry::new("あめ", "雨", 3, 3, 0),
             InputEntry::new("あめ", "飴", 3, 3, 100),
             InputEntry::new("いちがつついたち", "１月１日", 1, 1, 400),
@@ -2800,6 +2820,39 @@ mod tests {
         assert_eq!(commit["reading"], "きょう");
         assert!(!unsafe { kotoha_session_is_composing(session) });
 
+        unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn mixed_ascii_survives_conversion_and_lowercase_has_acronym_candidates() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        for (raw, expected) in [
+            ("IMEno", "IMEの"),
+            ("IMEnohenkan", "IMEの変換"),
+            ("APIwo", "APIを"),
+            ("GitHubde", "GitHubで"),
+        ] {
+            unsafe { type_text(session, raw) };
+            let view = unsafe { take_json(kotoha_session_convert(session)) };
+            assert_eq!(view["display_text"], expected, "{raw}");
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(commit["text"], expected);
+        }
+        for raw in ["ime", "ai"] {
+            let view = unsafe { type_text(session, raw) };
+            assert!(candidate_position(&view, raw).is_some());
+            let upper = raw.to_ascii_uppercase();
+            let index = candidate_position(&view, &upper).expect("uppercase candidate");
+            unsafe { take_json(kotoha_session_select_candidate(session, index)) };
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(commit["text"], upper);
+        }
         unsafe {
             kotoha_session_free(session);
             kotoha_engine_free(engine);

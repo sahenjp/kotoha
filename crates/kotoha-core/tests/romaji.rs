@@ -69,9 +69,33 @@ fn mozc_romaji_spellings_and_punctuation() {
         ("sempai", "せんぱい"),
         ("z/z.z,zhzjzkzlz-z[z]", "・…‥←↓↑→〜『』"),
         ("漢字🦀kana", "漢字🦀かな"),
-        ("KANA", "かな"),
+        ("KANA", "KANA"),
     ] {
         assert_eq!(romaji_to_hiragana(raw), kana, "{raw}");
+    }
+}
+
+#[test]
+fn acronyms_keep_their_case_before_japanese_particles() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("の", "の", 1, 1, 0);
+    lexicon.insert("へんかん", "変換", 1, 1, 0);
+    for (raw, reading, surface) in [
+        ("IMEno", "IMEの", "IMEの"),
+        ("IMEnohenkan", "IMEのへんかん", "IMEの変換"),
+        ("APIwo", "APIを", "APIを"),
+        ("GitHubde", "GitHubで", "GitHubで"),
+        ("GitHubnohenkan", "GitHubのへんかん", "GitHubの変換"),
+        ("IMEnodesu", "IMEのです", "IMEのです"),
+    ] {
+        let mut live = LiveSession::new();
+        for ch in raw.chars() {
+            live.push_ascii(ch, &lexicon);
+        }
+        let view = live.convert(&lexicon);
+        assert_eq!(view.reading, reading, "{raw}");
+        assert_eq!(view.display_text, surface, "{raw}");
+        assert_eq!(romaji_to_hiragana(raw), reading, "{raw}");
     }
 }
 
@@ -417,6 +441,7 @@ fn romaji_options_disable_numeric_punctuation_mb_mp_n_and_english_spans() {
         auto_english_mix: false,
         ..RomajiOptions::default()
     };
+    assert_eq!(romaji_to_hiragana_with_options("KANA", no_english), "かな");
     assert!(!romaji_to_hiragana_with_options("GitHubで", no_english).contains("GitHub"));
 }
 
