@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use kotoha_core::{ConvertOptions, Lattice, LatticePath, Lexicon};
 
 use crate::engine::{LlamaEngine, Result};
+use crate::ffi::TokenAlternative;
 use crate::guard::{is_kana, sanitize_with_context, should_bypass_neural};
 use crate::prompt::{PromptFormat, PromptInput};
 use crate::rescorer::LatticeRescorer;
@@ -16,6 +17,8 @@ pub(crate) const ZENZ_MAX_CONTEXT_CHARS: usize = 48;
 pub(crate) const ZENZ_MAX_CHUNK_CHARS: usize = 48;
 const MIN_PUNCTUATION_CHUNK_CHARS: usize = 12;
 const EXACT_DYNAMIC_ENTRY_FAST_PATH_MAX_COST: i16 = 2500;
+const MAX_ALTERNATIVE_BRANCHES: usize = 3;
+const MAX_ALTERNATIVE_LOGIT_GAP: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct SpeculativeConversion {
@@ -51,6 +54,7 @@ pub struct SpeculativeConverter<'a> {
     pub max_rounds: usize,
     pub max_context_chars: usize,
     cache_enabled: bool,
+    search_alternatives: bool,
 }
 
 impl<'a> SpeculativeConverter<'a> {
@@ -66,6 +70,7 @@ impl<'a> SpeculativeConverter<'a> {
             max_rounds: 4,
             max_context_chars: ZENZ_MAX_CONTEXT_CHARS,
             cache_enabled: true,
+            search_alternatives: false,
         }
     }
 
@@ -86,6 +91,13 @@ impl<'a> SpeculativeConverter<'a> {
         self
     }
 
+    /// Tries up to three near-tie token continuations per unconstrained chunk.
+    /// Ranks valid surfaces, including the Mozc draft, by log-probability with EOS.
+    pub fn with_alternative_search(mut self, enabled: bool) -> Self {
+        self.search_alternatives = enabled;
+        self
+    }
+
     pub fn convert(&mut self, reading: &str, context: &str) -> Result<SpeculativeConversion> {
         self.convert_with_metadata(
             PromptInput::new(reading, context),
@@ -103,7 +115,9 @@ impl<'a> SpeculativeConverter<'a> {
         let started = Instant::now();
         let unconstrained =
             options.prefix_constraint.is_none() && options.forced_boundaries.is_empty();
+        // The shared surface cache is keyed for greedy speculative conversion.
         let cacheable = self.cache_enabled
+            && !self.search_alternatives
             && unconstrained
             && options.max_nbest == usize::MAX
             && options.dynamic_entries.is_empty()
@@ -199,8 +213,6 @@ impl<'a> SpeculativeConverter<'a> {
             return lattice_surface.to_owned();
         };
         if let Some(draft) = draft
-            && surface != lattice_surface
-            && !surface.bytes().any(|byte| byte.is_ascii_alphabetic())
             && is_unfaithful_surface(self.lexicon, input.reading, options, draft, &surface)
         {
             return LatticeRescorer::new(self.engine, self.lexicon, format)
@@ -281,7 +293,7 @@ impl<'a> SpeculativeConverter<'a> {
                 }
             }
         }
-        self.convert_single_chunk_with_prompt(input, format, options, draft, prompt_tokens)
+        self.convert_single_chunk_with_prompt(input, format, options, draft, &prompt_tokens)
     }
 
     fn convert_chunked(
@@ -367,7 +379,7 @@ impl<'a> SpeculativeConverter<'a> {
             format,
             options,
             draft.as_ref(),
-            prompt_tokens,
+            &prompt_tokens,
         )?;
         conversion.surface =
             self.guarded_surface(input, format, options, draft.as_ref(), &conversion.surface);
@@ -380,7 +392,113 @@ impl<'a> SpeculativeConverter<'a> {
         format: PromptFormat,
         options: &ConvertOptions<'_>,
         initial_draft: Option<&LatticePath>,
-        prompt_tokens: Vec<i32>,
+        prompt_tokens: &[i32],
+    ) -> Result<SpeculativeConversion> {
+        let mut greedy =
+            self.convert_greedy_chunk(input, format, options, initial_draft, prompt_tokens)?;
+        if self.search_alternatives
+            && options.prefix_constraint.is_none()
+            && options.forced_boundaries.is_empty()
+            && let Some(surface) = self.search_chunk(
+                input,
+                format,
+                options,
+                initial_draft,
+                prompt_tokens,
+                &greedy.surface,
+            )?
+        {
+            greedy.surface = surface;
+        }
+        Ok(greedy)
+    }
+
+    fn search_chunk(
+        &mut self,
+        input: PromptInput<'_>,
+        format: PromptFormat,
+        options: &ConvertOptions<'_>,
+        draft: Option<&LatticePath>,
+        prompt: &[i32],
+        greedy: &str,
+    ) -> Result<Option<String>> {
+        let draft_surface = draft.map_or("", |path| path.surface.as_str());
+        let sanitize = |surface: &str| {
+            sanitize_with_context(input.reading, draft_surface, surface, input.context)
+        };
+        let Some(baseline) = sanitize(greedy) else {
+            return Ok(None);
+        };
+        let budget =
+            capped_completion_budget(input.reading, prompt.len(), uses_zenz_window(format))
+                .min((self.engine.config().n_ctx as usize).saturating_sub(prompt.len()))
+                .min(255); // The shim scores up to 256 logit rows, including the EOS row.
+        let baseline_tokens = self.engine.tokenize_with_options(&baseline, false, true)?;
+        if baseline_tokens.is_empty() || baseline_tokens.len() > budget {
+            return Ok(None);
+        }
+        let stop_tokens = self.engine.stop_tokens_for_prompt(format)?;
+        let eos_token = self.engine.eos_token();
+        let (mut best_score, alternatives) = self
+            .engine
+            .score_candidate_with_alternatives(prompt, &baseline_tokens)?;
+        if !best_score.is_finite() {
+            return Ok(None);
+        }
+
+        let mut candidates = vec![draft_surface.to_owned()];
+        for (index, alternative) in ambiguous_positions(&alternatives, &stop_tokens, eos_token) {
+            let mut tokens = baseline_tokens[..index].to_vec();
+            tokens.push(alternative.token);
+            let mut seed = prompt.to_vec();
+            seed.extend_from_slice(&tokens);
+            // One extra prediction distinguishes reaching the budget from stopping there.
+            let remaining = budget - tokens.len();
+            let suffix = self
+                .engine
+                .generate_greedy(&seed, remaining + 1, &stop_tokens)?;
+            let terminated = suffix.len() <= remaining;
+            tokens.extend(suffix);
+            let mut surface = self.engine.detokenize(&tokens)?;
+            if format.truncate_at_stop(&mut surface) || terminated {
+                candidates.push(surface);
+            }
+        }
+
+        let mut best_surface = None;
+        let mut scored = vec![baseline];
+        for candidate in candidates {
+            let Some(surface) = sanitize(&candidate) else {
+                continue;
+            };
+            if scored.contains(&surface)
+                || draft.is_some_and(|draft| {
+                    is_unfaithful_surface(self.lexicon, input.reading, options, draft, &surface)
+                })
+            {
+                continue;
+            }
+            let tokens = self.engine.tokenize_with_options(&surface, false, true)?;
+            if tokens.is_empty() || tokens.len() > budget {
+                continue;
+            }
+            let score = self.engine.score_candidate(prompt, &tokens)?;
+            if score.is_finite() && score > best_score {
+                best_score = score;
+                best_surface = Some(surface.clone());
+            }
+            scored.push(surface);
+        }
+        Ok(best_surface)
+    }
+
+    fn convert_greedy_chunk(
+        &mut self,
+        input: PromptInput<'_>,
+        format: PromptFormat,
+        options: &ConvertOptions<'_>,
+        initial_draft: Option<&LatticePath>,
+        prompt_tokens: &[i32],
     ) -> Result<SpeculativeConversion> {
         let started = Instant::now();
         let zenz_window = uses_zenz_window(format);
@@ -408,7 +526,7 @@ impl<'a> SpeculativeConverter<'a> {
 
             let Some(draft) = draft.filter(|draft| !draft.surface.is_empty()) else {
                 let surface = self.neural_completion(
-                    &prompt_tokens,
+                    prompt_tokens,
                     prefix_constraint.as_deref().unwrap_or_default(),
                     completion_budget,
                     &stop_tokens,
@@ -432,7 +550,7 @@ impl<'a> SpeculativeConverter<'a> {
             draft_tokens.truncate(completion_budget);
             let verified = self
                 .engine
-                .verify_draft(&prompt_tokens, &draft_tokens, &stop_tokens)?;
+                .verify_draft(prompt_tokens, &draft_tokens, &stop_tokens)?;
             verify_calls += 1;
             total_evaluated_tokens += verified.evaluated_tokens.max(0) as usize;
             max_cached_prefix_tokens =
@@ -483,7 +601,7 @@ impl<'a> SpeculativeConverter<'a> {
             if stopped || needs_token_prefix {
                 let surface = if needs_token_prefix {
                     self.complete_tokens(
-                        &prompt_tokens,
+                        prompt_tokens,
                         accepted_tokens,
                         completion_budget,
                         &stop_tokens,
@@ -506,7 +624,7 @@ impl<'a> SpeculativeConverter<'a> {
             let next_prefix = text;
             if prefix_constraint.as_deref() == Some(next_prefix.as_str()) {
                 let surface = self.neural_completion(
-                    &prompt_tokens,
+                    prompt_tokens,
                     &next_prefix,
                     completion_budget,
                     &stop_tokens,
@@ -528,7 +646,7 @@ impl<'a> SpeculativeConverter<'a> {
 
         let prefix = prefix_constraint.unwrap_or_default();
         let surface = self.neural_completion(
-            &prompt_tokens,
+            prompt_tokens,
             &prefix,
             completion_budget,
             &stop_tokens,
@@ -639,6 +757,24 @@ impl<'a> SpeculativeConverter<'a> {
     }
 }
 
+fn ambiguous_positions<'a>(
+    alternatives: &'a [TokenAlternative],
+    stop_tokens: &[i32],
+    eos_token: i32,
+) -> impl Iterator<Item = (usize, &'a TokenAlternative)> {
+    let mut eligible = alternatives
+        .iter()
+        .enumerate()
+        .filter(|(_, alternative)| {
+            alternative.logit_gap.is_finite()
+                && alternative.logit_gap <= MAX_ALTERNATIVE_LOGIT_GAP
+                && !is_terminal_token(alternative.token, stop_tokens, eos_token)
+        })
+        .collect::<Vec<_>>();
+    eligible.sort_by(|(_, left), (_, right)| left.logit_gap.total_cmp(&right.logit_gap));
+    eligible.into_iter().take(MAX_ALTERNATIVE_BRANCHES)
+}
+
 fn is_unfaithful_surface(
     lexicon: &dyn Lexicon,
     reading: &str,
@@ -646,6 +782,9 @@ fn is_unfaithful_surface(
     draft: &LatticePath,
     surface: &str,
 ) -> bool {
+    if surface == draft.surface || surface.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+        return false;
+    }
     let paths = Lattice::new().convert_nbest(
         lexicon,
         reading,
@@ -859,6 +998,27 @@ fn byte_index_after_chars(text: &str, chars: usize) -> usize {
 mod tests {
     use super::*;
     use kotoha_core::{DynamicEntry, HistoryBoosts, MemoryLexicon};
+
+    #[test]
+    fn alternative_search_prioritizes_near_ties_with_a_strict_branch_limit() {
+        let alternatives = [
+            (10, 2.0),
+            (11, 0.5),
+            (12, 0.25),
+            (13, 0.5),
+            (14, 0.0), // prompt stop
+            (15, 0.0), // EOS
+            (16, f32::NAN),
+            (17, 2.1),
+        ]
+        .map(|(token, logit_gap)| TokenAlternative { token, logit_gap });
+        let positions: Vec<_> = ambiguous_positions(&alternatives, &[14], 15)
+            .map(|(position, alternative)| (position, alternative.token))
+            .collect();
+        assert_eq!(positions, [(2, 12), (1, 11), (3, 13)]);
+        let positions: Vec<_> = ambiguous_positions(&alternatives[4..], &[14], 15).collect();
+        assert!(positions.is_empty());
+    }
 
     #[test]
     fn reading_fidelity_rejects_truncation_and_costly_splits() {

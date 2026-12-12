@@ -12,6 +12,13 @@ pub struct KotohaLlamaVerifyResultRaw {
     pub cached_prefix_tokens: i32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TokenAlternative {
+    pub token: i32,
+    pub logit_gap: f32,
+}
+
 unsafe extern "C" {
     pub fn kotoha_llama_init_backend();
     pub fn kotoha_llama_open(
@@ -75,6 +82,16 @@ unsafe extern "C" {
         cand_tokens: *const i32,
         n_cand: i32,
         out_sum_logprob: *mut f32,
+    ) -> i32;
+
+    pub fn kotoha_llama_score_candidate_with_alternatives(
+        ctx: *mut c_void,
+        prompt_tokens: *const i32,
+        n_prompt: i32,
+        cand_tokens: *const i32,
+        n_cand: i32,
+        out_sum_logprob: *mut f32,
+        out_alternatives: *mut TokenAlternative,
     ) -> i32;
 
     pub fn kotoha_llama_generate_greedy(

@@ -177,6 +177,9 @@ enum Commands {
         /// Rounds of speculative verification per conversion.
         #[arg(long, default_value_t = 4)]
         max_rounds: usize,
+        /// Experimentally rank near-tie neural continuations and the Mozc draft with EOS.
+        #[arg(long)]
+        search_alternatives: bool,
         /// Lattice candidates rescored by the neural stage in `rescore`/`hybrid` mode.
         #[arg(long, default_value_t = 12)]
         top_k: usize,
@@ -260,6 +263,8 @@ struct PipelineOptions {
     threads: i32,
     #[cfg(feature = "neural")]
     max_rounds: usize,
+    #[cfg(feature = "neural")]
+    search_alternatives: bool,
     #[cfg(feature = "neural")]
     top_k: usize,
     #[cfg(feature = "neural")]
@@ -433,7 +438,8 @@ impl<'a> Pipeline<'a> {
                 ConvertMode::Lattice => unreachable!("lattice mode already converted"),
                 ConvertMode::Speculative => {
                     let mut converter = SpeculativeConverter::new(engine, lexicon, format)
-                        .with_max_rounds(self.options.max_rounds);
+                        .with_max_rounds(self.options.max_rounds)
+                        .with_alternative_search(self.options.search_alternatives);
                     convert_neural(
                         format,
                         &normalized,
@@ -641,6 +647,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             ngl,
             threads,
             max_rounds,
+            search_alternatives,
             top_k,
             lattice_weight,
             use_context,
@@ -653,6 +660,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             } else {
                 ConvertMode::Lattice
             });
+            if search_alternatives && (mode != ConvertMode::Speculative || model.is_none()) {
+                return Err("--search-alternatives requires speculative mode and --model".into());
+            }
             #[cfg(feature = "neural")]
             let lattice_weight = lattice_weight.unwrap_or(match mode {
                 ConvertMode::Hybrid => 0.35,
@@ -677,6 +687,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     threads,
                     #[cfg(feature = "neural")]
                     max_rounds,
+                    #[cfg(feature = "neural")]
+                    search_alternatives,
                     #[cfg(feature = "neural")]
                     top_k,
                     #[cfg(feature = "neural")]

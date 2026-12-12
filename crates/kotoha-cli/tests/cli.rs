@@ -571,6 +571,24 @@ fn convert_rejects_neural_modes_without_a_model() {
 }
 
 #[test]
+fn alternative_search_requires_speculative_mode_with_a_model() {
+    for incompatible in [&[][..], &["--mode", "rescore", "--model", "unused.gguf"]] {
+        let output = Command::new(binary())
+            .args(["convert", "--dict", "unused.kdict", "--search-alternatives"])
+            .args(incompatible)
+            .arg("キョウ")
+            .output()
+            .expect("run convert");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--search-alternatives requires speculative mode and --model"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn convert_rejects_invalid_lattice_weight_values() {
     let (root, kdict) = compile_fixture();
     for value in ["nan", "inf", "-inf", "-0.5", "NaN", "Infinity"] {

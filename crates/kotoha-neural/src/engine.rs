@@ -391,6 +391,28 @@ impl LlamaEngine {
         self.score_candidate_impl(prompt_tokens, candidate_tokens, true)
     }
 
+    pub(crate) fn score_candidate_with_alternatives(
+        &mut self,
+        prompt: &[i32],
+        candidate: &[i32],
+    ) -> Result<(f32, Vec<ffi::TokenAlternative>)> {
+        let mut score = 0.0;
+        let mut alternatives = vec![ffi::TokenAlternative::default(); candidate.len()];
+        let rc = unsafe {
+            ffi::kotoha_llama_score_candidate_with_alternatives(
+                self.handle,
+                prompt.as_ptr(),
+                checked_len(prompt)?,
+                candidate.as_ptr(),
+                checked_len(candidate)?,
+                &mut score,
+                alternatives.as_mut_ptr(),
+            )
+        };
+        check_rc(rc)?;
+        Ok((score, alternatives))
+    }
+
     /// Scores candidate tokens without appending the EOS log-probability.
     ///
     /// This is the exact prefix decomposition companion to [`Self::score_candidate`]:

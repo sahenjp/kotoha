@@ -20,6 +20,11 @@ typedef struct KotohaLlamaVerifyResult {
     int32_t cached_prefix_tokens;
 } KotohaLlamaVerifyResult;
 
+typedef struct KotohaLlamaTokenAlternative {
+    int32_t token;
+    float logit_gap;
+} KotohaLlamaTokenAlternative;
+
 void kotoha_llama_init_backend(void);
 KotohaLlama *kotoha_llama_open(
     const char *model_path,
@@ -68,6 +73,15 @@ int32_t kotoha_llama_score_candidate(
     const int32_t *cand_tokens,
     int32_t n_cand,
     float *out_sum_logprob);
+
+int32_t kotoha_llama_score_candidate_with_alternatives(
+    KotohaLlama *ctx,
+    const int32_t *prompt_tokens,
+    int32_t n_prompt,
+    const int32_t *cand_tokens,
+    int32_t n_cand,
+    float *out_sum_logprob,
+    KotohaLlamaTokenAlternative *out_alternatives);
 
 int32_t kotoha_llama_score_candidate_no_eos(
     KotohaLlama *ctx,

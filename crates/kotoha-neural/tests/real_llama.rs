@@ -74,6 +74,41 @@ fn speculative_convert(
 }
 
 #[test]
+fn real_llama_alternative_search_preserves_the_greedy_cache() {
+    let Some((model, dict_path)) = test_assets() else {
+        return;
+    };
+    let dict = CompiledDict::open(&dict_path).expect("open compiled dictionary");
+    let lexicon = CompiledDictLexicon(&dict);
+    let format = PromptFormat::ZenzV3;
+    let reading = "はしでたべる";
+    let context = "食事には";
+    let mut engine = LlamaEngine::new(engine_config(model)).expect("open llama model");
+    let greedy = speculative_convert(&mut engine, &lexicon, reading, context);
+    let searched = SpeculativeConverter::new(&mut engine, &lexicon, format)
+        .with_alternative_search(true)
+        .convert(reading, context)
+        .expect("alternative search");
+    assert!(searched.verify_calls > 0);
+    assert!(!searched.surface.is_empty());
+
+    let prompt = engine
+        .tokenize_prompt(PromptInput::new(reading, context), format)
+        .expect("tokenize prompt");
+    let mut score = |surface: &str| {
+        let tokens = engine
+            .tokenize_with_options(surface, false, true)
+            .expect("tokenize surface");
+        engine.score_candidate(&prompt, &tokens).expect("EOS score")
+    };
+    assert!(score(&searched.surface) >= score(&greedy.surface));
+
+    let cached = speculative_convert(&mut engine, &lexicon, reading, context);
+    assert_eq!(cached.verify_calls, 0);
+    assert_eq!(cached.surface, greedy.surface);
+}
+
+#[test]
 fn real_llama_speculative_rescorer_and_cache() {
     let Some((model, dict_path)) = test_assets() else {
         eprintln!(

@@ -223,11 +223,11 @@ const float *logits_at_global_position(KotohaLlama *engine, int32_t suffix_start
     return llama_get_logits_ith(engine->ctx, global_pos - suffix_start);
 }
 
-int32_t argmax_token(const float *logits, int32_t n_vocab) {
-    int32_t best = 0;
+int32_t argmax_token(const float *logits, int32_t n_vocab, int32_t exclude = -1) {
+    int32_t best = exclude < 0 ? 0 : -1;
     float best_value = -std::numeric_limits<float>::infinity();
     for (int32_t token = 0; token < n_vocab; ++token) {
-        if (logits[token] > best_value) {
+        if (token != exclude && logits[token] > best_value) {
             best_value = logits[token];
             best = token;
         }
@@ -528,7 +528,8 @@ static int32_t score_candidate_impl(
     const int32_t *cand_tokens,
     int32_t n_cand,
     bool include_eos,
-    float *out_sum_logprob) {
+    float *out_sum_logprob,
+    KotohaLlamaTokenAlternative *out_alternatives = nullptr) {
     if (out_sum_logprob == nullptr) {
         return -1;
     }
@@ -564,7 +565,14 @@ static int32_t score_candidate_impl(
             if (logits == nullptr) {
                 return -50;
             }
-            sum += logprob_token(logits, n_vocab, candidate[static_cast<size_t>(j)]);
+            const auto token = candidate[static_cast<size_t>(j)];
+            sum += logprob_token(logits, n_vocab, token);
+            if (out_alternatives != nullptr && token >= 0 && token < n_vocab) {
+                const auto alternative = argmax_token(logits, n_vocab, token);
+                const float gap = alternative >= 0 ? std::abs(logits[token] - logits[alternative])
+                    : std::numeric_limits<float>::infinity();
+                out_alternatives[j] = {alternative, gap};
+            }
         }
         if (include_eos) {
             const float *final_logits = logits_at_global_position(ctx, prefix.suffix_start, final_prediction_pos);
@@ -601,6 +609,18 @@ int32_t kotoha_llama_score_candidate_no_eos(
     float *out_sum_logprob) {
     return score_candidate_impl(
         ctx, prompt_tokens, n_prompt, cand_tokens, n_cand, false, out_sum_logprob);
+}
+
+int32_t kotoha_llama_score_candidate_with_alternatives(
+    KotohaLlama *ctx,
+    const int32_t *prompt_tokens,
+    int32_t n_prompt,
+    const int32_t *cand_tokens,
+    int32_t n_cand,
+    float *out_sum_logprob,
+    KotohaLlamaTokenAlternative *out_alternatives) {
+    return score_candidate_impl(
+        ctx, prompt_tokens, n_prompt, cand_tokens, n_cand, true, out_sum_logprob, out_alternatives);
 }
 
 int32_t kotoha_llama_generate_greedy(
