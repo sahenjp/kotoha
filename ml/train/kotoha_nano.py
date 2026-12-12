@@ -469,7 +469,78 @@ def list_loss(logits: Tensor, positives: Tensor) -> Tensor:
     return (log_z - log_positives).mean()
 
 
+def prepared_example(row: Any, path: Path, line_number: int, nbest: int) -> Example:
+    try:
+        if not isinstance(row, dict):
+            raise TypeError("expected an object")
+        reading = row["input"]
+        if not isinstance(reading, str) or not reading.strip():
+            raise TypeError("input must be a nonempty string")
+        raw_output = row["output"]
+        if isinstance(raw_output, str):
+            output: Any = raw_output.strip()
+        elif isinstance(raw_output, list) and all(isinstance(text, str) for text in raw_output):
+            output = [text.strip() for text in raw_output if text.strip()]
+        else:
+            raise TypeError("output must be a nonempty string or a list of strings")
+        if not output:
+            raise TypeError("output must be a nonempty string or a list of strings")
+        context = row.get("left_context", "")
+        if not isinstance(context, str):
+            raise TypeError("left_context must be a string")
+        candidates, default_costs = candidate_entries(row["candidates"], nbest)
+        raw_costs = row.get("costs")
+        if raw_costs is None:
+            costs = default_costs
+        elif isinstance(raw_costs, list) and len(raw_costs) >= len(candidates) and all(
+            isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(float(cost))
+            for cost in raw_costs[: len(candidates)]
+        ):
+            costs = tuple(float(cost) for cost in raw_costs[: len(candidates)])
+        else:
+            raise TypeError("costs must be finite numbers matching the candidates")
+        return Example(reading.strip(), output, context.strip(), candidates, costs)
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        detail = str(exc).strip("'") or exc.__class__.__name__
+        raise ValueError(f"{path}:{line_number}: malformed prepared row: {detail}") from exc
+
+
+def load_prepared(path: Path, nbest: int, max_rows: int, banned: set[str]) -> list[Example]:
+    filter_ = LeakFilter(banned)
+    counts: Counter[str] = Counter()
+    examples: list[Example] = []
+    with open_text(path.expanduser()) as handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{path}:{line_number}: malformed prepared row: invalid JSON") from exc
+            example = prepared_example(row, path, line_number, nbest)
+            output_text = " ".join(example.output) if isinstance(example.output, list) else example.output
+            if filter_.rejects(example.input, output_text, example.left_context):
+                counts["blocked_source"] += 1
+                continue
+            if any(
+                filter_.matches(candidate) or filter_.matches(example.left_context + candidate)
+                for candidate in example.candidates
+            ):
+                counts["blocked_candidates"] += 1
+                continue
+            examples.append(example)
+            counts["rows"] += 1
+            if len(examples) >= max_rows:
+                break
+    log(event="prepared_data", path=str(path), **counts)
+    return examples
+
+
 def prepare(args: argparse.Namespace, banned: set[str]) -> list[Example]:
+    prepared_data = getattr(args, "prepared_data", None)
+    if prepared_data is not None:
+        return load_prepared(prepared_data, args.nbest, args.max_rows, banned)
+
     paths = tuple(path.expanduser() for path in args.train_data)
     signature = [
         CACHE_VERSION,
@@ -538,17 +609,8 @@ def prepare(args: argparse.Namespace, banned: set[str]) -> list[Example]:
 
     examples = []
     with open_text(cache) as handle:
-        for row in read_jsonl(handle):
-            candidates, default_costs = candidate_entries(row["candidates"], args.nbest)
-            raw_costs = row.get("costs")
-            costs = (
-                tuple(float(cost) for cost in raw_costs[: len(candidates)])
-                if isinstance(raw_costs, list)
-                else default_costs
-            )
-            examples.append(
-                Example(row["input"], row["output"], row.get("left_context", ""), candidates, costs)
-            )
+        for line_number, row in enumerate(read_jsonl(handle), 1):
+            examples.append(prepared_example(row, cache, line_number, args.nbest))
     log(event="cache", path=str(cache), reused=cached, rows=len(examples))
     return examples
 
@@ -965,6 +1027,11 @@ def parser() -> argparse.ArgumentParser:
         help="JSONL/JSONL.gz conversion pairs; defaults to data/scratch/train_clean.jsonl",
     )
     training.add_argument("--out-dir", type=Path, required=True)
+    training.add_argument(
+        "--prepared-data",
+        type=Path,
+        help="train from an existing nano-prepared JSONL/JSONL.gz without source data or kotoha-cli",
+    )
     training.add_argument("--cache-dir", type=Path, help="share prepared candidates across training runs")
     training.add_argument("--banned", type=Path, default=ROOT / "data/banned_strings.json")
     training.add_argument("--ajimee-path", type=Path, help="augment the required banned strings")
@@ -989,8 +1056,11 @@ def main() -> None:
     cli = parser()
     args = cli.parse_args()
     if args.command == "train":
-        if args.train_data is None:
-            args.train_data = [DEFAULT_TRAIN_DATA]
+        if args.prepared_data is None:
+            if args.train_data is None:
+                args.train_data = [DEFAULT_TRAIN_DATA]
+        elif args.train_data is not None or args.cache_dir is not None:
+            cli.error("--prepared-data cannot be combined with --train-data or --cache-dir")
         if not (0 < args.val_fraction < 1 and 0 < args.lr < math.inf and args.weight_decay >= 0):
             cli.error("train requires 0 < --val-fraction < 1, positive finite --lr, and nonnegative --weight-decay")
     torch.set_num_threads(args.threads)

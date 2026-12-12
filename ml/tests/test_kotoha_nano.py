@@ -1,5 +1,6 @@
 """CPU tests for the compact dual-encoder n-best reranker."""
 
+import gzip
 import io
 import json
 import sys
@@ -176,6 +177,37 @@ class KotohaNanoTests(unittest.TestCase):
             self.assertEqual(prepared[0].costs, (0.0, 1000.0))
             self.assertEqual(FakeLattice.requests, [("ろうえい", "", 32), ("ながいほん", "図書館で", 32)])
             self.assertEqual(len(list(root.glob("nano-prepared-*.jsonl.gz"))), 1)
+
+    def test_prepared_data_loads_offline_filters_leaks_and_fails_closed(self):
+        rows = [
+            {"input": "ながいほん", "output": "長い本", "left_context": "図書館で", "candidates": ["長い本", "長い翻"], "costs": [0.0, 1000.0]},
+            {"input": "しょうがい", "output": "非公開の出題文章です", "candidates": ["非公開の出題文章です", "別"], "costs": [0.0, 1000.0]},
+            {"input": "べんきょう", "output": "勉強", "left_context": "非公開の出題文章です", "candidates": ["勉強", "別"], "costs": [0.0, 1000.0]},
+            {"input": "ろうえい", "output": "漏洩検出用", "candidates": ["漏洩候補", "別"], "costs": [0.0, 1000.0]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            prepared = Path(directory) / "nano-prepared-test.jsonl.gz"
+            with gzip.open(prepared, "wt", encoding="utf-8") as handle:
+                for row in rows:
+                    handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            args = Namespace(prepared_data=prepared, nbest=32, max_rows=10)
+            examples = nano.prepare(args, {"非公開の出題文章です", "漏洩候補"})
+            self.assertEqual(len(examples), 1)
+            self.assertEqual(examples[0].candidates, ("長い本", "長い翻"))
+            self.assertEqual(examples[0].costs, (0.0, 1000.0))
+
+            malformed = Path(directory) / "malformed.jsonl.gz"
+            with gzip.open(malformed, "wt", encoding="utf-8") as handle:
+                handle.write(json.dumps({"input": "よみ", "output": "出力", "candidates": ["出力", "別"], "costs": [0.0]}, ensure_ascii=False) + "\n")
+            with self.assertRaisesRegex(ValueError, "malformed prepared row"):
+                nano.prepare(Namespace(prepared_data=malformed, nbest=32, max_rows=10), set())
+
+    def test_prepared_data_rejects_source_generation_flags(self):
+        base = ["prog", "train", "--prepared-data", "prepared.jsonl.gz", "--out-dir", "out"]
+        for incompatible in (("--train-data", "train.jsonl"), ("--cache-dir", "cache")):
+            with self.subTest(incompatible=incompatible), patch.object(sys, "argv", base + list(incompatible)), patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    nano.main()
 
     def test_checkpoint_round_trip_and_jsonl_inference_without_subprocess(self):
         rows = [nano.Example("はし", "橋", "", ("橋", "箸"))]
