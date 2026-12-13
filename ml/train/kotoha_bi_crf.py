@@ -719,6 +719,8 @@ class BiLatticeCRF(nn.Module):
         logsumexp, multiple edges meeting at one character never double-count
         their distinct transition potentials.
         """
+        unary = unary.float()
+        trans = trans.float()
         batch_size, node_count = unary.shape
         edge_count = trans.shape[1]
         device = unary.device
@@ -795,8 +797,10 @@ class BiLatticeCRF(nn.Module):
             scores.read_length,
             scores.read_lengths,
         )
-        score_gold = (scores.unary * scores.gold_node.to(scores.unary.dtype)).sum(dim=1)
-        score_gold = score_gold + (scores.trans * scores.gold_edge.to(scores.trans.dtype)).sum(dim=1)
+        unary_f = scores.unary.float()
+        trans_f = scores.trans.float()
+        score_gold = (unary_f * scores.gold_node.to(torch.float32)).sum(dim=1)
+        score_gold = score_gold + (trans_f * scores.gold_edge.to(torch.float32)).sum(dim=1)
         lattice_losses = (log_z_aug - score_gold) + 0.5 * (log_z - score_gold)
         return CRFOutput(
             loss=lattice_losses.mean(),
