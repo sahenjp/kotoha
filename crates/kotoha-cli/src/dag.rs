@@ -19,6 +19,12 @@ pub(super) struct Args {
     context: String,
     #[arg(long)]
     target: Option<String>,
+    /// Limit token nodes, always retaining the selected gold path.
+    #[arg(long)]
+    max_nodes: Option<usize>,
+    /// Maximum excess path cost (defaults to 15000 with --max-nodes).
+    #[arg(long)]
+    max_slack: Option<i64>,
     #[arg(required_unless_present = "jsonl", conflicts_with = "jsonl")]
     reading: Option<String>,
 }
@@ -92,12 +98,27 @@ fn build(
             Expected::Many(v) => v,
         })
         .or(req.targets);
-    let gold = targets.map(|list| {
-        list.iter()
-            .filter_map(|s| dag.shortest_surface_path(s))
-            .min_by_key(|p| p.0)
-            .map(|p| p.1)
-    });
+    let gold_path = |dag: &LatticeDag| {
+        targets.as_ref().map(|list| {
+            list.iter()
+                .filter_map(|s| dag.shortest_surface_path(s))
+                .min_by_key(|p| p.0)
+                .map(|p| p.1)
+        })
+    };
+    let mut gold = gold_path(&dag);
+    let dag = if args.max_nodes.is_some() || args.max_slack.is_some() {
+        let protected = gold.as_ref().and_then(Option::as_deref).unwrap_or_default();
+        let pruned = dag.prune(
+            args.max_nodes.unwrap_or(usize::MAX),
+            args.max_slack.unwrap_or(15_000),
+            protected,
+        );
+        gold = gold_path(&pruned);
+        pruned
+    } else {
+        dag
+    };
     Ok(Response {
         reachable: gold.as_ref().map(Option::is_some),
         node_count: gold.as_ref().map(|_| dag.nodes.len()),
@@ -160,6 +181,8 @@ mod tests {
             jsonl: true,
             context: String::new(),
             target: None,
+            max_nodes: Some(1),
+            max_slack: Some(0),
             reading: None,
         };
         let query = |line: &str| {
@@ -172,6 +195,10 @@ mod tests {
         let gold = query(r#"{"input":"ア","targets":["阿","亜"]}"#);
         let id = gold["gold_node_ids"][0].as_u64().unwrap() as usize;
         assert_eq!(gold["nodes"][id]["surface"], "亜");
+        assert_eq!(gold["node_count"], 3);
+        let protected = query(r#"{"input":"ア","targets":["阿"]}"#);
+        assert_eq!(protected["nodes"][1]["surface"], "阿");
+        assert_eq!(protected["gold_node_ids"][0], 1);
         assert_eq!(gold["reading"], "あ");
         let missing = query(r#"{"input":"ア","targets":["無"]}"#);
         assert_eq!(missing["reachable"], false);

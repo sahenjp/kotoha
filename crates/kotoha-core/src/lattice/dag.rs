@@ -131,6 +131,91 @@ impl Lattice {
 }
 
 impl LatticeDag {
+    /// Keep tokens on low-cost paths, breaking slack ties by original ID.
+    /// Protected tokens count towards the budget, but are never dropped.
+    pub fn prune(&self, max_nodes: usize, max_slack: i64, protected: &[usize]) -> Self {
+        // Charge each token on entry. Use wide sums so extreme dictionary
+        // costs cannot overflow or collide with the unreachable sentinel.
+        let cost = |edge: &LatticeDagEdge| {
+            let n = &self.nodes[edge.dst];
+            i128::from(edge.conn_cost)
+                + i128::from(n.word_cost)
+                + i128::from(n.prefix_cost)
+                + i128::from(n.suffix_cost)
+        };
+        let len = self.nodes.len();
+        let mut fwd = vec![i128::MAX; len];
+        let mut bwd = vec![i128::MAX; len];
+        fwd[self.bos_id] = 0;
+        bwd[self.eos_id] = 0;
+        for e in &self.edges {
+            if fwd[e.src] != i128::MAX {
+                fwd[e.dst] = fwd[e.dst].min(fwd[e.src] + cost(e));
+            }
+        }
+        for e in self.edges.iter().rev() {
+            if bwd[e.dst] != i128::MAX {
+                bwd[e.src] = bwd[e.src].min(bwd[e.dst] + cost(e));
+            }
+        }
+        let mut keep = vec![false; len];
+        keep[self.bos_id] = true;
+        keep[self.eos_id] = true;
+        let mut budget = max_nodes;
+        for &i in protected {
+            if i < len && !keep[i] {
+                keep[i] = true;
+                budget = budget.saturating_sub(1);
+            }
+        }
+        let best = fwd[self.eos_id];
+        let mut ranked = Vec::new();
+        for i in 0..len {
+            if !keep[i] && fwd[i] != i128::MAX && bwd[i] != i128::MAX {
+                let slack = fwd[i] + bwd[i] - best;
+                if slack <= i128::from(max_slack) {
+                    ranked.push((slack, i));
+                }
+            }
+        }
+        if ranked.len() > budget {
+            ranked.select_nth_unstable(budget);
+            ranked.truncate(budget);
+        }
+        for (_, i) in ranked {
+            keep[i] = true;
+        }
+        let mut ids = vec![0; len];
+        let mut nodes = Vec::new();
+        for n in &self.nodes {
+            if keep[n.id] {
+                ids[n.id] = nodes.len();
+                nodes.push(LatticeDagNode {
+                    id: nodes.len(),
+                    ..n.clone()
+                });
+            }
+        }
+        let edges = self
+            .edges
+            .iter()
+            .filter(|e| keep[e.src] && keep[e.dst])
+            .map(|e| LatticeDagEdge {
+                src: ids[e.src],
+                dst: ids[e.dst],
+                conn_cost: e.conn_cost,
+            })
+            .collect();
+        Self {
+            reading: self.reading.clone(),
+            char_count: self.char_count,
+            bos_id: ids[self.bos_id],
+            eos_id: ids[self.eos_id],
+            nodes,
+            edges,
+        }
+    }
+
     pub fn is_surface_reachable(&self, target: &str) -> bool {
         self.shortest_surface_path(target).is_some()
     }
@@ -175,6 +260,25 @@ impl LatticeDag {
 mod tests {
     use super::*;
     use crate::MemoryLexicon;
+    #[test]
+    fn prune_dense_dag_preserves_expensive_gold_path() {
+        let mut lex = MemoryLexicon::new();
+        for i in 0..50 {
+            lex.insert("あ", format!("候補{i}"), 1, 1, i * 100);
+        }
+        let dag = Lattice::extract_dag(&lex, "ああああ", Default::default());
+        let target = "候補49".repeat(4);
+        let (cost, ids) = dag.shortest_surface_path(&target).unwrap();
+        let small = dag.prune(8, 0, &ids);
+        assert_eq!(small.nodes.len(), 10);
+        assert!(small.edges.len() * 100 < dag.edges.len());
+        assert!(small.nodes.iter().enumerate().all(|(i, n)| i == n.id));
+        assert_eq!(small.shortest_surface_path(&target).unwrap().0, cost);
+        assert!(small.is_surface_reachable(&"候補0".repeat(4)));
+        assert_eq!(dag.prune(2, 0, &ids).nodes.len(), 6);
+        assert_eq!(dag.prune(usize::MAX, 99, &[]).nodes.len(), 6);
+        assert_eq!(dag.prune(7, i64::MAX, &[]).nodes.len(), 9);
+    }
     #[test]
     fn rendaku_and_costs() {
         let mut lex = MemoryLexicon::new();
