@@ -74,7 +74,7 @@ jobs:
         shell: pwsh
         run: |
           $env:KOTOHA_TEST_GGUF = 'C:\missing\kotoha-test.gguf'
-          cargo test --workspace --exclude kotoha-neural --no-default-features
+          cargo test --release --locked --workspace --exclude kotoha-neural --no-default-features
 
       - name: Verify expected binaries
         shell: pwsh

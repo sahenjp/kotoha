@@ -82,17 +82,8 @@ target_link_libraries(kotoha_tsf PRIVATE
   user32
 )
 
-# MSVC's Windows SDK always provides msctf.lib. Some mingw-w64 distributions
-# do not ship that import library; the DLL itself is only reached through COM
-# here, so the library is optional on that toolchain.
-if(MSVC)
-  target_link_libraries(kotoha_tsf PRIVATE msctf)
-else()
-  find_library(MSCTF_LIBRARY msctf)
-  if(MSCTF_LIBRARY)
-    target_link_libraries(kotoha_tsf PRIVATE "${MSCTF_LIBRARY}")
-  endif()
-endif()
+# TSF is reached through COM interfaces declared in msctf.h. No C exports
+# from msctf.dll are referenced, so no msctf import library is linked.
 
 set_target_properties(kotoha_tsf PROPERTIES
   OUTPUT_NAME kotoha_tsf

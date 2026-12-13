@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Test without neural support
-        run: cargo test --workspace --exclude kotoha-neural --no-default-features
+        run: cargo test --release --locked --workspace --exclude kotoha-neural --no-default-features
       - name: Build input method and installers
         run: packaging/macos/build-macos.sh --no-neural
       - uses: actions/upload-artifact@v4
