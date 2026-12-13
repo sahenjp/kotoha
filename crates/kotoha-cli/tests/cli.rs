@@ -330,6 +330,8 @@ fn import_mozkey_defaults_to_resolved_history_path_and_creates_parent() {
         .args(["import-mozkey", "--input"])
         .arg(&tsv)
         .env("XDG_DATA_HOME", &data_home)
+        .env("LOCALAPPDATA", &data_home)
+        .env("HOME", &root)
         .env_remove("KOTOHA_HISTORY_DB")
         .output()
         .expect("run import-mozkey");
@@ -338,7 +340,14 @@ fn import_mozkey_defaults_to_resolved_history_path_and_creates_parent() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let sqlite = data_home.join("kotoha").join("history.db");
+    let sqlite = if cfg!(target_os = "macos") {
+        root.join("Library")
+            .join("Application Support")
+            .join("kotoha")
+            .join("history.db")
+    } else {
+        data_home.join("kotoha").join("history.db")
+    };
     assert!(sqlite.is_file());
     let db = HistoryDb::open(&sqlite).expect("open default history");
     assert_eq!(db.entry_count().expect("entry count"), 1);
