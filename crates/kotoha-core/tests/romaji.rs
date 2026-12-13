@@ -1251,9 +1251,19 @@ fn tech_heads_beat_uppercase_tails_and_cluster_suffixes() {
     for (input, expected, spans, stable_prefix) in [
         ("apinoURL", "apiのURL", &["api", "URL"][..], Some("api")),
         ("imenoURL", "imeのURL", &["ime", "URL"][..], Some("ime")),
-        ("chromewokidou", "chromeをきどう", &["chrome"][..], Some("chrome")),
+        (
+            "chromewokidou",
+            "chromeをきどう",
+            &["chrome"][..],
+            Some("chrome"),
+        ),
         ("scrollwo", "scrollを", &["scroll"][..], Some("scroll")),
-        ("scriptdekaku", "scriptでかく", &["script"][..], Some("script")),
+        (
+            "scriptdekaku",
+            "scriptでかく",
+            &["script"][..],
+            Some("script"),
+        ),
         (
             "threadwomawasu",
             "threadをまわす",
@@ -1291,7 +1301,12 @@ fn tech_word_particles_chain_into_a_second_english_word() {
             Some("branchを"),
         ),
         ("linuxnokernel", "linuxのkernel", ["linux", "kernel"], None),
-        ("githubnoissue", "githubのissue", ["github", "issue"], Some("github")),
+        (
+            "githubnoissue",
+            "githubのissue",
+            ["github", "issue"],
+            Some("github"),
+        ),
         ("prwomerge", "prをmerge", ["pr", "merge"], Some("pr")),
     ] {
         assert_eq!(spans_of(input), spans, "{input}");
@@ -1399,7 +1414,12 @@ fn lowercase_hyphenated_romaji_converts_to_kana() {
         // A trailing chōonpu is a word character, not an empty part.
         ("ime-ji-", "いめーじー", "イメージー", None),
         ("api-ru-", "あぴーるー", "アピールー", None),
-        ("info-me-sho-", "いんふぉーめーしょー", "インフォーメーショー", None),
+        (
+            "info-me-sho-",
+            "いんふぉーめーしょー",
+            "インフォーメーショー",
+            None,
+        ),
     ] {
         assert!(spans_of(input).is_empty(), "{input}");
         assert_eq!(romaji_to_hiragana(input), reading, "{input}");
@@ -1445,12 +1465,20 @@ fn punctuation_and_digits_around_hyphenated_romaji_convert_to_kana() {
         ("(ime-ji)", "(いめーじ)", "(イメージ)"),
         ("ime-ji123", "いめーじ123", "イメージ123"),
         ("api-ru!", "あぴーる！", "アピール！"),
-        ("info-me-shon.", "いんふぉーめーしょん。", "インフォーメーション。"),
+        (
+            "info-me-shon.",
+            "いんふぉーめーしょん。",
+            "インフォーメーション。",
+        ),
     ] {
         // No ASCII span may survive: `ime-` would otherwise eat the word.
         assert!(spans_of(input).is_empty(), "{input}");
         assert_eq!(romaji_to_hiragana(input), reading, "{input}");
-        assert_eq!(hira_to_kata(&romaji_to_hiragana(input)), katakana, "{input}");
+        assert_eq!(
+            hira_to_kata(&romaji_to_hiragana(input)),
+            katakana,
+            "{input}"
+        );
         let mut live = LiveSession::new();
         type_ascii(&mut live, &lexicon, input);
         assert_eq!(live.view().reading, reading, "{input}");

@@ -875,10 +875,8 @@ fn uppercase_ascii_tail_len(text: &str) -> Option<usize> {
     }
     // A lone capital is only an acronym when Japanese romaji follows it.
     let after = &text[len..];
-    (upper == 1
-        && starts_japanese_follower(after)
-        && valid_mixed_japanese_suffix(after))
-    .then_some(len)
+    (upper == 1 && starts_japanese_follower(after) && valid_mixed_japanese_suffix(after))
+        .then_some(len)
 }
 
 /// Lowercase words that only `is_english` accepts through a consonant cluster
@@ -1019,7 +1017,8 @@ fn unambiguous_consonant_boundary(prefix: &str, suffix: &str) -> bool {
     };
     if matches!(last, b'a' | b'i' | b'u' | b'e' | b'o') {
         return suffix.starts_with("wo")
-            || ((matches!(prefix, "api" | "cli" | "cpu" | "gpu" | "ime") || !is_valid_romaji(prefix))
+            || ((matches!(prefix, "api" | "cli" | "cpu" | "gpu" | "ime")
+                || !is_valid_romaji(prefix))
                 && (starts_complete_japanese_follower(suffix)
                     || starts_japanese_follower(suffix)));
     }
