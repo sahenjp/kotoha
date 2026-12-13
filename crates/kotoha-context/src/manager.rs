@@ -736,7 +736,7 @@ mod tests {
                 .unwrap()
                 .dynamic_entries
                 .iter()
-                .any(|entry| entry.surface == "碧衣" && entry.cost == 2000)
+                .any(|entry| entry.surface == "碧衣" && entry.cost == -4000)
         );
         assert!(
             manager

@@ -210,6 +210,143 @@ fn config_commands_get_set_and_reset_roundtrip() {
 }
 
 #[test]
+fn config_preset_mozc_and_mozkey_apply_mozc_compatible_defaults() {
+    for preset in ["mozc", "mozkey"] {
+        let root = test_dir(&format!("preset-{preset}"));
+        let config_path = root.join("config.json");
+        let output = config_command(&config_path, &["preset", preset]);
+        assert!(
+            output.status.success(),
+            "preset failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).expect("saved config")).expect("json");
+        assert_eq!(saved["composition_style"], "mozc");
+        assert_eq!(saved["auto_commit_on_sentence_end"], false);
+        assert_eq!(saved["enable_history"], true);
+        assert_eq!(saved["enable_auto_learning"], true);
+        assert_eq!(saved["enable_predictions"], true);
+        assert_eq!(saved["enable_typo_correction"], true);
+        assert_eq!(saved["max_candidates"], 9);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+#[test]
+fn user_dict_commands_add_list_import_and_remove_entries() {
+    let root = test_dir("user-dict");
+    let path = root.join("nested").join("personal.json");
+    let run = |args: &[&str]| {
+        let output = Command::new(binary())
+            .arg("user-dict")
+            .arg("--path")
+            .arg(&path)
+            .args(args)
+            .output()
+            .expect("run user-dict");
+        assert!(
+            output.status.success(),
+            "user-dict {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+
+    run(&["add", "かなで", "奏", "--pos", "人名", "--comment", "test"]);
+    assert!(path.is_file());
+    let list = run(&["list"]);
+    let entries: serde_json::Value = serde_json::from_slice(&list.stdout).expect("entries json");
+    assert_eq!(entries[0]["reading"], "かなで");
+    assert_eq!(entries[0]["surface"], "奏");
+    assert_eq!(entries[0]["pos"], "人名");
+
+    let mozc = root.join("mozc.tsv");
+    fs::write(&mozc, "いのり\t祈り\t名詞\tcomment\n").expect("write mozc tsv");
+    let mozc_arg = mozc.to_str().expect("utf8 path");
+    let output = run(&["import-mozc", mozc_arg]);
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).expect("summary json");
+    assert_eq!(summary["imported"], 1);
+
+    let mozkey = root.join("mozkey.tsv");
+    fs::write(
+        &mozkey,
+        "v2\taccepted\tアライ\tnoun\t荒井\nv2\trejected\tアライ\tnoun\t新居\n",
+    )
+    .expect("write mozkey tsv");
+    let mozkey_arg = mozkey.to_str().expect("utf8 path");
+    let output = run(&["import-mozkey", mozkey_arg]);
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).expect("summary json");
+    assert_eq!(summary["imported"], 1);
+    assert_eq!(summary["skipped"], 1);
+
+    let list = run(&["list"]);
+    let entries: serde_json::Value = serde_json::from_slice(&list.stdout).expect("entries json");
+    assert_eq!(entries.as_array().expect("array").len(), 3);
+    assert!(
+        entries
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|entry| entry["reading"] == "アライ" && entry["surface"] == "荒井")
+    );
+
+    let output = run(&["remove", "かなで", "奏"]);
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).expect("summary json");
+    assert_eq!(summary["removed"], true);
+    assert_eq!(summary["entries"], 2);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn user_dict_defaults_to_config_sibling_and_creates_parent() {
+    let root = test_dir("user-dict-default");
+    let config_path = root.join("nested").join("config.json");
+    let output = Command::new(binary())
+        .args(["user-dict", "add", "かなで", "奏"])
+        .env("KOTOHA_CONFIG_PATH", &config_path)
+        .output()
+        .expect("run user-dict");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = root.join("nested").join("user_dict.json");
+    let entries: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).expect("default user dict")).expect("json");
+    assert_eq!(entries[0]["reading"], "かなで");
+    assert_eq!(entries[0]["surface"], "奏");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn import_mozkey_defaults_to_resolved_history_path_and_creates_parent() {
+    let root = test_dir("import-mozkey-default");
+    let tsv = root.join("history.tsv");
+    fs::write(&tsv, "v2\taccepted\tカナエ\tnoun\t佳苗\n").expect("write tsv");
+    let data_home = root.join("data-home");
+    let output = Command::new(binary())
+        .args(["import-mozkey", "--input"])
+        .arg(&tsv)
+        .env("XDG_DATA_HOME", &data_home)
+        .env_remove("KOTOHA_HISTORY_DB")
+        .output()
+        .expect("run import-mozkey");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let sqlite = data_home.join("kotoha").join("history.db");
+    assert!(sqlite.is_file());
+    let db = HistoryDb::open(&sqlite).expect("open default history");
+    assert_eq!(db.entry_count().expect("entry count"), 1);
+    drop(db);
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn compile_builds_tiny_synthetic_dictionary() {
     let (root, kdict) = compile_fixture();
     assert!(kdict.is_file());
@@ -415,7 +552,12 @@ fn import_mozkey_persists_accepted_rows_as_corrections() {
 fn live_prints_each_keystroke_and_final_conversion() {
     let (root, kdict) = compile_fixture();
     let output = Command::new(binary())
-        .args(["live", "--dict", kdict.to_str().expect("utf8 path"), "kyou"])
+        .args([
+            "live",
+            "--dict",
+            kdict.to_str().expect("utf8 path"),
+            "kyouha",
+        ])
         .output()
         .expect("run live");
     assert!(
@@ -424,14 +566,14 @@ fn live_prints_each_keystroke_and_final_conversion() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert_eq!(stdout.lines().count(), 4);
+    assert_eq!(stdout.lines().count(), 6);
     assert!(stdout.lines().all(|line| line.contains("elapsed_us=")));
     assert!(
         stdout
             .lines()
             .last()
             .expect("last line")
-            .contains("display=今日"),
+            .contains("display=今日は"),
         "stdout: {stdout}"
     );
     fs::remove_dir_all(root).expect("cleanup");

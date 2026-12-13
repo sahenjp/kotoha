@@ -27,6 +27,7 @@
 
 #include "candidate_page.h"
 #include "json.h"
+#include "sentence_commit.h"
 
 using FfiString = std::unique_ptr<char, decltype(&kotoha_string_free)>;
 
@@ -170,7 +171,7 @@ bool plainPrintableAscii(const fcitx::Key &key, uint8_t *ch) {
 }
 
 bool endsWithSentenceTerminal(std::string_view text) {
-    static constexpr std::string_view terminals[] = {"。", "！", "？"};
+    static constexpr std::string_view terminals[] = {"。", "、", "！", "？"};
     for (const auto terminal : terminals) {
         if (text.ends_with(terminal)) {
             return true;
@@ -359,7 +360,7 @@ bool syncCandidateList(fcitx::InputPanel &panel, KotohaAddon *addon,
     auto candidates = std::make_unique<fcitx::CommonCandidateList>();
     candidates->setPageSize(static_cast<int>(kotoha::kCandidatePageSize));
     candidates->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
-    candidates->setLabels({"1. ", "2. ", "3. "});
+    candidates->setLabels({"1. ", "2. ", "3. ", "4. ", "5. ", "6. ", "7. ", "8. ", "9. "});
     for (size_t index = 0; index < view.candidates.size(); ++index) {
         candidates->append<KotohaCandidateWord>(addon, index, view.candidates[index]);
     }
@@ -527,7 +528,8 @@ void KotohaEngine::run() {
 namespace {
 
 bool finishView(KotohaAddon *addon, KotohaState *state, fcitx::KeyEvent &keyEvent,
-                fcitx::InputContext *ic, FfiString json) {
+                fcitx::InputContext *ic, FfiString json,
+                kotoha::SessionViewData *outView = nullptr) {
     // Every caller has just mutated the session. Retire the prior job before
     // the FFI revision check would ever see a callback, so commit never waits
     // on a conversion the user already edited, cancelled, or explicitly chose.
@@ -538,6 +540,9 @@ bool finishView(KotohaAddon *addon, KotohaState *state, fcitx::KeyEvent &keyEven
     const auto view = kotoha::parseSessionView(json.get());
     if (!view.valid) {
         return false;
+    }
+    if (outView) {
+        *outView = view;
     }
     state->setMode(view.mode);
     addon->updateUI(ic, view);
@@ -1037,14 +1042,22 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             }
         } else if (composing && state->autoCommitOnSentenceEnd() &&
                    endsWithSentenceTerminal(state->lastDisplayText()) &&
+                   !kotoha::numericTerminalContinuation(state->lastDisplayText()) &&
                    !sentenceContinuationAscii(ascii)) {
             if (!commitSession(ic, state, kotoha::NeuralCommitPolicy::BoundedWait)) {
                 return;
             }
         }
         FfiString json(kotoha_session_key_ascii(session, ascii), &kotoha_string_free);
-        if (finishView(this, state, keyEvent, ic, std::move(json))) {
+        kotoha::SessionViewData typedView;
+        if (finishView(this, state, keyEvent, ic, std::move(json), &typedView)) {
             dispatchNeural(ic);
+            // 、 and 。 end the sentence as soon as they are typed, so a pause
+            // or Enter never leaves 今日は、 sitting in the preedit.
+            if (state->autoCommitOnSentenceEnd() &&
+                kotoha::shouldAutoCommitOnPunctuation(typedView, ascii)) {
+                commitSession(ic, state, kotoha::NeuralCommitPolicy::BoundedWait);
+            }
         }
         return;
     }

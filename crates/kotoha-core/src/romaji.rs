@@ -12,7 +12,10 @@ const TECH_WORDS: &[&str] = &[
     "build",
     "bun",
     "cargo",
+    "checkout",
+    "chrome",
     "class",
+    "claude",
     "cli",
     "client",
     "commit",
@@ -41,8 +44,10 @@ const TECH_WORDS: &[&str] = &[
     "impl",
     "info",
     "iphone",
+    "issue",
     "javascript",
     "json",
+    "kernel",
     "kotoha",
     "let",
     "linux",
@@ -61,6 +66,7 @@ const TECH_WORDS: &[&str] = &[
     "ok",
     "os",
     "pc",
+    "pr",
     "print",
     "pub",
     "pull",
@@ -71,15 +77,21 @@ const TECH_WORDS: &[&str] = &[
     "release",
     "return",
     "rust",
+    "screen",
+    "script",
     "server",
     "some",
+    "spring",
     "sql",
+    "sqlite",
     "ssh",
     "ssd",
     "str",
+    "stream",
     "string",
     "struct",
     "test",
+    "thread",
     "todo",
     "toml",
     "trait",
@@ -92,24 +104,69 @@ const TECH_WORDS: &[&str] = &[
     "uv",
     "ux",
     "vram",
+    "vscode",
     "warn",
     "wayland",
     "win",
     "world",
+    "write",
     "yaml",
     "zenz",
     "zenzai",
 ];
 
+const VOWEL_ENGLISH_SUBWORDS: &[&str] = &[
+    "apple", "azure", "base", "bridge", "byte", "cache", "case", "chrome", "claude", "code",
+    "cookie", "core", "create", "date", "decode", "delete", "device", "drive", "encode", "engine",
+    "exclude", "false", "file", "frame", "google", "guide", "home", "image", "include", "issue",
+    "java", "line", "locale", "make", "merge", "mode", "module", "name", "node", "none", "page",
+    "parse", "phone", "pipe", "queue", "range", "rebase", "release", "route", "rule", "save",
+    "schema", "scope", "service", "share", "site", "size", "some", "source", "space", "sqlite",
+    "stage", "state", "store", "style", "table", "take", "theme", "time", "title", "trace", "true",
+    "type", "unicode", "update", "use", "value", "vue", "write",
+];
+
+const JAPANESE_PREFIX_ENDINGS: &[&str] = &[
+    "shimasita",
+    "simasita",
+    "shimasu",
+    "simasu",
+    "shita",
+    "sita",
+    "kara",
+    "made",
+    "node",
+    "nara",
+    "desu",
+    "masu",
+    "site",
+    "ha",
+    "ga",
+    "wo",
+    "ni",
+    "de",
+    "to",
+    "no",
+    "mo",
+    "he",
+];
+
 const JAPANESE_FOLLOWERS: &[&str] = &[
     "kudasai",
     "shimashita",
+    "shimasita",
+    "simashita",
+    "simasita",
     "shimasu",
+    "simasu",
     "mashita",
     "deshita",
     "dekimasu",
     "shite",
     "shita",
+    "site",
+    "sita",
+    "si",
     "desu",
     "masu",
     "suru",
@@ -122,6 +179,68 @@ const JAPANESE_FOLLOWERS: &[&str] = &[
     "hodo",
     "gurai",
     "kurai",
+    "bakari",
+    "datte",
+    "mitai",
+    "tachi",
+    "tati",
+    "zutsu",
+    "zutu",
+    "tsutsu",
+    "tutu",
+    "sae",
+    "koso",
+    "yori",
+    "kakunin",
+    "koushin",
+    "konpairu",
+    "komitto",
+    "sakusei",
+    "sakujo",
+    "settei",
+    "henkan",
+    "henkou",
+    "hiraku",
+    "ugokasu",
+    "kidou",
+    "tsukau",
+    "tukau",
+    "tsukatte",
+    "tukatte",
+    "tsukatta",
+    "tukatta",
+    "tsukuru",
+    "tukuru",
+    "tsukeru",
+    "tukeru",
+    "kaite",
+    "kaita",
+    "kaku",
+    "yomu",
+    "miru",
+    "dasu",
+    "ireru",
+    "okuru",
+    "naru",
+    "kuru",
+    "iku",
+    "iru",
+    "aru",
+    "toru",
+    "deru",
+    "sika",
+    "siru",
+    "sya",
+    "syu",
+    "syo",
+    "tya",
+    "tyu",
+    "tyo",
+    "zya",
+    "zyu",
+    "zyo",
+    "he",
+    "ka",
     "de",
     "wo",
     "ga",
@@ -163,6 +282,16 @@ impl Default for RomajiOptions {
     }
 }
 
+/// Verdict for the byte at the scanning cursor inside an ASCII word.
+enum Head {
+    /// Romanize `skip` bytes, then keep `len` bytes as an ASCII span.
+    Span(usize, usize),
+    /// No span starts here, but a later byte may still start one.
+    Japanese,
+    /// The rest of the word is Japanese romaji.
+    Stop,
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EnglishDetector;
 
@@ -180,6 +309,9 @@ impl EnglishDetector {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'\''))
         {
             return false;
+        }
+        if is_digit_uppercase_token(token) {
+            return true;
         }
 
         let letters = token.bytes().filter(u8::is_ascii_alphabetic);
@@ -211,12 +343,89 @@ impl EnglishDetector {
             return word.len();
         }
         let english = self.is_english(word);
-        if let Some(len) = mixed_word_prefix_len(word)
+        if let Some(len) = mixed_word_prefix_len(word, english)
             && (!english || starts_complete_japanese_follower(&word[len..]))
         {
             return len;
         }
-        if english { word.len() } else { 0 }
+        if english {
+            if let Some(len) = cluster_japanese_cut(word) {
+                return len;
+            }
+            return word.len();
+        }
+        0
+    }
+
+    /// Returns the ASCII span that starts at the beginning of `word`, with the
+    /// number of leading Japanese bytes to romanize first.
+    fn ascii_head(&self, word: &str, at_start: bool) -> Head {
+        let lower = word.bytes().take_while(u8::is_ascii_lowercase).count();
+        let upper = word[lower..]
+            .bytes()
+            .take_while(u8::is_ascii_uppercase)
+            .count();
+        let known = known_prefix_len(word);
+        // A tech word followed by Japanese owns the head, so `apinoURL` reads as
+        // `api` + `の` + `URL` instead of collapsing the prefix into kana.
+        if known.is_none() {
+            if upper >= 2
+                && complete_romaji_segment(&word[..lower])
+                && !VOWEL_ENGLISH_SUBWORDS.contains(&&word[..lower])
+                && (lower + upper == word.len()
+                    || valid_mixed_japanese_suffix(&word[lower + upper..])
+                    || word[lower + upper..]
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit()))
+            {
+                return Head::Span(lower, upper);
+            }
+            if let Some((skip, len)) = self.japanese_uppercase_split(word, lower) {
+                return if len == 0 {
+                    Head::Stop
+                } else {
+                    Head::Span(skip, len)
+                };
+            }
+            // A Japanese prefix followed by English belongs to the Japanese branch.
+            if japanese_then_english(word, at_start).is_some() {
+                return Head::Japanese;
+            }
+        }
+        match self.english_prefix_len(word) {
+            0 => Head::Japanese,
+            len => Head::Span(0, len),
+        }
+    }
+
+    /// Splits a Japanese romaji prefix from a capitalized English tail, as
+    /// `(skip, len)`. A zero `len` means the tail is not English at all.
+    fn japanese_uppercase_split(&self, word: &str, lower: usize) -> Option<(usize, usize)> {
+        if lower < 5
+            || !word
+                .as_bytes()
+                .get(lower)
+                .is_some_and(u8::is_ascii_uppercase)
+        {
+            return None;
+        }
+        let prefix = &word[..lower];
+        if !complete_romaji_segment(prefix)
+            || !JAPANESE_PREFIX_ENDINGS
+                .iter()
+                .any(|ending| prefix.ends_with(ending))
+            || VOWEL_ENGLISH_SUBWORDS.contains(&prefix)
+        {
+            return None;
+        }
+
+        let suffix = &word[lower..];
+        if lower + 1 == word.len() {
+            return Some((lower, 1));
+        }
+        let len = self.english_prefix_len(suffix);
+        (len != 0 || !suffix.bytes().skip(1).any(|byte| byte.is_ascii_uppercase()))
+            .then_some((lower, len))
     }
 
     /// Returns the byte ranges to preserve as ASCII within mixed input.
@@ -229,6 +438,41 @@ impl EnglishDetector {
             if is_romaji_name(token.trim_end_matches(['.', ';', '!'])) {
                 continue;
             }
+            // A hyphen never separates romaji from romaji: `ime-ji` is いめーじ
+            // and `git-flow` is an ASCII compound.
+            if let Some(japanese) = hyphenated_word(token) {
+                if !japanese {
+                    spans.push(start..start + token.len());
+                }
+                continue;
+            }
+            let address = token.trim_end_matches(['.', ';', '!']);
+            let (address, leading) = match address.as_bytes().first() {
+                Some(b'[') if address.ends_with(']') => (&address[1..address.len() - 1], 1),
+                Some(b'(') if address.ends_with(')') => (&address[1..address.len() - 1], 1),
+                _ => (address, 0),
+            };
+            // Punctuation or digits wrapped around a hyphenated word belong to
+            // the surroundings: `ime-ji.` is いめーじ。 and `ime-ji123` is
+            // いめーじ123. Addresses and paths keep their own handling below.
+            if !is_address_or_path(address) {
+                let trim = |ch: char| !ch.is_ascii_alphanumeric() && ch != '-';
+                let core_start = token.len() - token.trim_start_matches(trim).len();
+                let core = token.trim_matches(trim);
+                // Trailing digits are a separate token unless the core is an
+                // extension or a path of its own.
+                let word_part = if core.contains(['.', '/']) {
+                    core
+                } else {
+                    core.trim_end_matches(|ch: char| ch.is_ascii_digit())
+                };
+                if let Some(japanese) = hyphenated_word(word_part) {
+                    if !japanese {
+                        spans.push(start + core_start..start + core_start + word_part.len());
+                    }
+                    continue;
+                }
+            }
             // A separator after a code token belongs to the ASCII prefix.
             // Split before path detection, which would consume e.g. API/no.
             if let Some((head, suffix)) = token.rsplit_once(['-', '/', ':', '.', '_'])
@@ -240,12 +484,6 @@ impl EnglishDetector {
                 spans.push(start..start + token.len() - suffix.len());
                 continue;
             }
-            let address = token.trim_end_matches(['.', ';', '!']);
-            let (address, leading) = match address.as_bytes().first() {
-                Some(b'[') if address.ends_with(']') => (&address[1..address.len() - 1], 1),
-                Some(b'(') if address.ends_with(')') => (&address[1..address.len() - 1], 1),
-                _ => (address, 0),
-            };
             if let Some(len) = mixed_address_prefix_len(address) {
                 spans.push(start + leading..start + leading + len);
                 continue;
@@ -257,37 +495,36 @@ impl EnglishDetector {
             for (offset, word) in chunks(token, |ch| {
                 ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\'')
             }) {
-                let lower = word.bytes().take_while(u8::is_ascii_lowercase).count();
-                let upper = word[lower..]
-                    .bytes()
-                    .take_while(u8::is_ascii_uppercase)
-                    .count();
-                let (offset, word, len) = if upper >= 2
-                    && complete_romaji_segment(&word[..lower])
-                    && (lower + upper == word.len()
-                        || valid_mixed_japanese_suffix(&word[lower + upper..]))
-                {
-                    (offset + lower, &word[lower..], upper)
-                } else {
-                    (offset, word, self.english_prefix_len(word))
-                };
-                if len != 0 {
-                    let begin = start + offset;
-                    let mut end = begin + len;
-                    if raw[end..].starts_with(['-', ':', '.']) {
-                        end += 1;
-                    }
-                    spans.push(begin..end);
-                    if len < word.len()
-                        && let Some(japanese_len) = japanese_ascii_tail_split(&word[len..])
-                    {
-                        let tail_begin = begin + len + japanese_len;
-                        spans.push(tail_begin..begin + word.len());
-                    }
-                }
+                self.word_spans(&mut spans, raw, start + offset, word);
             }
         }
         spans
+    }
+
+    /// Walks `word` from left to right, keeping ASCII spans and leaving
+    /// Japanese romaji to the kana composer.
+    fn word_spans(&self, spans: &mut Vec<Range<usize>>, raw: &str, base: usize, word: &str) {
+        let mut cursor = 0;
+        while cursor < word.len() {
+            let rest = &word[cursor..];
+            let split = match self.ascii_head(rest, cursor == 0) {
+                Head::Span(skip, len) if cursor == 0 || skip != 0 => Some((skip, len)),
+                // The rest of the word is Japanese romaji, e.g. `korehaAnata`.
+                Head::Stop => break,
+                _ => japanese_then_english(rest, cursor == 0),
+            };
+            let Some((skip, len)) = split else {
+                cursor += 1;
+                continue;
+            };
+            let begin = base + cursor + skip;
+            let mut end = begin + len;
+            if end == base + word.len() && raw[end..].starts_with(['-', ':', '.']) {
+                end += 1;
+            }
+            spans.push(begin..end);
+            cursor += skip + len;
+        }
     }
 }
 
@@ -303,7 +540,62 @@ fn chunks(text: &str, accepts: impl Fn(char) -> bool) -> impl Iterator<Item = (u
     })
 }
 
-fn mixed_word_prefix_len(word: &str) -> Option<usize> {
+/// Classifies a lowercase hyphenated token. `Some(true)` means every part is
+/// romaji and the tail is not an English word, so the token is one Japanese
+/// word typed with a chōonpu (`ime-ji` -> いめーじ, `api-ru` -> あぴーる).
+/// `Some(false)` means the token is an ASCII compound that stays literal
+/// (`git-flow`, `kotoha-core`, `api-cli`). `None` leaves the token to the
+/// other detectors, e.g. `git-no` -> `git-の`.
+fn hyphenated_word(token: &str) -> Option<bool> {
+    if !token.contains('-')
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+    {
+        return None;
+    }
+    // A trailing chōonpu closes the word (`ime-ji-` -> いめーじー) instead of
+    // leaving an empty final part, which would make the token ASCII.
+    let trimmed = token.strip_suffix('-').unwrap_or(token);
+    let mut parts = 0;
+    let mut tail = "";
+    let mut romaji = true;
+    for part in trimmed.split('-') {
+        if part.is_empty() {
+            return None;
+        }
+        parts += 1;
+        tail = part;
+        romaji &= is_kana_reading(part);
+    }
+    if parts < 2 {
+        return None;
+    }
+    let english_tail = VOWEL_ENGLISH_SUBWORDS.contains(&tail);
+    if romaji {
+        return Some(!english_tail);
+    }
+    (!is_kana_reading(tail) || english_tail).then_some(false)
+}
+
+/// Tests that `text` turns into kana on its own, leaving no literal ASCII, so
+/// `ime` and `ru` read as Japanese while `git` (`ぎt`) and `flow` do not.
+fn is_kana_reading(text: &str) -> bool {
+    if text.is_empty()
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || byte == b'\'')
+    {
+        return false;
+    }
+    let mut literal = false;
+    romanize_with_options(text, true, RomajiOptions::default(), |_, kana| {
+        literal |= kana.is_ascii();
+    });
+    !literal
+}
+
+fn mixed_word_prefix_len(word: &str, require_complete_follower: bool) -> Option<usize> {
     if word.len() < 2 || !word.is_ascii() || !word.bytes().any(|b| b.is_ascii_lowercase()) {
         return None;
     }
@@ -316,21 +608,73 @@ fn mixed_word_prefix_len(word: &str) -> Option<usize> {
     {
         return Some(acronym);
     }
-    known_prefix_len(word).or_else(|| structured_prefix_len(word))
+    known_prefix_len(word).or_else(|| structured_prefix_len(word, require_complete_follower))
 }
 
-fn structured_prefix_len(word: &str) -> Option<usize> {
+fn structured_prefix_len(word: &str, require_complete_follower: bool) -> Option<usize> {
     (2..word.len()).rev().find(|&cut| {
         let (prefix, suffix) = word.split_at(cut);
+        let bytes = word.as_bytes();
+        if cut >= 2
+            && bytes[cut - 2].is_ascii_lowercase()
+            && bytes[cut - 1].is_ascii_uppercase()
+            && bytes[cut].is_ascii_lowercase()
+        {
+            return false;
+        }
+        if require_complete_follower && !starts_complete_japanese_follower(suffix) {
+            return false;
+        }
+        if prefix
+            .as_bytes()
+            .last()
+            .is_some_and(|byte| matches!(byte, b'a' | b'i' | b'u' | b'e' | b'o'))
+            && !suffix.starts_with('w')
+            && !ends_with_vowel_english_subword(prefix)
+        {
+            return false;
+        }
         is_structured_prefix(prefix)
+            && !contains_embedded_japanese_follower(prefix)
             && starts_japanese_follower(suffix)
             && valid_mixed_japanese_suffix(suffix)
+    })
+}
+
+fn ends_with_vowel_english_subword(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut start = prefix.rfind('_').map_or(0, |separator| separator + 1);
+    for (index, byte) in bytes.iter().enumerate().skip(start) {
+        if byte.is_ascii_uppercase() {
+            start = index;
+        }
+    }
+    let subword = prefix[start..].to_ascii_lowercase();
+    VOWEL_ENGLISH_SUBWORDS.contains(&subword.as_str())
+}
+
+fn contains_embedded_japanese_follower(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    (1..prefix.len()).any(|start| {
+        if !bytes[start].is_ascii_lowercase() {
+            return false;
+        }
+        JAPANESE_FOLLOWERS.iter().any(|follower| {
+            let end = start + follower.len();
+            end < prefix.len()
+                && prefix[start..end].eq_ignore_ascii_case(follower)
+                && bytes[end].is_ascii_uppercase()
+                && EnglishDetector.is_english(&prefix[..start])
+        })
     })
 }
 
 fn is_structured_prefix(prefix: &str) -> bool {
     if prefix.len() < 2 || !prefix.is_ascii() {
         return false;
+    }
+    if is_digit_uppercase_token(prefix) {
+        return true;
     }
     let letters = prefix.bytes().filter(u8::is_ascii_alphabetic);
     if prefix.contains('_') && letters.clone().next().is_some() {
@@ -348,6 +692,13 @@ fn is_structured_prefix(prefix: &str) -> bool {
             .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
 }
 
+fn is_digit_uppercase_token(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().any(u8::is_ascii_digit)
+        && bytes.iter().any(u8::is_ascii_uppercase)
+        && !bytes.iter().any(u8::is_ascii_lowercase)
+}
+
 fn has_acronym_lowercase_boundary(text: &str) -> bool {
     text.as_bytes().windows(3).any(|window| {
         window[0].is_ascii_uppercase()
@@ -361,12 +712,25 @@ fn known_prefix_len(word: &str) -> Option<usize> {
     TECH_WORDS
         .iter()
         .filter_map(|prefix| {
-            let suffix = lower.strip_prefix(prefix)?;
-            (!suffix.is_empty()
-                && starts_japanese_follower(suffix)
-                && valid_mixed_japanese_suffix(suffix)
-                && unambiguous_consonant_boundary(prefix, suffix))
-            .then_some(prefix.len())
+            lower.strip_prefix(prefix)?;
+            let suffix = &word[prefix.len()..];
+            if suffix.is_empty()
+                || !starts_japanese_follower(suffix)
+                || !unambiguous_consonant_boundary(prefix, suffix)
+            {
+                return None;
+            }
+            // A tech word that reads as ordinary Japanese romaji never splits
+            // off a romaji suffix: `bunshi` is ぶんし, not `bunし`.
+            if JAPANESE_LIKE_TECH_WORDS.contains(prefix) {
+                return None;
+            }
+            // A complete follower is enough when the tech word cannot be read
+            // as Japanese romaji, so `pythondewrite` splits but `maintenance`
+            // and `sometime` never do.
+            let splits = valid_mixed_japanese_suffix(suffix)
+                || (!is_valid_romaji(prefix) && starts_complete_japanese_follower(suffix));
+            splits.then_some(prefix.len())
         })
         .max()
 }
@@ -396,7 +760,240 @@ fn japanese_ascii_tail_split(suffix: &str) -> Option<usize> {
 }
 
 fn valid_mixed_japanese_suffix(suffix: &str) -> bool {
-    is_valid_romaji(suffix) || japanese_ascii_tail_split(suffix).is_some()
+    is_valid_romaji(suffix)
+        || japanese_ascii_tail_split(suffix).is_some()
+        || mixed_japanese_ascii_spans(suffix).is_some()
+}
+
+fn mixed_japanese_ascii_spans(suffix: &str) -> Option<Vec<Range<usize>>> {
+    let bytes = suffix.as_bytes();
+    let mut position = 0;
+    let mut spans = Vec::new();
+    while position < suffix.len() {
+        if !bytes[position].is_ascii_lowercase() {
+            return None;
+        }
+        let japanese_start = position;
+        while position < suffix.len() && bytes[position].is_ascii_lowercase() {
+            position += 1;
+        }
+        let lowercase = &suffix[japanese_start..position];
+        if let Some((japanese_len, tech_len)) = lowercase_japanese_tech_split(lowercase) {
+            let japanese_end = japanese_start + japanese_len;
+            let tech_end = japanese_end + tech_len;
+            spans.push(japanese_end..tech_end);
+            position = tech_end;
+            continue;
+        }
+        if !is_valid_romaji(lowercase) {
+            return None;
+        }
+        if position == suffix.len() {
+            if spans.is_empty() && !starts_complete_japanese_follower(lowercase) {
+                return None;
+            }
+            return Some(spans);
+        }
+        if !starts_complete_japanese_follower(lowercase) {
+            return None;
+        }
+
+        let english_len = chained_english_prefix_len(&suffix[position..])?;
+        spans.push(position..position + english_len);
+        position += english_len;
+    }
+    Some(spans)
+}
+
+/// Returns the ASCII span inside `rest` that follows a Japanese romaji prefix,
+/// as `(skip, len)` byte offsets relative to `rest`.
+fn japanese_then_english(rest: &str, at_start: bool) -> Option<(usize, usize)> {
+    for japanese_len in 1..rest.len() {
+        let japanese = &rest[..japanese_len];
+        if !japanese.ends_with(['a', 'i', 'u', 'e', 'o', 'n'])
+            || !japanese.bytes().all(|byte| byte.is_ascii_lowercase())
+            || !is_valid_romaji(japanese)
+            || VOWEL_ENGLISH_SUBWORDS.contains(&japanese)
+        {
+            continue;
+        }
+        let ends_with_ending = JAPANESE_PREFIX_ENDINGS
+            .iter()
+            .any(|ending| japanese.ends_with(ending));
+        if !(ends_with_ending || (!at_start && starts_complete_japanese_follower(japanese))) {
+            continue;
+        }
+
+        let remainder = &rest[japanese_len..];
+        if let Some(tech_len) = chainable_tech_prefix_len(remainder) {
+            let tech = &remainder[..tech_len];
+            let after = &remainder[tech_len..];
+            if after.is_empty()
+                || (starts_japanese_follower(after)
+                    && unambiguous_consonant_boundary(tech, after)
+                    && (valid_mixed_japanese_suffix(after)
+                        || (starts_complete_japanese_follower(after) && !is_valid_romaji(tech))))
+            {
+                return Some((japanese_len, tech_len));
+            }
+        }
+        if let Some(tail_len) = ascii_tail_len(remainder) {
+            return Some((japanese_len, tail_len));
+        }
+    }
+    None
+}
+
+/// Length of the ASCII tail that starts with an uppercase acronym, a
+/// capitalized tech word, or a Japanese romaji prefix before one.
+fn ascii_tail_len(text: &str) -> Option<usize> {
+    if let Some(len) = uppercase_ascii_tail_len(text) {
+        return Some(len);
+    }
+    if let Some(len) = capitalized_tech_prefix_len(text) {
+        return Some(len);
+    }
+    japanese_ascii_tail_split(text).map(|japanese_len| text.len() - japanese_len)
+}
+
+fn uppercase_ascii_tail_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let upper = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_uppercase())
+        .count();
+    if upper == 0 {
+        return None;
+    }
+    let digits = bytes[upper..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let len = upper + digits;
+    if upper >= 2 || len == text.len() {
+        return Some(len);
+    }
+    // A lone capital is only an acronym when Japanese romaji follows it.
+    let after = &text[len..];
+    (upper == 1
+        && starts_japanese_follower(after)
+        && valid_mixed_japanese_suffix(after))
+    .then_some(len)
+}
+
+/// Lowercase words that only `is_english` accepts through a consonant cluster
+/// still end before a Japanese follower, e.g. `scrollwo` and `chromede`.
+fn cluster_japanese_cut(word: &str) -> Option<usize> {
+    if !word.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        return None;
+    }
+    let lower = word.to_ascii_lowercase();
+    if !["str", "spl", "spr", "scr", "thr", "chr"]
+        .iter()
+        .any(|cluster| lower.starts_with(cluster))
+    {
+        return None;
+    }
+    (3..word.len()).rev().find(|&cut| {
+        let (prefix, suffix) = word.split_at(cut);
+        starts_complete_japanese_follower(suffix)
+            && valid_mixed_japanese_suffix(suffix)
+            && unambiguous_consonant_boundary(prefix, suffix)
+    })
+}
+
+fn lowercase_japanese_tech_split(text: &str) -> Option<(usize, usize)> {
+    (1..text.len()).find_map(|japanese_len| {
+        let japanese = &text[..japanese_len];
+        if !japanese.ends_with(['a', 'i', 'u', 'e', 'o', 'n'])
+            || !starts_complete_japanese_follower(japanese)
+            || !is_valid_romaji(japanese)
+        {
+            return None;
+        }
+        let remainder = &text[japanese_len..];
+        let tech_len = chainable_tech_prefix_len(remainder)?;
+        let tech = &remainder[..tech_len];
+        let after = &remainder[tech_len..];
+        (after.is_empty()
+            || (starts_japanese_follower(after)
+                && valid_mixed_japanese_suffix(after)
+                && (after.starts_with("wo") || unambiguous_consonant_boundary(tech, after))))
+        .then_some((japanese_len, tech_len))
+    })
+}
+
+/// Tech words that are also common Japanese romaji, so they only split off a
+/// following Japanese particle in unambiguous positions.
+const JAPANESE_LIKE_TECH_WORDS: &[&str] = &[
+    "main", "kotoha", "some", "none", "todo", "use", "log", "let", "win", "ok", "fn", "in", "no",
+    "to", "bun",
+];
+
+fn chainable_tech_prefix_len(text: &str) -> Option<usize> {
+    TECH_WORDS
+        .iter()
+        .filter_map(|tech| {
+            if !text.starts_with(tech) {
+                return None;
+            }
+            let after = &text[tech.len()..];
+            (!JAPANESE_LIKE_TECH_WORDS.contains(tech) || after.starts_with("wo"))
+                .then_some(tech.len())
+        })
+        .max()
+}
+
+fn chained_english_prefix_len(text: &str) -> Option<usize> {
+    let detector_len = EnglishDetector.english_prefix_len(text);
+    if detector_len != 0 {
+        return Some(detector_len);
+    }
+    if let Some(len) = capitalized_tech_prefix_len(text) {
+        return Some(len);
+    }
+    let bytes = text.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_uppercase) {
+        return None;
+    }
+    let acronym_len = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        .count();
+    if acronym_len == text.len() {
+        return Some(acronym_len);
+    }
+    let suffix = &text[acronym_len..];
+    (suffix
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_lowercase())
+        && starts_japanese_follower(suffix)
+        && valid_mixed_japanese_suffix(suffix))
+    .then_some(acronym_len)
+}
+
+fn capitalized_tech_prefix_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_uppercase() || !bytes[1].is_ascii_lowercase() {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(len) = TECH_WORDS
+        .iter()
+        .filter_map(|prefix| {
+            let suffix = lower.strip_prefix(prefix)?;
+            (starts_japanese_follower(suffix) && valid_mixed_japanese_suffix(suffix))
+                .then_some(prefix.len())
+        })
+        .max()
+    {
+        return Some(len);
+    }
+    TECH_WORDS
+        .iter()
+        .any(|prefix| prefix.starts_with(&lower))
+        .then_some(text.len())
 }
 
 fn starts_japanese_follower(suffix: &str) -> bool {
@@ -421,24 +1018,80 @@ fn unambiguous_consonant_boundary(prefix: &str, suffix: &str) -> bool {
         return false;
     };
     if matches!(last, b'a' | b'i' | b'u' | b'e' | b'o') {
-        return false;
+        return suffix.starts_with("wo")
+            || ((matches!(prefix, "api" | "cli" | "cpu" | "gpu" | "ime") || !is_valid_romaji(prefix))
+                && (starts_complete_japanese_follower(suffix)
+                    || starts_japanese_follower(suffix)));
     }
-    if matches!(first, b'a' | b'i' | b'u' | b'e' | b'o' | b'y') {
+    if first == b'y' {
+        // Keep `rusty` and `pushy` whole while allowing the `より` postposition.
+        return suffix.to_ascii_lowercase().starts_with("yori")
+            && !JAPANESE_LIKE_TECH_WORDS.contains(&prefix);
+    }
+    if matches!(first, b'a' | b'i' | b'u' | b'e' | b'o') {
         return false;
     }
     if last == first {
         return false;
     }
-    !(last == b't' && suffix.starts_with("ch"))
+    if last == b't' && suffix.starts_with("ch") {
+        // `t` + `ch` is っ + ち, so the prefix does not end here.
+        return false;
+    }
+    // `c`/`s` + `h` is a single kana, so `mac`+`hi` is まち and `os`+`ha` is
+    // おしゃ rather than a tech prefix with a Japanese follower. An uppercase
+    // suffix keeps its mixed-case acronym split, e.g. `OShaLinux`.
+    if matches!(last, b'c' | b's')
+        && suffix.starts_with('h')
+        && suffix.bytes().all(|byte| byte.is_ascii_lowercase())
+    {
+        return false;
+    }
+    true
 }
 
 fn mixed_address_prefix_len(address: &str) -> Option<usize> {
     (1..address.len()).rev().find(|&cut| {
         let (prefix, suffix) = address.split_at(cut);
         is_address_or_path(prefix)
-            && starts_complete_japanese_follower(suffix)
             && is_valid_romaji(suffix)
+            && !cuts_inside_uppercase_acronym_lowercase_run(address, cut)
+            && (starts_complete_japanese_follower(suffix)
+                || uppercase_acronym_romaji_boundary(address, cut)
+                || (is_extension_path(prefix) && starts_japanese_follower(suffix)))
     })
+}
+
+fn uppercase_acronym_romaji_boundary(address: &str, cut: usize) -> bool {
+    let bytes = address.as_bytes();
+    let start = address[..cut]
+        .rfind(['/', '\\'])
+        .map_or(0, |separator| separator + 1);
+    let segment = &bytes[start..cut];
+    segment.first().is_some_and(u8::is_ascii_uppercase)
+        && segment
+            .iter()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        && bytes[cut].is_ascii_lowercase()
+        && address.len() - cut >= 2
+}
+
+fn cuts_inside_uppercase_acronym_lowercase_run(address: &str, cut: usize) -> bool {
+    let bytes = address.as_bytes();
+    let start = address[..cut]
+        .rfind(['/', '\\', '.'])
+        .map_or(0, |separator| separator + 1);
+    let segment = &bytes[start..cut];
+    if !segment.first().is_some_and(u8::is_ascii_uppercase) {
+        return false;
+    }
+    let acronym_len = segment
+        .iter()
+        .take_while(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        .count();
+    cut > start + acronym_len
+        && bytes[cut - 1].is_ascii_lowercase()
+        && bytes[cut].is_ascii_lowercase()
 }
 
 fn is_valid_romaji(text: &str) -> bool {
@@ -529,6 +1182,10 @@ fn is_address_or_path(token: &str) -> bool {
             && !head.contains([',', '[', ']'])
             && (head != "z" || tail.contains(['/', '.']));
     }
+    is_extension_path(token)
+}
+
+fn is_extension_path(token: &str) -> bool {
     token.rsplit_once('.').is_some_and(|(name, extension)| {
         !name.is_empty()
             && matches!(
@@ -688,7 +1345,7 @@ pub fn romaji_to_hiragana(raw: &str) -> String {
 pub fn romaji_to_hiragana_with_options(raw: &str, options: RomajiOptions) -> String {
     if options.auto_english_mix
         && (raw.bytes().any(|byte| byte.is_ascii_uppercase())
-            || (raw.contains(['/', '\\', '.', '_']) && !raw.starts_with("z/")))
+            || (raw.contains(['/', '\\', '.', '_', '-']) && !raw.starts_with("z/")))
     {
         let mut composition = Composition::default();
         composition.push_ascii_with_options(raw, true, true, options);

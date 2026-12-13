@@ -596,14 +596,26 @@ fn live_session_revises_guards_neural_results_and_learns_explicit_selection() {
     let converted = live.view();
     assert_eq!(converted.reading, "きょう");
     assert_eq!(converted.raw_ascii, "kyou");
-    assert_eq!(converted.display_text, "今日");
+    assert_eq!(converted.display_text, "きょう");
     assert!(!live.apply_neural_result(pending.revision, "古い".into()));
     assert!(live.apply_neural_result(converted.revision, "今日の提案".into()));
 
     let selecting = live.convert(&lexicon);
     assert_eq!(selecting.mode, SessionMode::Selecting);
     assert_eq!(selecting.display_text, "今日の提案");
-    assert_eq!(selecting.segments, converted.segments);
+    assert_eq!(selecting.segments.len(), converted.segments.len());
+    assert_eq!(
+        selecting
+            .segments
+            .iter()
+            .map(|segment| segment.reading.as_str())
+            .collect::<Vec<_>>(),
+        converted
+            .segments
+            .iter()
+            .map(|segment| segment.reading.as_str())
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         selecting.candidates,
         ["今日", "京", "教", "きょう", "キョウ", "kyou"]
@@ -1152,4 +1164,86 @@ fn lexical_preferences_remain_overridable_and_keep_alternatives() {
         Lattice.convert_nbest(&dict, "なる", 1, Default::default())[0].surface,
         "なる"
     );
+}
+
+#[test]
+fn english_detected_words_also_offer_their_kana_candidates() {
+    let mut lexicon = MemoryLexicon::new();
+    for (reading, surface) in [
+        ("いめ", "いめ"),
+        ("いめ", "位目"),
+        ("ぶん", "文"),
+        ("ぶん", "分"),
+        ("に", "に"),
+    ] {
+        lexicon.insert(reading, surface, 1, 1, 0);
+    }
+
+    // The ASCII spelling stays first, its acronym second, and the romaji
+    // reading of the same letters is still selectable.
+    for (input, kana, katakana) in [
+        ("ime", "いめ", "イメ"),
+        ("github", "ぎてゅb", "ギテュb"),
+        ("bun", "ぶん", "ブン"),
+        ("kotoha", "ことは", "コトハ"),
+        ("api", "あぴ", "アピ"),
+    ] {
+        let mut live = LiveSession::new();
+        for ch in input.chars() {
+            live.push_ascii(ch, &lexicon);
+        }
+        let typed = live.view();
+        assert_eq!(typed.reading, input, "{input}");
+        assert_eq!(typed.candidates[0], input, "{input}");
+        for candidate in [kana, katakana] {
+            assert!(
+                typed.candidates.iter().any(|item| item == candidate),
+                "{input} live candidates miss {candidate}: {:?}",
+                typed.candidates
+            );
+        }
+
+        let converted = live.convert(&lexicon);
+        assert_eq!(converted.mode, SessionMode::Selecting);
+        assert_eq!(converted.candidates[0], input, "{input}");
+        for candidate in [kana, katakana] {
+            assert!(
+                converted.candidates.iter().any(|item| item == candidate),
+                "{input} selected candidates miss {candidate}: {:?}",
+                converted.candidates
+            );
+        }
+    }
+
+    // A dictionary lookup on the kana reading still reaches kanji.
+    let mut live = LiveSession::new();
+    for ch in "bun".chars() {
+        live.push_ascii(ch, &lexicon);
+    }
+    live.convert(&lexicon);
+    for kanji in ["文", "分"] {
+        assert!(
+            live.view().candidates.iter().any(|item| item == kanji),
+            "bun misses {kanji}: {:?}",
+            live.view().candidates
+        );
+    }
+    assert_eq!(live.commit().text, "bun");
+
+    // Multi-segment selection keeps the kana candidate on the ASCII segment.
+    let mut live = LiveSession::new();
+    for ch in "githubni".chars() {
+        live.push_ascii(ch, &lexicon);
+    }
+    let converted = live.convert(&lexicon);
+    assert_eq!(converted.segments.len(), 2);
+    assert_eq!(converted.segments[0].reading, "github");
+    assert_eq!(converted.candidates[0], "github");
+    for candidate in ["ぎてゅb", "ギテュb"] {
+        assert!(
+            converted.candidates.iter().any(|item| item == candidate),
+            "githubni misses {candidate}: {:?}",
+            converted.candidates
+        );
+    }
 }

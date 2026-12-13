@@ -139,24 +139,26 @@ fn single_pure_hiragana(reading: &str) -> Option<char> {
     (chars.next().is_none() && ('\u{3041}'..='\u{3096}').contains(&ch)).then_some(ch)
 }
 
-fn live_literal_reading(reading: &str) -> Option<String> {
-    if single_pure_hiragana(reading).is_some() {
-        return Some(reading.to_owned());
-    }
-    let (last_start, ch) = reading.char_indices().next_back()?;
-    let prefix = &reading[..last_start];
-    (!prefix.is_empty()
-        && prefix.bytes().all(|byte| byte.is_ascii())
-        && ('\u{3041}'..='\u{3096}').contains(&ch))
-    .then(|| reading.to_owned())
+pub fn is_live_kana(ch: char) -> bool {
+    matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー')
 }
 
-fn promote_single_kana_literals(choices: &mut [Choice]) {
+pub fn short_live_kana_reading(reading: &str) -> bool {
+    (1..=3).contains(&reading.chars().filter(|&ch| is_live_kana(ch)).count())
+}
+
+fn short_live_split_reading(reading: &str, tail_reading: &str) -> bool {
+    let count = reading
+        .chars()
+        .chain(tail_reading.chars())
+        .filter(|&ch| is_live_kana(ch))
+        .count();
+    (1..=3).contains(&count)
+}
+
+fn promote_short_kana_literals(choices: &mut [Choice]) {
     for choice in choices {
-        let reading = choice.group.segment.reading.clone();
-        let Some(literal) = live_literal_reading(&reading) else {
-            continue;
-        };
+        let literal = choice.group.segment.reading.clone();
         if let Some(position) = choice
             .group
             .candidates
@@ -350,18 +352,7 @@ fn append_typo_correction_candidates(
     if correction_surfaces.is_empty() {
         return;
     }
-    if original_has_unknown {
-        let mut candidates = correction_surfaces;
-        for candidate in choice.group.candidates.drain(..) {
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
-        }
-        choice.group.candidates = candidates;
-        choice.selected = 0;
-    } else {
-        choice.group.candidates.extend(correction_surfaces);
-    }
+    choice.group.candidates.extend(correction_surfaces);
 }
 
 #[derive(Debug, Default)]
@@ -379,6 +370,7 @@ pub struct LiveSession {
     draft: String,
     unified_surface: String,
     neural_surface: Option<String>,
+    pre_short_literal_candidates: Option<Vec<Vec<String>>>,
     tab_completion: Option<String>,
 }
 
@@ -483,6 +475,7 @@ impl LiveSession {
             .collect();
         self.focus = self.focus.min(self.segments.len().saturating_sub(1));
         self.neural_surface = None;
+        self.pre_short_literal_candidates = None;
         self.draft = self.full_active_surface();
         if !self.tail_input.is_empty() {
             self.unified_surface = self.full_active_surface();
@@ -939,6 +932,7 @@ impl LiveSession {
             .collect();
         self.focus = self.focus.min(self.segments.len().saturating_sub(1));
         self.neural_surface = None;
+        self.pre_short_literal_candidates = None;
         if active_was_draft {
             self.draft = self.active_surface();
         }
@@ -1000,6 +994,14 @@ impl LiveSession {
                 self.refresh_draft(lexicon);
             }
             self.mode = SessionMode::Selecting;
+            if short_live_kana_reading(&self.composition.reading)
+                && let Some(candidates) = self.pre_short_literal_candidates.take()
+            {
+                for (choice, candidates) in self.segments.iter_mut().zip(candidates) {
+                    choice.group.candidates = candidates;
+                    choice.selected = 0;
+                }
+            }
             select_natural_single_kana(&mut self.segments, &self.composition.reading);
             self.draft = self.full_active_surface();
             self.advance_revision();
@@ -1023,16 +1025,19 @@ impl LiveSession {
             let mut merged = self.input.clone();
             extend_input_runs(&mut merged, self.tail_input.clone());
             let composition = compose_runs(&merged, false, self.options.romaji);
-            build_segments(
+            let mut segments = build_segments(
                 lexicon,
                 &composition,
                 None,
                 self.options.enable_kototok_segmentation,
                 self.options.enable_typo_correction,
-            )
-            .iter()
-            .map(Choice::surface)
-            .collect()
+            );
+            if self.mode == SessionMode::LiveComposing
+                && short_live_kana_reading(&composition.reading)
+            {
+                promote_short_kana_literals(&mut segments);
+            }
+            segments.iter().map(Choice::surface).collect()
         };
     }
 
@@ -1044,8 +1049,18 @@ impl LiveSession {
             self.options.enable_kototok_segmentation,
             self.options.enable_typo_correction,
         );
-        if self.mode == SessionMode::LiveComposing {
-            promote_single_kana_literals(&mut self.segments);
+        if self.mode == SessionMode::LiveComposing
+            && short_live_split_reading(&self.composition.reading, &self.tail_composition.reading)
+        {
+            self.pre_short_literal_candidates = Some(
+                self.segments
+                    .iter()
+                    .map(|choice| choice.group.candidates.clone())
+                    .collect(),
+            );
+            promote_short_kana_literals(&mut self.segments);
+        } else {
+            self.pre_short_literal_candidates = None;
         }
         self.focus = self.focus.min(self.segments.len().saturating_sub(1));
     }
@@ -1058,6 +1073,11 @@ impl LiveSession {
             self.options.enable_kototok_segmentation,
             self.options.enable_typo_correction,
         );
+        if self.mode == SessionMode::LiveComposing
+            && short_live_split_reading(&self.composition.reading, &self.tail_composition.reading)
+        {
+            promote_short_kana_literals(&mut self.tail_segments);
+        }
     }
 
     fn move_candidate(&mut self, forward: bool) {

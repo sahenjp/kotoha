@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{atomic_file::write_atomic, history::normalize_reading};
 
-pub(crate) const USER_ENTRY_COST: i16 = 2000;
+pub(crate) const USER_ENTRY_COST: i16 = -4000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserDictEntry {
@@ -61,6 +61,12 @@ impl UserDict {
     /// Atomically saves the dictionary. A default dictionary is memory-only.
     pub fn save(&self) -> Result<(), UserDictError> {
         if let Some(path) = &self.path {
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                fs::create_dir_all(parent)?;
+            }
             write_atomic(path, &serde_json::to_vec_pretty(&self.entries)?)?;
         }
         Ok(())
@@ -228,7 +234,7 @@ mod tests {
         assert_eq!(dict.search("名前")[0].surface, "奏");
         assert_eq!(dict.export_mozc_tsv(), "カナデ\t奏\t名詞\t名前\n");
         assert_eq!(dict.dynamic_entries()[0].reading, "かなで");
-        assert_eq!(dict.dynamic_entries()[0].cost, 2000);
+        assert_eq!(dict.dynamic_entries()[0].cost, -4000);
         assert!(dict.remove("かなで", "奏"));
         let entry: UserDictEntry =
             serde_json::from_str(r#"{"reading":"みず","surface":"水"}"#).unwrap();

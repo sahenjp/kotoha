@@ -492,6 +492,131 @@ fn type_ascii(live: &mut LiveSession, lexicon: &MemoryLexicon, text: &str) {
     }
 }
 
+fn short_kana_regression_lexicon() -> MemoryLexicon {
+    let mut lexicon = MemoryLexicon::new();
+    for (reading, surface) in [
+        ("きた", "来た"),
+        ("わたし", "私"),
+        ("あした", "明日"),
+        ("きょう", "今日"),
+        ("あめ", "雨"),
+        ("は", "は"),
+        ("を", "を"),
+        ("つかう", "使う"),
+    ] {
+        lexicon.insert(reading, surface, 1, 1, 0);
+    }
+    lexicon
+}
+
+#[test]
+fn short_kana_readings_stay_literal_while_live_composing_and_commit_directly() {
+    let lexicon = short_kana_regression_lexicon();
+    for (typed, reading) in [
+        ("a", "あ"),
+        ("kita", "きた"),
+        ("wata", "わた"),
+        ("ashi", "あし"),
+        ("watashi", "わたし"),
+        ("ashita", "あした"),
+        ("kyou", "きょう"),
+        ("ame", "あめ"),
+        ("IMEwo", "IMEを"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, typed);
+        let view = live.view();
+        assert_eq!(
+            view.mode,
+            kotoha_core::SessionMode::LiveComposing,
+            "{typed}"
+        );
+        assert_eq!(view.reading, reading, "{typed}");
+        assert_eq!(view.display_text, reading, "{typed}");
+        assert!(
+            view.segments
+                .iter()
+                .all(|segment| segment.surface == segment.reading),
+            "{typed}: {:?}",
+            view.segments
+        );
+        assert_eq!(live.commit().text, reading, "{typed}");
+    }
+
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "IME");
+    live.push_kana("きた", &lexicon);
+    let view = live.view();
+    assert_eq!(view.reading, "IMEきた");
+    assert_eq!(view.display_text, "IMEきた");
+    assert_eq!(live.commit().text, "IMEきた");
+
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "kita");
+    let view = live.move_cursor(-1, &lexicon);
+    assert_eq!(view.display_text, "きた");
+    assert_eq!(live.commit().text, "きた");
+}
+
+#[test]
+fn short_kana_readings_convert_normally_after_space() {
+    let lexicon = short_kana_regression_lexicon();
+    for (typed, reading, converted) in [
+        ("a", "あ", "あ"),
+        ("kita", "きた", "来た"),
+        ("wata", "わた", "わた"),
+        ("ashi", "あし", "あし"),
+        ("watashi", "わたし", "私"),
+        ("ashita", "あした", "明日"),
+        ("kyou", "きょう", "今日"),
+        ("ame", "あめ", "雨"),
+        ("IMEwo", "IMEを", "IMEを"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, typed);
+        assert_eq!(live.view().display_text, reading, "{typed}");
+        let view = live.convert(&lexicon);
+        assert_eq!(view.mode, kotoha_core::SessionMode::Selecting, "{typed}");
+        assert_eq!(view.display_text, converted, "{typed}");
+    }
+
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "IME");
+    live.push_kana("きた", &lexicon);
+    assert_eq!(live.view().display_text, "IMEきた");
+    assert_eq!(live.convert(&lexicon).display_text, "IME来た");
+
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "kita");
+    live.move_cursor(-1, &lexicon);
+    assert_eq!(live.view().display_text, "きた");
+    live.cursor_end(&lexicon);
+    assert_eq!(live.convert(&lexicon).display_text, "来た");
+}
+
+#[test]
+fn four_or_more_kana_readings_live_convert_normally() {
+    let lexicon = short_kana_regression_lexicon();
+    for (typed, reading, converted) in [
+        ("watashiha", "わたしは", "私は"),
+        ("kyouha", "きょうは", "今日は"),
+        ("ashitano", "あしたの", "明日の"),
+        ("IMEwotsukau", "IMEをつかう", "IMEを使う"),
+        ("watashihaGitHub", "わたしはGitHub", "私はGitHub"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, typed);
+        let view = live.view();
+        assert_eq!(
+            view.mode,
+            kotoha_core::SessionMode::LiveComposing,
+            "{typed}"
+        );
+        assert_eq!(view.reading, reading, "{typed}");
+        assert_eq!(view.display_text, converted, "{typed}");
+    }
+}
+
 #[test]
 fn ascii_backspace_retype_restores_the_original_english_token() {
     let lexicon = MemoryLexicon::new();
@@ -560,4 +685,901 @@ fn english_backspace_retype_keeps_the_whole_suffix_through_conversion() {
     assert_eq!(live.view().reading, "IMEをつかう");
     assert_eq!(live.convert(&lexicon).reading, "IMEをつかう");
     assert_eq!(live.commit().text, "IMEをつかう");
+}
+
+fn type_ascii_steps(
+    live: &mut LiveSession,
+    lexicon: &MemoryLexicon,
+    text: &str,
+) -> Vec<kotoha_core::SessionView> {
+    text.chars()
+        .map(|ch| live.push_ascii(ch, lexicon))
+        .collect()
+}
+
+#[test]
+fn ime_keystrokes_mode_preedit_backspace_retype_convert_and_commit() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("つかう", "使う", 1, 1, 0);
+    lexicon.insert("かう", "買う", 1, 1, 0);
+
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, "IMEwotsukau");
+    assert_eq!(steps.len(), "IMEwotsukau".len());
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(step.raw_ascii, "IMEwotsukau"[..index + 1]);
+        assert_eq!(step.mode, kotoha_core::SessionMode::LiveComposing);
+    }
+    let typed = steps.last().expect("typed steps");
+    assert_eq!(typed.reading, "IMEをつかう");
+    assert_eq!(typed.display_text, "IMEを使う");
+    let converted = live.convert(&lexicon);
+    assert_eq!(converted.mode, kotoha_core::SessionMode::Selecting);
+    assert_eq!(converted.display_text, "IMEを使う");
+    assert_eq!(live.commit().text, "IMEを使う");
+
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "IMEwotsukau");
+    for expected_raw in ["IMEwotsuka", "IMEwotsu", "IMEwo"] {
+        let erased = live.backspace(&lexicon);
+        assert_eq!(erased.raw_ascii, expected_raw);
+        assert_eq!(erased.mode, kotoha_core::SessionMode::LiveComposing);
+    }
+    type_ascii(&mut live, &lexicon, "kau");
+    let retyped = live.view();
+    assert_eq!(retyped.raw_ascii, "IMEwokau");
+    assert_eq!(retyped.reading, "IMEをかう");
+    assert_eq!(retyped.display_text, "IMEをかう");
+    let converted = live.convert(&lexicon);
+    assert_eq!(converted.mode, kotoha_core::SessionMode::Selecting);
+    assert_eq!(converted.display_text, "IMEを買う");
+    assert_eq!(live.commit().text, "IMEを買う");
+}
+
+#[test]
+fn chained_mixed_english_japanese_survives_additional_keystrokes() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("だす", "出す", 1, 1, 0);
+
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, "GitHubdePR");
+    assert_eq!(steps.last().expect("typed").reading, "GitHubでPR");
+    assert_eq!(steps.last().expect("typed").display_text, "GitHubでPR");
+    let steps = type_ascii_steps(&mut live, &lexicon, "wodasu");
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(
+            step.raw_ascii,
+            format!("GitHubdePR{}", &"wodasu"[..index + 1])
+        );
+    }
+    let typed = steps.last().expect("typed");
+    assert_eq!(typed.reading, "GitHubでPRをだす");
+    let converted = live.convert(&lexicon);
+    assert_eq!(converted.mode, kotoha_core::SessionMode::Selecting);
+    assert_eq!(converted.display_text, "GitHubでPRを出す");
+    assert_eq!(live.commit().text, "GitHubでPRを出す");
+
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "APInoURL");
+    assert_eq!(live.view().reading, "APIのURL");
+    type_ascii(&mut live, &lexicon, "wo");
+    assert_eq!(live.view().raw_ascii, "APInoURLwo");
+    assert_eq!(live.view().reading, "APIのURLを");
+    let erased = live.backspace(&lexicon);
+    assert_eq!(erased.raw_ascii, "APInoURL");
+    assert_eq!(erased.reading, "APIのURL");
+    type_ascii(&mut live, &lexicon, "wo");
+    assert_eq!(live.view().raw_ascii, "APInoURLwo");
+    assert_eq!(live.view().reading, "APIのURLを");
+    assert_eq!(live.commit().text, "APIのURLを");
+}
+
+#[test]
+fn kita_keystrokes_convert_backspace_retype_and_commit() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("きた", "来た", 1, 1, 0);
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, "kita");
+    let typed = steps.last().expect("typed");
+    assert_eq!(typed.mode, kotoha_core::SessionMode::LiveComposing);
+    assert_eq!(typed.reading, "きた");
+    assert_eq!(typed.display_text, "きた");
+    let converted = live.convert(&lexicon);
+    assert_eq!(converted.mode, kotoha_core::SessionMode::Selecting);
+    assert_eq!(converted.display_text, "来た");
+
+    let erased = live.backspace(&lexicon);
+    assert_eq!(erased.mode, kotoha_core::SessionMode::LiveComposing);
+    assert_eq!(erased.raw_ascii, "ki");
+    assert_eq!(erased.reading, "き");
+    type_ascii(&mut live, &lexicon, "ta");
+    assert_eq!(live.view().raw_ascii, "kita");
+    assert_eq!(live.view().reading, "きた");
+    assert_eq!(live.convert(&lexicon).display_text, "来た");
+    assert_eq!(live.commit().text, "来た");
+}
+
+#[test]
+fn chained_mixed_detection_reports_separate_english_spans() {
+    let detector = EnglishDetector;
+    for (input, expected) in [
+        ("GitHubdePRwodasu", vec!["GitHub", "PR"]),
+        ("APInoURLwo", vec!["API", "URL"]),
+        ("OShaLinux", vec!["OS", "Linux"]),
+        ("VSCode", vec!["VSCode"]),
+        ("A/Btesuto", vec!["A/B"]),
+    ] {
+        assert_eq!(
+            detector
+                .spans(input)
+                .iter()
+                .map(|span| &input[span.clone()])
+                .collect::<Vec<_>>(),
+            expected,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn english_words_paths_and_wrappers_survive_keystroke_by_keystroke_input() {
+    let lexicon = MemoryLexicon::new();
+    for (input, expected) in [
+        ("VSCode", "VSCode"),
+        ("MyNode", "MyNode"),
+        ("OShaLinux", "OSはLinux"),
+        ("A/Btesuto", "A/Bてすと"),
+        ("foo/barwo", "foo/barを"),
+        ("v1.2.3de", "v1.2.3で"),
+        ("foo_bar_123wo", "foo_bar_123を"),
+        ("(IME)wo", "(IME)を"),
+        ("[API]de", "「API」で"),
+    ] {
+        let mut live = LiveSession::new();
+        let steps = type_ascii_steps(&mut live, &lexicon, input);
+        for (index, step) in steps.iter().enumerate() {
+            assert_eq!(step.raw_ascii, input[..index + 1], "{input} step {index}");
+        }
+        let typed = steps.last().expect("nonempty input");
+        assert_eq!(typed.reading, expected, "{input}");
+        assert_eq!(typed.display_text, expected, "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
+
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "GitHubde");
+    assert_eq!(live.view().reading, "GitHubで");
+    assert_eq!(live.backspace(&lexicon).raw_ascii, "GitHub");
+    assert_eq!(live.backspace(&lexicon).raw_ascii, "GitHu");
+    type_ascii(&mut live, &lexicon, "ni");
+    assert_eq!(live.view().raw_ascii, "GitHuni");
+    assert_eq!(live.view().reading, "GitHuni");
+    assert_eq!(live.commit().text, "GitHuni");
+}
+
+#[test]
+fn lowercase_tech_chains_after_particles_stay_stable_keystroke_by_keystroke() {
+    let detector = EnglishDetector;
+    for (input, expected_spans, reading, stable_prefix) in [
+        (
+            "githubnipush",
+            vec!["github", "push"],
+            "githubにpush",
+            "githubにpush",
+        ),
+        (
+            "githubnipushshimasu",
+            vec!["github", "push"],
+            "githubにpushします",
+            "githubにpush",
+        ),
+        (
+            "GitHubnipushshimasu",
+            vec!["GitHub", "push"],
+            "GitHubにpushします",
+            "GitHubにpush",
+        ),
+        (
+            "githubnipushsuru",
+            vec!["github", "push"],
+            "githubにpushする",
+            "githubにpush",
+        ),
+        (
+            "githubdecommitshimasu",
+            vec!["github", "commit"],
+            "githubでcommitします",
+            "githubでcommit",
+        ),
+        (
+            "gitdepushshimasu",
+            vec!["git", "push"],
+            "gitでpushします",
+            "gitでpush",
+        ),
+    ] {
+        assert_eq!(
+            detector
+                .spans(input)
+                .iter()
+                .map(|span| &input[span.clone()])
+                .collect::<Vec<_>>(),
+            expected_spans,
+            "{input}"
+        );
+        if input == "githubnipushshimasu" {
+            assert_eq!(
+                detector
+                    .spans("githubnipushs")
+                    .iter()
+                    .map(|span| &"githubnipushs"[span.clone()])
+                    .collect::<Vec<_>>(),
+                vec!["github", "push"]
+            );
+        }
+        let lexicon = MemoryLexicon::new();
+        let mut live = LiveSession::new();
+        let steps = type_ascii_steps(&mut live, &lexicon, input);
+        assert_eq!(steps.last().expect("typed").reading, reading, "{input}");
+        assert_eq!(
+            steps.last().expect("typed").display_text,
+            reading,
+            "{input}"
+        );
+        for (index, step) in steps.iter().enumerate() {
+            assert_eq!(step.raw_ascii, input[..index + 1], "{input} step {index}");
+        }
+        assert_reading_prefix_retained(&steps, stable_prefix);
+    }
+
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("の", "の", 1, 1, 0);
+    lexicon.insert("まいにち", "毎日", 1, 1, 0);
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "nomainichi");
+    assert_eq!(live.view().reading, "のまいにち");
+    assert_eq!(live.convert(&lexicon).display_text, "の毎日");
+    assert!(detector.spans("nomainichi").is_empty());
+}
+
+fn assert_reading_prefix_retained(steps: &[kotoha_core::SessionView], prefix: &str) {
+    let first = steps
+        .iter()
+        .position(|step| step.reading.starts_with(prefix))
+        .unwrap_or_else(|| panic!("{prefix} never appeared"));
+    for (index, step) in steps.iter().enumerate().skip(first + 1) {
+        assert!(
+            step.reading.starts_with(prefix),
+            "lost {prefix} at step {}: {:?}",
+            index + 1,
+            step.reading
+        );
+    }
+}
+
+#[test]
+fn structured_identifiers_accept_non_w_particles_only_after_complete_subwords() {
+    let lexicon = MemoryLexicon::new();
+    for (input, expected) in [
+        ("VSCodede", "VSCodeで"),
+        ("VSCodeha", "VSCodeは"),
+        ("VSCodega", "VSCodeが"),
+        ("VSCodeni", "VSCodeに"),
+        ("VSCodekara", "VSCodeから"),
+        ("MyNodede", "MyNodeで"),
+        ("camelCasede", "camelCaseで"),
+        ("snake_casede", "snake_caseで"),
+        ("snake_caseha", "snake_caseは"),
+        ("iPhonede", "iPhoneで"),
+        ("HTMLEncodede", "HTMLEncodeで"),
+        ("MyIncludede", "MyIncludeで"),
+        ("MyUnicodede", "MyUnicodeで"),
+    ] {
+        assert_eq!(romaji_to_hiragana(input), expected, "{input}");
+        let mut live = LiveSession::new();
+        let steps = type_ascii_steps(&mut live, &lexicon, input);
+        assert_eq!(steps.len(), input.len(), "{input}");
+        let typed = steps.last().expect("nonempty input");
+        assert_eq!(typed.reading, expected, "{input}");
+        assert_eq!(typed.pending_romaji, "", "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
+
+    for input in [
+        "VSCode",
+        "MyNode",
+        "GitHuni",
+        "iPhone",
+        "HTMLEncode",
+        "MyInclude",
+        "MyUnicode",
+    ] {
+        assert_eq!(romaji_to_hiragana(input), input, "{input}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.view().reading, input, "{input}");
+        assert_eq!(live.commit().text, input, "{input}");
+    }
+}
+
+#[test]
+fn structured_follower_cuts_do_not_shadow_complete_particles_during_keystrokes() {
+    let lexicon = MemoryLexicon::new();
+    for (input, converted_prefix, expected) in [
+        ("VSCodewotsukau", "VSCodeを", "VSCodeをつかう"),
+        ("GitHubwotsukau", "GitHubを", "GitHubをつかう"),
+    ] {
+        let mut live = LiveSession::new();
+        let steps = type_ascii_steps(&mut live, &lexicon, input);
+        assert_reading_prefix_retained(&steps, converted_prefix);
+        let typed = steps.last().expect("nonempty input");
+        assert_eq!(typed.reading, expected, "{input}");
+        assert_eq!(typed.pending_romaji, "", "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
+
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, "VSCoded");
+    assert_eq!(steps.last().expect("typed").reading, "VSCoded");
+    assert_eq!(live.commit().text, "VSCoded");
+}
+
+#[test]
+fn filename_extensions_stay_stable_before_and_after_japanese_particles() {
+    let lexicon = MemoryLexicon::new();
+    for (input, prefix, expected) in [
+        ("README.mdwo", "README.md", "README.mdを"),
+        ("Node.jsde", "Node.js", "Node.jsで"),
+        ("App.pyde", "App.py", "App.pyで"),
+        ("Cargo.tomlwo", "Cargo.toml", "Cargo.tomlを"),
+    ] {
+        assert_eq!(romaji_to_hiragana(input), expected, "{input}");
+        let mut live = LiveSession::new();
+        let steps = type_ascii_steps(&mut live, &lexicon, input);
+        assert_reading_prefix_retained(&steps, prefix);
+        let typed = steps.last().expect("nonempty input");
+        assert_eq!(typed.reading, expected, "{input}");
+        assert_eq!(typed.pending_romaji, "", "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
+
+    for (input, prefix, pending) in [
+        ("Node.jsd", "Node.js", "d"),
+        ("App.pyd", "App.py", "d"),
+        ("README.mdw", "README.md", "w"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        let view = live.view();
+        assert_eq!(view.reading, prefix, "{input}");
+        assert_eq!(view.pending_romaji, pending, "{input}");
+        assert_eq!(view.display_text, input, "{input}");
+    }
+}
+
+#[test]
+fn digit_uppercase_code_and_unit_tokens_stay_ascii_before_particles() {
+    let detector = EnglishDetector;
+    for token in ["3D", "2D", "4K", "5G"] {
+        assert!(detector.is_english(token), "{token}");
+    }
+
+    let lexicon = MemoryLexicon::new();
+    for (input, expected) in [
+        ("3Dwo", "3Dを"),
+        ("2Dwo", "2Dを"),
+        ("4Kde", "4Kで"),
+        ("5Gha", "5Gは"),
+        ("v2wo", "v2を"),
+    ] {
+        assert_eq!(romaji_to_hiragana(input), expected, "{input}");
+        let mut live = LiveSession::new();
+        let steps = type_ascii_steps(&mut live, &lexicon, input);
+        assert_eq!(steps.last().expect("typed").reading, expected, "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
+    assert_eq!(romaji_to_hiragana("1000en"), "1000えん");
+}
+
+#[test]
+fn japanese_prefixes_survive_the_first_uppercase_english_keystroke() {
+    let lexicon = MemoryLexicon::new();
+    for (input, retained_prefix, expected) in [
+        ("korehaAPI", "これは", "これはAPI"),
+        ("watashihaGitHub", "わたしは", "わたしはGitHub"),
+        ("nihongotoRust", "にほんご", "にほんごとRust"),
+        ("atodePRwo", "あとで", "あとでPRを"),
+        ("asitanoMTGmadeni", "あしたの", "あしたのMTGまでに"),
+    ] {
+        assert_eq!(romaji_to_hiragana(input), expected, "{input}");
+        let mut live = LiveSession::new();
+        let steps = type_ascii_steps(&mut live, &lexicon, input);
+        assert_reading_prefix_retained(&steps, retained_prefix);
+        assert_eq!(steps.last().expect("typed").reading, expected, "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
+
+    for (input, expected) in [
+        ("korehaA", "これはA"),
+        ("atodeP", "あとでP"),
+        ("asitanoM", "あしたのM"),
+        ("watashihaG", "わたしはG"),
+    ] {
+        assert_eq!(romaji_to_hiragana(input), expected, "{input}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.view().reading, expected, "{input}");
+    }
+
+    assert_eq!(romaji_to_hiragana("korehaAnata"), "これはあなた");
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, "korehaAnata");
+    assert_reading_prefix_retained(&steps, "これは");
+    assert_eq!(steps.last().expect("typed").reading, "これはあなた");
+
+    for input in [
+        "nodeApp",
+        "baseDir",
+        "setTimeout",
+        "camelCase",
+        "encodeURI",
+        "decodeURIComponent",
+    ] {
+        assert_eq!(romaji_to_hiragana(input), input, "{input}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.view().reading, input, "{input}");
+    }
+    assert_eq!(romaji_to_hiragana("Kyou"), "きょう");
+}
+
+#[test]
+fn vowel_ending_tech_words_split_only_at_unambiguous_particles() {
+    let lexicon = MemoryLexicon::new();
+    for (input, expected) in [
+        ("apide", "apiで"),
+        ("apiwo", "apiを"),
+        ("cpuwo", "cpuを"),
+        ("gpuwo", "gpuを"),
+        ("cliwo", "cliを"),
+        ("cargode", "cargoで"),
+    ] {
+        let mut live = LiveSession::new();
+        let steps = type_ascii_steps(&mut live, &lexicon, input);
+        assert_eq!(steps.last().expect("typed").reading, expected, "{input}");
+        assert_eq!(steps.last().expect("typed").pending_romaji, "", "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
+
+    let detector = EnglishDetector;
+    for (input, expected) in [
+        ("kotohamo", "ことはも"),
+        ("todomaru", "とどまる"),
+        ("usete", "うせて"),
+    ] {
+        assert!(detector.spans(input).is_empty(), "{input}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.view().reading, expected, "{input}");
+    }
+}
+
+fn assert_mixed_typing(input: &str, expected: &str, stable_prefix: Option<&str>) {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, input);
+    assert_eq!(steps.len(), input.len(), "{input}");
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(step.raw_ascii, input[..index + 1], "{input} step {index}");
+        assert_eq!(
+            step.mode,
+            kotoha_core::SessionMode::LiveComposing,
+            "{input} step {index}"
+        );
+    }
+    let typed = steps.last().expect("nonempty input");
+    assert_eq!(typed.reading, expected, "{input}");
+    assert_eq!(typed.pending_romaji, "", "{input}");
+    assert_eq!(typed.display_text, expected, "{input}");
+    if let Some(prefix) = stable_prefix {
+        assert_reading_prefix_retained(&steps, prefix);
+    }
+    assert_eq!(live.commit().text, expected, "{input}");
+}
+
+fn spans_of(input: &str) -> Vec<&str> {
+    EnglishDetector
+        .spans(input)
+        .iter()
+        .map(|span| &input[span.clone()])
+        .collect()
+}
+
+#[test]
+fn lowercase_tech_words_survive_kunrei_and_polite_followers() {
+    for (input, expected, stable_prefix) in [
+        ("githubnipushsi", "githubにpushし", "githubにpush"),
+        ("githubnipushsita", "githubにpushした", "githubにpush"),
+        ("githubnipushsite", "githubにpushして", "githubにpush"),
+    ] {
+        assert_eq!(spans_of(input), ["github", "push"], "{input}");
+        assert_mixed_typing(input, expected, Some(stable_prefix));
+    }
+}
+
+#[test]
+fn japanese_prefixes_split_before_lowercase_tech_words() {
+    for (input, expected, stable_prefix) in [
+        ("degithubnipushsi", "でgithubにpushし", "でgithubにpush"),
+        (
+            "korewogithubnipushsita",
+            "これをgithubにpushした",
+            "これをgithubにpush",
+        ),
+        (
+            "kyouhagithubnipushshita",
+            "きょうはgithubにpushした",
+            "きょうはgithubにpush",
+        ),
+        ("atodegitdecommit", "あとでgitでcommit", "あとでgitで"),
+        ("watashihapushsita", "わたしはpushした", "わたしはpush"),
+        ("sorewopushsuru", "それをpushする", "それをpush"),
+    ] {
+        assert_mixed_typing(input, expected, Some(stable_prefix));
+    }
+}
+
+#[test]
+fn tech_words_split_before_postpositions_and_verbs() {
+    for (input, expected, spans, stable_prefix) in [
+        ("githubhe", "githubへ", ["github"], Some("github")),
+        ("githubyori", "githubより", ["github"], None),
+        ("githubsae", "githubさえ", ["github"], Some("github")),
+        ("githubsika", "githubしか", ["github"], Some("github")),
+        ("githubmitai", "githubみたい", ["github"], Some("github")),
+        ("githubtati", "githubたち", ["github"], Some("github")),
+        ("rustwotukau", "rustをつかう", ["rust"], Some("rust")),
+        ("rustdetukuru", "rustでつくる", ["rust"], Some("rust")),
+    ] {
+        assert_eq!(spans_of(input), spans, "{input}");
+        assert_mixed_typing(input, expected, stable_prefix);
+    }
+}
+
+#[test]
+fn tech_heads_beat_uppercase_tails_and_cluster_suffixes() {
+    for (input, expected, spans, stable_prefix) in [
+        ("apinoURL", "apiのURL", &["api", "URL"][..], Some("api")),
+        ("imenoURL", "imeのURL", &["ime", "URL"][..], Some("ime")),
+        ("chromewokidou", "chromeをきどう", &["chrome"][..], Some("chrome")),
+        ("scrollwo", "scrollを", &["scroll"][..], Some("scroll")),
+        ("scriptdekaku", "scriptでかく", &["script"][..], Some("script")),
+        (
+            "threadwomawasu",
+            "threadをまわす",
+            &["thread"][..],
+            Some("thread"),
+        ),
+    ] {
+        assert_eq!(spans_of(input), spans, "{input}");
+        assert_mixed_typing(input, expected, stable_prefix);
+    }
+
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("きどう", "起動", 1, 1, 0);
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "chromewokidou");
+    let view = live.view();
+    assert_eq!(view.reading, "chromeをきどう");
+    assert_eq!(view.display_text, "chromeを起動");
+    assert_eq!(live.commit().text, "chromeを起動");
+}
+
+#[test]
+fn tech_word_particles_chain_into_a_second_english_word() {
+    for (input, expected, spans, stable_prefix) in [
+        (
+            "pythondewrite",
+            "pythonでwrite",
+            ["python", "write"],
+            Some("pythonで"),
+        ),
+        (
+            "branchwocheckout",
+            "branchをcheckout",
+            ["branch", "checkout"],
+            Some("branchを"),
+        ),
+        ("linuxnokernel", "linuxのkernel", ["linux", "kernel"], None),
+        ("githubnoissue", "githubのissue", ["github", "issue"], Some("github")),
+        ("prwomerge", "prをmerge", ["pr", "merge"], Some("pr")),
+    ] {
+        assert_eq!(spans_of(input), spans, "{input}");
+        assert_mixed_typing(input, expected, stable_prefix);
+    }
+}
+
+#[test]
+fn english_stems_and_plain_japanese_words_are_never_split() {
+    // `main`, `some`, `test`, `rust` and `push` must never detach from an
+    // English stem, and `node` is Japanese `ので`, not a tech word.
+    for (word, forbidden) in [
+        ("maintenance", "main"),
+        ("sometime", "some"),
+        ("rusty", "rust"),
+        ("pushy", "push"),
+        ("testy", "test"),
+        ("testing", "test"),
+        ("nomainichi", "main"),
+        ("okonomiyaki", "ok"),
+        ("nodewokidou", "node"),
+    ] {
+        assert!(spans_of(word).is_empty(), "{word}");
+        let lexicon = MemoryLexicon::new();
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, word);
+        assert!(
+            !live.commit().text.to_ascii_lowercase().contains(forbidden),
+            "{word} kept {forbidden} as ASCII"
+        );
+    }
+
+    assert!(!EnglishDetector.is_english("node"));
+    assert!(!EnglishDetector.is_english("code"));
+
+    // A particle-shaped tail may split, but the committed text stays ASCII.
+    assert_eq!(spans_of("tests"), ["test"]);
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "tests");
+    assert_eq!(live.commit().text, "tests");
+
+    for (word, reading) in [
+        ("nodewokidou", "のでをきどう"),
+        ("nomainichi", "のまいにち"),
+        ("okonomiyaki", "おこのみやき"),
+        ("kotohamo", "ことはも"),
+        ("todomaru", "とどまる"),
+        ("usete", "うせて"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, word);
+        assert_eq!(live.view().reading, reading, "{word}");
+        assert_eq!(live.commit().text, reading, "{word}");
+    }
+}
+
+#[test]
+fn kunrei_si_follower_splits_and_ka_ya_never_end_a_prefix() {
+    // A bare `si` is a complete し follower, so a cluster-tech head and a
+    // known tech head both hand off to kana before an English tail.
+    for (input, expected, spans, stable_prefix) in [
+        ("chromesi", "chromeし", &["chrome"][..], Some("chrome")),
+        (
+            "pythonsiwrite",
+            "pythonしwrite",
+            &["python", "write"][..],
+            Some("pythonし"),
+        ),
+    ] {
+        assert_eq!(spans_of(input), spans, "{input}");
+        assert_mixed_typing(input, expected, stable_prefix);
+    }
+
+    // `ka` and `ya` are listing particles, not prefix endings: native かぎ…/
+    // やぎ… words stay whole instead of reading as `かgit…`/`やgit…`.
+    let lexicon = MemoryLexicon::new();
+    for (word, reading) in [
+        ("kagitsuru", "かぎつる"),
+        ("kagitsuketa", "かぎつけた"),
+        ("yagitsuru", "やぎつる"),
+    ] {
+        assert!(spans_of(word).is_empty(), "{word}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, word);
+        assert_eq!(live.view().reading, reading, "{word}");
+        assert_eq!(live.commit().text, reading, "{word}");
+    }
+}
+
+#[test]
+fn lowercase_hyphenated_romaji_converts_to_kana() {
+    for (input, reading, katakana, stable_prefix) in [
+        ("ime-ji", "いめーじ", "イメージ", None),
+        ("ime-zi", "いめーじ", "イメージ", None),
+        ("ime-jishita", "いめーじした", "イメージシタ", None),
+        (
+            "ime-jiwotsukuru",
+            "いめーじをつくる",
+            "イメージヲツクル",
+            None,
+        ),
+        ("api-ru", "あぴーる", "アピール", None),
+        ("api-ruwo", "あぴーるを", "アピールヲ", None),
+        // A trailing chōonpu is a word character, not an empty part.
+        ("ime-ji-", "いめーじー", "イメージー", None),
+        ("api-ru-", "あぴーるー", "アピールー", None),
+        ("info-me-sho-", "いんふぉーめーしょー", "インフォーメーショー", None),
+    ] {
+        assert!(spans_of(input).is_empty(), "{input}");
+        assert_eq!(romaji_to_hiragana(input), reading, "{input}");
+        assert_eq!(
+            hira_to_kata(&romaji_to_hiragana(input)),
+            katakana,
+            "{input}"
+        );
+        assert_mixed_typing(input, reading, stable_prefix);
+    }
+
+    // The trailing `n` of `shon` stays pending until the commit flushes it.
+    assert!(spans_of("info-me-shon").is_empty());
+    assert_eq!(romaji_to_hiragana("info-me-shon"), "いんふぉーめーしょん");
+    assert_eq!(hira_to_kata("いんふぉーめーしょん"), "インフォーメーション");
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "info-me-shon");
+    let view = live.view();
+    assert_eq!(view.reading, "いんふぉーめーしょ");
+    assert_eq!(view.pending_romaji, "n");
+    assert_eq!(live.commit().text, "いんふぉーめーしょん");
+
+    // A partial tail keeps the token ASCII, and the whole token turns into
+    // kana once the tail is romaji of its own.
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "ime-");
+    assert_eq!(live.view().reading, "ime-");
+    type_ascii(&mut live, &lexicon, "j");
+    assert_eq!(live.view().reading, "ime-j");
+    type_ascii(&mut live, &lexicon, "i");
+    assert_eq!(live.view().reading, "いめーじ");
+    assert_eq!(live.commit().text, "いめーじ");
+}
+
+#[test]
+fn punctuation_and_digits_around_hyphenated_romaji_convert_to_kana() {
+    let lexicon = MemoryLexicon::new();
+    for (input, reading, katakana) in [
+        ("ime-ji.", "いめーじ。", "イメージ。"),
+        ("ime-ji!", "いめーじ！", "イメージ！"),
+        ("ime-ji?", "いめーじ？", "イメージ？"),
+        ("(ime-ji)", "(いめーじ)", "(イメージ)"),
+        ("ime-ji123", "いめーじ123", "イメージ123"),
+        ("api-ru!", "あぴーる！", "アピール！"),
+        ("info-me-shon.", "いんふぉーめーしょん。", "インフォーメーション。"),
+    ] {
+        // No ASCII span may survive: `ime-` would otherwise eat the word.
+        assert!(spans_of(input).is_empty(), "{input}");
+        assert_eq!(romaji_to_hiragana(input), reading, "{input}");
+        assert_eq!(hira_to_kata(&romaji_to_hiragana(input)), katakana, "{input}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.view().reading, reading, "{input}");
+        assert_eq!(live.view().pending_romaji, "", "{input}");
+        assert_eq!(live.commit().text, reading, "{input}");
+    }
+
+    // Addresses, acronyms, and ASCII compounds keep their literal spelling.
+    for (input, spans, expected) in [
+        ("ime-ji.com", &["ime-ji.com"][..], "ime-ji.com"),
+        ("API-123", &["API-"][..], "API-123"),
+        ("UTF-8", &["UTF-"][..], "UTF-8"),
+        ("API2.0!?", &["API2."][..], "API2.0！？"),
+        ("kotoha-core.", &["kotoha-core"][..], "kotoha-core。"),
+        ("git-flow.", &["git-flow"][..], "git-flow。"),
+    ] {
+        assert_eq!(spans_of(input), spans, "{input}");
+        assert_eq!(romaji_to_hiragana(input), expected, "{input}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.view().reading, expected, "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
+}
+
+#[test]
+fn hyphenated_ascii_tokens_stay_literal() {
+    let lexicon = MemoryLexicon::new();
+    for (input, expected) in [
+        ("API-no", "API-の"),
+        ("IME-no", "IME-の"),
+        ("API-", "API-"),
+        ("API-123", "API-123"),
+        ("UTF-8", "UTF-8"),
+        ("git-no", "git-の"),
+        ("rust-no", "rust-の"),
+        ("git-flow", "git-flow"),
+        ("rust-lang", "rust-lang"),
+        ("kotoha-core", "kotoha-core"),
+        ("api-cli", "api-cli"),
+        // A trailing chōonpu never turns an ASCII compound into kana.
+        ("api-", "api-"),
+        ("git-flow-", "git-flow-"),
+        ("kotoha-core-", "kotoha-core-"),
+    ] {
+        assert_eq!(romaji_to_hiragana(input), expected, "{input}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.view().reading, expected, "{input}");
+        assert_eq!(live.view().pending_romaji, "", "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
+}
+
+#[test]
+fn plain_japanese_words_never_split_at_digraph_kana_or_bun() {
+    let lexicon = MemoryLexicon::new();
+    for (input, reading) in [
+        ("machi", "まち"),
+        ("machigai", "まちがい"),
+        ("machiawase", "まちあわせ"),
+        ("oshiete", "おしえて"),
+        ("oshaberi", "おしゃべり"),
+        ("bunshi", "ぶんし"),
+        ("bunsi", "ぶんし"),
+        ("bunka", "ぶんか"),
+        ("bunde", "ぶんで"),
+        ("bunmade", "ぶんまで"),
+        ("bungaku", "ぶんがく"),
+        ("okashi", "おかし"),
+        ("ramune", "らむね"),
+    ] {
+        assert!(spans_of(input).is_empty(), "{input}");
+        assert_eq!(romaji_to_hiragana(input), reading, "{input}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.view().reading, reading, "{input}");
+        assert_eq!(live.view().pending_romaji, "", "{input}");
+        assert_eq!(live.commit().text, reading, "{input}");
+    }
+
+    // Standalone technical tokens stay ASCII even though the prefix reads as
+    // Japanese romaji, so `bun` is a runtime rather than ぶん.
+    for word in ["bun", "mac", "os", "ok", "ng", "pc", "win"] {
+        assert!(EnglishDetector.is_english(word), "{word}");
+        assert_eq!(spans_of(word), [word], "{word}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, word);
+        assert_eq!(live.view().reading, word, "{word}");
+        assert_eq!(live.commit().text, word, "{word}");
+    }
+
+    // An uppercase acronym keeps its mixed-case split before は.
+    assert_eq!(spans_of("OShaLinux"), ["OS", "Linux"]);
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "OShaLinux");
+    assert_eq!(live.view().reading, "OSはLinux");
+    assert_eq!(live.commit().text, "OSはLinux");
+}
+
+#[test]
+fn hyphen_and_digraph_changes_keep_the_mixed_detection_regressions() {
+    for (input, spans) in [
+        ("githubnipushsi", &["github", "push"][..]),
+        ("degithubnipushsi", &["github", "push"][..]),
+        ("IMEwotsukau", &["IME"][..]),
+        ("GitHubdePR", &["GitHub", "PR"][..]),
+        ("APInoURL", &["API", "URL"][..]),
+        ("chromewokidou", &["chrome"][..]),
+        ("pythondewrite", &["python", "write"][..]),
+    ] {
+        assert_eq!(spans_of(input), spans, "{input}");
+    }
+
+    // `romaji_to_hiragana` only mixes on uppercase or separators, so the
+    // lowercase mixed cases are checked through the live session.
+    let lexicon = MemoryLexicon::new();
+    for (input, expected) in [
+        ("githubnipushsi", "githubにpushし"),
+        ("degithubnipushsi", "でgithubにpushし"),
+        ("IMEwotsukau", "IMEをつかう"),
+        ("GitHubdePR", "GitHubでPR"),
+        ("APInoURL", "APIのURL"),
+        ("chromewokidou", "chromeをきどう"),
+        ("pythondewrite", "pythonでwrite"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.view().reading, expected, "{input}");
+        assert_eq!(live.commit().text, expected, "{input}");
+    }
 }

@@ -30,7 +30,7 @@ pub fn import(input: &Path, history_db: &Path) -> Result<ImportSummary, Box<dyn 
     Ok(summary)
 }
 
-fn parse_row(line: &str) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
+pub(crate) fn parse_row(line: &str) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
     if line.trim().is_empty() || line.trim_start().starts_with('#') {
         return None;
     }

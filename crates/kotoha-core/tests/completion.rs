@@ -61,7 +61,7 @@ fn tab_completion_rejects_repeating_the_current_suffix() {
 }
 
 #[test]
-fn typo_correction_wins_only_when_original_path_is_unknown() {
+fn typo_correction_is_selectable_when_original_path_is_unknown() {
     let mut typo_lexicon = MemoryLexicon::new();
     typo_lexicon.insert("やっぱり", "やっぱり", 1, 1, 0);
 
@@ -73,9 +73,15 @@ fn typo_correction_wins_only_when_original_path_is_unknown() {
     );
 
     let mut typo_session = LiveSession::new();
-    let view = typo_session.push_kana("やぱり", &typo_lexicon);
-    assert_eq!(view.candidates[0], "やっぱり");
-    assert_eq!(view.display_text, "やっぱり");
+    typo_session.push_kana("やぱり", &typo_lexicon);
+    let view = typo_session.convert(&typo_lexicon);
+    assert_eq!(view.candidates[0], "やぱり");
+    assert!(
+        view.candidates
+            .iter()
+            .any(|candidate| candidate == "やっぱり")
+    );
+    assert_eq!(view.display_text, "やぱり");
 
     let mut clean_lexicon = MemoryLexicon::new();
     clean_lexicon.insert("やっぱり", "やっぱり", 1, 1, 0);

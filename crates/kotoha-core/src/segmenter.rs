@@ -2,7 +2,7 @@
 
 use crate::lattice::{Context, ConvertOptions, Lattice, LatticeNode, LatticePath};
 use crate::lexicon::Lexicon;
-use crate::romaji::{hira_to_kata, kata_to_hira};
+use crate::romaji::{RomajiOptions, hira_to_kata, kata_to_hira, romaji_to_hiragana_with_options};
 use kototok_core::{PreTokenizerConfig, ScriptClass, classify_char, pretokenize};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -180,6 +180,7 @@ pub(crate) fn collect_candidates(
         {
             push_unique_candidate(&mut candidates, surface);
         }
+        push_romaji_kana_candidates(lexicon, &mut candidates, &segment, &options, limit, context);
         SegmentCandidates {
             segment,
             candidates,
@@ -284,6 +285,14 @@ pub fn align_surface_segments(
         {
             push_unique_candidate(&mut candidates, surface);
         }
+        push_romaji_kana_candidates(
+            lexicon,
+            &mut candidates,
+            &segment,
+            &options,
+            limit,
+            Context::default(),
+        );
         segments.push(SegmentCandidates {
             segment,
             candidates,
@@ -296,6 +305,57 @@ fn push_unique_candidate(candidates: &mut Vec<String>, surface: String) {
     if !candidates.contains(&surface) {
         candidates.push(surface);
     }
+}
+
+/// Adds the non-English reading of an ASCII segment's romaji so English-shaped
+/// words stay convertible: `ime` also offers `IME`, いめ, and イメ.
+///
+/// Only readings that keep ASCII bytes are touched, so pure kana segments keep
+/// exactly the candidates they had before.
+fn push_romaji_kana_candidates(
+    lexicon: &dyn Lexicon,
+    candidates: &mut Vec<String>,
+    segment: &Segment,
+    options: &ConvertOptions<'_>,
+    limit: usize,
+    context: Context,
+) {
+    let reading = segment.reading.as_str();
+    if !reading.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+        return;
+    }
+    // An all-lowercase word is also a plausible acronym: `ime` -> `IME`.
+    if reading.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        push_unique_candidate(candidates, reading.to_ascii_uppercase());
+    }
+    let kana = romaji_to_hiragana_with_options(
+        reading,
+        RomajiOptions {
+            auto_english_mix: false,
+            ..RomajiOptions::default()
+        },
+    );
+    if kana.is_empty() || kana == reading || kana.bytes().all(|byte| byte.is_ascii()) {
+        return;
+    }
+    // A pure kana reading is also a dictionary lookup that may find kanji.
+    if !kana.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+        for path in Lattice.convert_with_context(
+            lexicon,
+            &kana,
+            limit,
+            ConvertOptions {
+                prefix_constraint: None,
+                forced_boundaries: &[],
+                ..options.clone()
+            },
+            context,
+        ) {
+            push_unique_candidate(candidates, path.surface);
+        }
+    }
+    push_unique_candidate(candidates, kana.clone());
+    push_unique_candidate(candidates, hira_to_kata(&kana));
 }
 
 fn make_segment(reading: &str, nodes: &[LatticeNode]) -> Segment {

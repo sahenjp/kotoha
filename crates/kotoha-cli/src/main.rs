@@ -11,8 +11,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(feature = "neural")]
 use hybrid::VerifiedSpan;
 use hybrid::{ContextHints, HistoryPair};
-use kotoha_config::KotohaConfig;
-use kotoha_context::{ContextManager, SpecialDictOptions};
+use kotoha_config::{CompositionStyle, KotohaConfig};
+use kotoha_context::{ContextManager, SpecialDictOptions, UserDict, UserDictEntry};
 use kotoha_core::{
     ConvertOptions, HistoryBoosts, Lattice, LatticePath, Lexicon, LiveSession, kata_to_hira,
     segment_path,
@@ -113,6 +113,13 @@ impl PromptFormatArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ConfigPreset {
+    Live,
+    Mozc,
+    Mozkey,
+}
+
 #[derive(Debug, Subcommand)]
 enum ConfigCommands {
     /// Print the resolved config.json path.
@@ -125,6 +132,29 @@ enum ConfigCommands {
     Set { key: String, value: String },
     /// Reset config.json to the complete documented defaults.
     Reset,
+    /// Apply an interactive conversion preset without touching dictionary paths.
+    Preset { preset: ConfigPreset },
+}
+
+#[derive(Debug, Subcommand)]
+enum UserDictCommands {
+    /// Print entries as JSON.
+    List,
+    /// Add or replace one entry.
+    Add {
+        reading: String,
+        surface: String,
+        #[arg(long)]
+        pos: Option<String>,
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// Remove one exact reading/surface pair.
+    Remove { reading: String, surface: String },
+    /// Import a Mozc user-dictionary TSV file.
+    ImportMozc { input: PathBuf },
+    /// Import accepted entries from a Mozkey history TSV file.
+    ImportMozkey { input: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -202,8 +232,17 @@ enum Commands {
     ImportMozkey {
         #[arg(long)]
         input: PathBuf,
+        /// History database path; defaults to the resolved Kotoha history path.
         #[arg(long)]
-        history_db: PathBuf,
+        history_db: Option<PathBuf>,
+    },
+    /// Inspect and edit the personal user dictionary.
+    UserDict {
+        /// Dictionary JSON path; defaults to the resolved Kotoha user dictionary path.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[command(subcommand)]
+        command: UserDictCommands,
     },
     /// Demonstrate per-keystroke live conversion for a romaji input.
     Live {
@@ -728,14 +767,135 @@ fn run() -> Result<(), Box<dyn Error>> {
             )
         }
         Commands::ImportMozkey { input, history_db } => {
+            let history_db = match history_db {
+                Some(path) => path,
+                None => default_history_db_path()?,
+            };
+            if let Some(parent) = history_db
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(parent)?;
+            }
             println!(
                 "{}",
                 serde_json::to_string(&mozkey::import(&input, &history_db)?)?
             );
             Ok(())
         }
+        Commands::UserDict { path, command } => user_dict_command(path, command),
         Commands::Live { dict, romaji } => live_command(&dict, &romaji),
     }
+}
+
+fn default_history_db_path() -> Result<PathBuf, Box<dyn Error>> {
+    let lookup = kotoha_config::env_lookup;
+    let config = KotohaConfig::default()
+        .with_env_overrides(lookup)
+        .expand_home(lookup);
+    let path = config
+        .history_path(lookup)
+        .ok_or("the resolved history database is in-memory; pass --history-db")?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(path)
+}
+
+fn default_user_dict_path() -> Result<PathBuf, Box<dyn Error>> {
+    let lookup = kotoha_config::env_lookup;
+    KotohaConfig::load()
+        .user_dict_path(lookup)
+        .ok_or_else(|| "no platform user dictionary path is available".into())
+}
+
+fn user_dict_command(
+    path: Option<PathBuf>,
+    command: UserDictCommands,
+) -> Result<(), Box<dyn Error>> {
+    let path = match path {
+        Some(path) => path,
+        None => default_user_dict_path()?,
+    };
+    let mut dict = UserDict::load(&path)?;
+    match command {
+        UserDictCommands::List => {
+            println!("{}", serde_json::to_string_pretty(dict.entries())?);
+        }
+        UserDictCommands::Add {
+            reading,
+            surface,
+            pos,
+            comment,
+        } => {
+            let added = dict.add_or_update(UserDictEntry {
+                reading,
+                surface,
+                pos: pos.unwrap_or_else(|| "名詞".to_owned()),
+                comment: comment.unwrap_or_default(),
+            });
+            if !added {
+                return Err("reading and surface must not be empty".into());
+            }
+            dict.save()?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({"entries": dict.entries().len()}))?
+            );
+        }
+        UserDictCommands::Remove { reading, surface } => {
+            let removed = dict.remove(&reading, &surface);
+            dict.save()?;
+            println!(
+                "{}",
+                serde_json::to_string(
+                    &serde_json::json!({"removed": removed, "entries": dict.entries().len()})
+                )?
+            );
+            if !removed {
+                return Err("no matching user dictionary entry".into());
+            }
+        }
+        UserDictCommands::ImportMozc { input } => {
+            let imported = dict.import_mozc_tsv(&std::fs::read_to_string(input)?);
+            dict.save()?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({"imported": imported}))?
+            );
+        }
+        UserDictCommands::ImportMozkey { input } => {
+            let mut imported = 0;
+            let mut skipped = 0;
+            for line in std::fs::read_to_string(input)?.lines() {
+                if let Some((reading, surface)) = mozkey::parse_row(line) {
+                    if dict.add_or_update(UserDictEntry {
+                        reading: reading.into_owned(),
+                        surface: surface.into_owned(),
+                        pos: "名詞".to_owned(),
+                        comment: String::new(),
+                    }) {
+                        imported += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                } else {
+                    skipped += 1;
+                }
+            }
+            dict.save()?;
+            println!(
+                "{}",
+                serde_json::to_string(
+                    &serde_json::json!({"imported": imported, "skipped": skipped})
+                )?
+            );
+        }
+    }
+    Ok(())
 }
 
 fn load_config_file_for_edit() -> Result<KotohaConfig, Box<dyn Error>> {
@@ -787,6 +947,21 @@ fn config_command(command: ConfigCommands) -> Result<(), Box<dyn Error>> {
             let path = kotoha_config::config_path()
                 .ok_or("no platform configuration path is available")?;
             println!("reset {}", path.display());
+        }
+        ConfigCommands::Preset { preset } => {
+            let mut config = load_config_file_for_edit()?;
+            config.composition_style = match preset {
+                ConfigPreset::Live => CompositionStyle::Live,
+                ConfigPreset::Mozc | ConfigPreset::Mozkey => CompositionStyle::Mozc,
+            };
+            config.auto_commit_on_sentence_end = false;
+            config.enable_history = true;
+            config.enable_auto_learning = true;
+            config.enable_predictions = true;
+            config.enable_typo_correction = true;
+            config.max_candidates = 9;
+            config.save()?;
+            println!("preset {}", config.composition_style.as_str());
         }
     }
     Ok(())

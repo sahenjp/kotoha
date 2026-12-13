@@ -14,6 +14,7 @@ extern "C" {
 }
 
 #include "json.h"
+#include "sentence_commit.h"
 
 namespace {
 using FfiString = std::unique_ptr<char, decltype(&kotoha_string_free)>;
@@ -203,8 +204,8 @@ int main(int argc, char **argv) {
         return fail("live kotoha_session_new returned null") ? 0 : 1;
     }
     view = typeAscii(liveSession, "kyou");
-    ok &= view.displayText == "今日" ||
-          fail("default live preedit is not 今日: " + view.displayText);
+    ok &= view.displayText == "きょう" ||
+          fail("default live preedit is not きょう: " + view.displayText);
     ok &= std::find(view.candidates.begin(), view.candidates.end(), "今日") !=
               view.candidates.end() ||
           fail("default live suggestions do not contain 今日");
@@ -322,6 +323,97 @@ int main(int argc, char **argv) {
                   fail("reload_config did not adopt max_candidates=12");
             std::remove(configPath.get());
         }
+    }
+
+    // 、 and 。 commit the sentence the moment they are typed. The frontend used
+    // to wait for the next key, which left 今日は、 sitting in the preedit when
+    // the user paused or pressed Enter.
+    {
+        auto typedWith = [&](const std::string &prefix, uint8_t ascii,
+                             kotoha::SessionViewData *out) {
+            kotoha_session_reset(session);
+            if (!prefix.empty()) {
+                typeAscii(session, prefix);
+            }
+            FfiString json(kotoha_session_key_ascii(session, ascii), &kotoha_string_free);
+            *out = json ? kotoha::parseSessionView(json.get()) : kotoha::SessionViewData{};
+            return kotoha::shouldAutoCommitOnPunctuation(*out, ascii);
+        };
+
+        kotoha::SessionViewData typed;
+        ok &= typedWith("kyouha", ',', &typed) || fail("、 did not auto-commit: " + typed.displayText);
+        ok &= typed.displayText == "きょうは、" || fail("、 did not stay in the reading: " + typed.displayText);
+        ok &= typedWith("kyouha", '.', &typed) || fail("。 did not auto-commit: " + typed.displayText);
+        ok &= typed.displayText == "きょうは。" || fail("。 did not stay in the reading: " + typed.displayText);
+        ok &= (typedWith("", ',', &typed) && typed.displayText == "、") ||
+              fail("a standalone 、 does not auto-commit");
+        ok &= (typedWith("", '.', &typed) && typed.displayText == "。") ||
+              fail("a standalone 。 does not auto-commit");
+        ok &= typedWith("tenkidesu", '.', &typed) && typedWith("imeeji", '.', &typed) ||
+              fail("a Japanese sentence end does not auto-commit");
+        // z, and z. are not sentence terminals: they keep composing.
+        ok &= !typedWith("z", '.', &typed) && typed.displayText == "…" ||
+              fail("z. committed a vertical ellipsis: " + typed.displayText);
+        ok &= !typedWith("z", ',', &typed) ||
+              fail("z, committed a Japanese quotation mark: " + typed.displayText);
+        // Numbers keep their punctuation until the figure is finished.
+        ok &= !typedWith("3", '.', &typed) || fail("3. auto-committed a decimal point");
+        ok &= typed.displayText == "3。" || fail("3. is not 3。: " + typed.displayText);
+        ok &= kotoha::numericTerminalContinuation(typed.displayText) ||
+              fail("3。 is not protected on the next-key fallback");
+        ok &= !typedWith("1", ',', &typed) || fail("1, auto-committed a thousands separator");
+        // Pure-ASCII identifiers keep their punctuation.
+        ok &= !typedWith("v1", '.', &typed) || fail("v1. auto-committed an identifier");
+        ok &= !typedWith("github", '.', &typed) || fail("github. auto-committed a domain");
+        ok &= typed.displayText == "github." || fail("github. is not github.: " + typed.displayText);
+
+        // The commit the frontend performs at that moment carries the terminal
+        // instead of dropping it from the sentence.
+        typedWith("kyouha", ',', &typed);
+        ok &= commitText(kotoha_session_commit(session)) == "きょうは、" ||
+              fail("、 commit dropped the punctuation");
+
+        // 3.14 and 1,000 survive: the digit extends the number instead of the
+        // punctuation splitting it.
+        kotoha_session_reset(session);
+        typeAscii(session, "3");
+        kotoha::SessionViewData decimal;
+        for (const char ch : std::string(".14")) {
+            FfiString json(kotoha_session_key_ascii(session, static_cast<uint8_t>(ch)),
+                           &kotoha_string_free);
+            decimal = json ? kotoha::parseSessionView(json.get()) : kotoha::SessionViewData{};
+        }
+        ok &= decimal.displayText == "3.14" || fail("3.14 lost its fraction: " + decimal.displayText);
+        kotoha_session_reset(session);
+        typeAscii(session, "1");
+        for (const char ch : std::string(",000")) {
+            FfiString json(kotoha_session_key_ascii(session, static_cast<uint8_t>(ch)),
+                           &kotoha_string_free);
+            decimal = json ? kotoha::parseSessionView(json.get()) : kotoha::SessionViewData{};
+        }
+        ok &= decimal.displayText == "1,000" || fail("1,000 lost its separator: " + decimal.displayText);
+
+        // Japanese mixed with ASCII still ends a sentence even though the
+        // reading finishes with a Latin letter.
+        kotoha::SessionViewData mixed;
+        mixed.valid = true;
+        mixed.displayText = "APIのURL。";
+        ok &= kotoha::shouldAutoCommitOnPunctuation(mixed, '.') ||
+              fail("APIのURL。 did not auto-commit");
+        mixed.pendingRomaji = "k";
+        ok &= !kotoha::shouldAutoCommitOnPunctuation(mixed, '.') ||
+              fail("a half-typed syllable auto-committed");
+        mixed.pendingRomaji.clear();
+        mixed.passthrough = true;
+        ok &= !kotoha::shouldAutoCommitOnPunctuation(mixed, '.') ||
+              fail("a passthrough focus auto-committed");
+        mixed.passthrough = false;
+        ok &= !kotoha::shouldAutoCommitOnPunctuation(mixed, '!') ||
+              fail("a key that yields no terminal auto-committed");
+        kotoha::SessionViewData direct;
+        direct.valid = true;
+        ok &= !kotoha::shouldAutoCommitOnPunctuation(direct, '.') ||
+              fail("an empty preedit auto-committed");
     }
 
     kotoha_session_set_context(session, "test-app", "secret", true);

@@ -847,7 +847,8 @@ mod tests {
         assert_eq!(kyou.display_text, "今日はいい天気です");
 
         let nau = evaluate_sandbox_with_context("nau", &config, None, &mut context);
-        assert!(nau.display_text.starts_with("なう("));
+        assert_eq!(nau.display_text, "なう");
+        assert!(nau.candidates.iter().any(|c| c.starts_with("なう(")));
 
         let default_alias = evaluate_sandbox_with_context("doyakonga", &config, None, &mut context);
         assert_ne!(default_alias.display_text, "水瀬いのり");

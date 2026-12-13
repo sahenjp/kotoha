@@ -1277,6 +1277,21 @@ mod tests {
     }
 
     #[test]
+    fn sentence_end_auto_commit_defaults_on() {
+        assert!(KotohaConfig::default().auto_commit_on_sentence_end);
+        assert!(
+            KotohaConfig::from_json("{}")
+                .unwrap()
+                .auto_commit_on_sentence_end
+        );
+        assert!(
+            !KotohaConfig::from_json(r#"{"auto_commit_on_sentence_end":false}"#)
+                .unwrap()
+                .auto_commit_on_sentence_end
+        );
+    }
+
+    #[test]
     fn get_set_roundtrip_validates_keys_and_values() {
         let mut config = KotohaConfig::default();
         assert!(KotohaConfig::all_keys().contains(&"max_candidates"));
