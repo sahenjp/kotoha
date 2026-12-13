@@ -3,11 +3,13 @@ from __future__ import annotations
 import ast
 import json
 import math
+from itertools import islice
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -653,6 +655,110 @@ class SchemaAndScalingTests(unittest.TestCase):
             self.assertNotIn("target", target_request)
             self.assertEqual(target_request["targets"], ["Y"])
 
+    def test_run_kotoha_dag_eval_requests_exclude_gold_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "fake-kotoha-cli"
+            log_path = root / "cli-log.jsonl"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"log_path = {str(log_path)!r}\n"
+                "lines = sys.stdin.read().splitlines()\n"
+                "with open(log_path, 'w', encoding='utf-8') as log:\n"
+                "    log.write(json.dumps({'argv': sys.argv[1:], 'stdin': lines}, ensure_ascii=False) + '\\n')\n"
+                "for line in lines:\n"
+                "    row = json.loads(line)\n"
+                "    print(json.dumps({\n"
+                "        'reading': row['input'],\n"
+                "        'nodes': [\n"
+                "            {'start_char': 0, 'end_char': 1, 'surface': 'ア'},\n"
+                "            {'start_char': 1, 'end_char': 2, 'surface': 'イ'},\n"
+                "        ],\n"
+                "        'edges': [{'src': 0, 'dst': 1, 'conn_cost': 0}],\n"
+                "    }, ensure_ascii=False))\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            rows = [
+                {"input": "あい", "output": "アイ", "left_context": "前", "app_domain": "generic"},
+                {"input": "かな", "output": "カナ", "left_context": "", "app_domain": "chat"},
+            ]
+            out_path = root / "eval-dags.jsonl"
+            modal_kotoha_scratch.run_kotoha_dag(
+                rows,
+                out_path,
+                binary=str(binary),
+                dict_path="unused.kdict",
+                workers=1,
+                chunk_size=2,
+                drop_invalid=False,
+                include_targets=False,
+            )
+            log = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+            requests = [json.loads(line) for line in log["stdin"]]
+            self.assertEqual(len(requests), 2)
+            for request in requests:
+                self.assertEqual(set(request), {"input", "context", "app_domain"})
+                self.assertNotIn("targets", request)
+                self.assertNotIn("expected", request)
+                self.assertNotIn("expected_output", request)
+            emitted = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([row["output"] for row in emitted], ["アイ", "カナ"])
+            self.assertEqual(emitted[0]["app_domain"], "generic")
+            self.assertEqual(emitted[1]["app_domain"], "chat")
+
+    def test_iter_shuffled_jsonl_batches_streams_multi_epoch_deterministically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            path.write_text(
+                "".join(json.dumps({"id": index}) + "\n" for index in range(7)),
+                encoding="utf-8",
+            )
+
+            def take_batches(count):
+                return [
+                    [row["id"] for row in batch]
+                    for batch in islice(
+                        modal_kotoha_scratch.iter_shuffled_jsonl_batches(
+                            path,
+                            batch_size=3,
+                            buffer_size=4,
+                            seed=19,
+                        ),
+                        count,
+                    )
+                ]
+
+            first = take_batches(4)
+            second = take_batches(4)
+            self.assertEqual(first, second)
+            self.assertTrue(all(len(batch) == 3 for batch in first))
+            flat = [item for batch in first for item in batch]
+            self.assertEqual(len(flat), 12)
+            self.assertLess(len(set(flat)), len(flat))
+
+            consumed = []
+
+            def tracked_read_jsonl(_path):
+                for index in range(7):
+                    consumed.append(index)
+                    yield {"id": index}
+
+            with mock.patch.object(
+                modal_kotoha_scratch,
+                "_read_jsonl",
+                side_effect=tracked_read_jsonl,
+            ):
+                batch = next(modal_kotoha_scratch.iter_shuffled_jsonl_batches(
+                    path,
+                    batch_size=3,
+                    buffer_size=4,
+                    seed=19,
+                ))
+            self.assertEqual(len(batch), 3)
+            self.assertLess(len(consumed), 7)
+
     def test_semi_markov_logZ_casts_bf16_to_float32_with_gradients(self):
         unary = torch.tensor([[1.0, 0.5]], dtype=torch.bfloat16, requires_grad=True)
         trans = torch.zeros((1, 1), dtype=torch.bfloat16, requires_grad=True)
@@ -812,6 +918,9 @@ class ModalContractTests(unittest.TestCase):
         source = source_path.read_text(encoding="utf-8")
         forbidden = "modal" + ".Volume"
         self.assertNotIn(forbidden, source)
+        self.assertIn("cargo build --release --no-default-features -p kotoha-cli", source)
+        for function_name in ("train_a100_80", "train_a100_40", "train_l40s"):
+            self.assertIn(f'name="{function_name}"', source)
         tree = ast.parse(source)
         offenders = [
             node for node in ast.walk(tree)
@@ -843,6 +952,7 @@ class ModalContractTests(unittest.TestCase):
         self.assertEqual(plan["gpu"], "L40S")
         self.assertEqual(plan["stage"], "lite")
         self.assertEqual(plan["modal"]["persistent_storage"], "none")
+        self.assertIn("--no-default-features", plan["modal"]["crate_build"])
         self.assertEqual(plan["http"]["accept_encoding"], "identity")
         self.assertIn("remote_gen", plan["modal"]["artifact_stream"])
 
