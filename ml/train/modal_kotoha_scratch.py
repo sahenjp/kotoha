@@ -19,7 +19,9 @@ import random
 import subprocess
 import sys
 import unicodedata
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 ML_ROOT = Path(__file__).resolve().parent.parent
@@ -406,22 +408,28 @@ def harvest_source_rows(
     return rows[:max_rows]
 
 
-def _dag_request_row(row: Mapping[str, Any]) -> dict[str, Any]:
+def _dag_request_row(row: Mapping[str, Any], *, include_targets: bool = True) -> dict[str, Any]:
     """Convert one harvested row to the CLI request schema.
 
-    The training corpus uses ``output`` while ``kotoha-cli dag`` labels gold
-    paths through ``expected`` or ``targets``. Other original keys stay useful
-    for debugging, but summary-triggering ``target``/``expected`` aliases are
-    removed; adding ``targets`` is what makes the CLI emit the full DAG plus
-    top-level ``gold_node_ids``.
+    Training rows use ``targets`` so the CLI emits gold paths. Evaluation rows
+    deliberately contain only the public inference fields; gold references stay
+    in the Python-side source row and are merged back after DAG extraction.
     """
-    request = dict(row)
     context = str(row.get("left_context") or row.get("context") or "")
+    if not include_targets:
+        return {
+            "input": str(row.get("input") or row.get("reading") or ""),
+            "context": context,
+            "app_domain": str(row.get("app_domain") or "generic"),
+        }
+
+    request = dict(row)
     if context and "context" not in request and "context_text" not in request:
         request["context"] = context
     output = str(row.get("output") or row.get("surface") or row.get("target") or "")
     request.pop("target", None)
     request.pop("expected", None)
+    request.pop("expected_output", None)
     if output and "targets" not in request:
         request["targets"] = [output]
     return request
@@ -433,9 +441,11 @@ def _run_kotoha_dag_chunk(
     binary: str,
     dict_path: str,
     extra_args: Sequence[str],
+    include_targets: bool,
 ) -> list[tuple[Mapping[str, Any], dict[str, Any]]]:
     request_lines = "".join(
-        json.dumps(_dag_request_row(row), ensure_ascii=False) + "\n" for row in rows
+        json.dumps(_dag_request_row(row, include_targets=include_targets), ensure_ascii=False) + "\n"
+        for row in rows
     )
     command = [binary, "dag", "--jsonl", "--dict", dict_path, *extra_args]
 
@@ -471,7 +481,7 @@ def _run_kotoha_dag_chunk(
 
 
 def run_kotoha_dag(
-    rows: Sequence[Mapping[str, Any]],
+    rows: Iterable[Mapping[str, Any]],
     out_path: str | Path,
     *,
     binary: str = REMOTE_CLI,
@@ -480,24 +490,21 @@ def run_kotoha_dag(
     chunk_size: int = DAG_CHUNK_SIZE,
     extra_args: Sequence[str] = DEFAULT_DAG_EXTRA_ARGS,
     drop_invalid: bool = True,
+    include_targets: bool = True,
 ) -> Path:
     """Run the lattice-DAG emitter and stream normalized JSONL rows to disk.
 
-    Rows are shard-preserving chunks of at most ``chunk_size`` inputs. Each
-    chunk is one subprocess, so worker processes never share stdin/stdout state
-    while ``ThreadPoolExecutor`` still overlaps dictionary extraction across
-    CPU cores. Training mode drops rows that have no gold path, overlong
-    readings, or degenerate lattices; evaluation mode can keep them so they are
-    scored as ordinary incorrect predictions.
+    Input rows are consumed lazily in chunks of at most ``chunk_size``. At most
+    ``workers`` chunk subprocesses and parsed chunk results are in flight, so a
+    full corpus is never materialized as parsed DAG dictionaries. Training mode
+    drops rows that have no gold path, overlong readings, or degenerate
+    lattices; evaluation mode can keep them so they are scored as ordinary
+    incorrect predictions.
     """
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
-    chunks = [tuple(rows[start : start + chunk_size]) for start in range(0, len(rows), chunk_size)]
-    if not chunks:
-        out_path.write_text("", encoding="utf-8")
-        return out_path
 
     def write_merged(handle: Any, merged_rows: Iterable[tuple[Mapping[str, Any], dict[str, Any]]]) -> int:
         kept = 0
@@ -509,36 +516,49 @@ def run_kotoha_dag(
                 continue
             combined = dict(dag_row)
             for key in ("input", "output", "left_context", "app_domain"):
-                combined.setdefault(key, source.get(key, ""))
+                if key in source:
+                    combined[key] = source.get(key, "")
+                else:
+                    combined.setdefault(key, "")
             handle.write(json.dumps(combined, ensure_ascii=False) + "\n")
             kept += 1
         return kept
 
+    def invoke_chunk(chunk: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], dict[str, Any]]]:
+        return _run_kotoha_dag_chunk(
+            chunk,
+            binary=binary,
+            dict_path=dict_path,
+            extra_args=tuple(extra_args),
+            include_targets=include_targets,
+        )
+
+    row_iterator = iter(rows)
+    chunk_iterator = iter(lambda: tuple(islice(row_iterator, chunk_size)), ())
     worker_count = max(1, int(workers))
     with out_path.open("w", encoding="utf-8") as handle:
-        if worker_count > 1 and len(chunks) > 1:
+        if worker_count > 1:
             with ThreadPoolExecutor(max_workers=worker_count) as pool:
-                for merged in pool.map(
-                    lambda chunk: _run_kotoha_dag_chunk(
-                        chunk,
-                        binary=binary,
-                        dict_path=dict_path,
-                        extra_args=tuple(extra_args),
-                    ),
-                    chunks,
-                ):
-                    write_merged(handle, merged)
+                pending: deque[Any] = deque()
+
+                def submit_next() -> bool:
+                    try:
+                        chunk = next(chunk_iterator)
+                    except StopIteration:
+                        return False
+                    pending.append(pool.submit(invoke_chunk, chunk))
+                    return True
+
+                for _ in range(worker_count):
+                    if not submit_next():
+                        break
+                while pending:
+                    future = pending.popleft()
+                    write_merged(handle, future.result())
+                    submit_next()
         else:
-            for chunk in chunks:
-                write_merged(
-                    handle,
-                    _run_kotoha_dag_chunk(
-                        chunk,
-                        binary=binary,
-                        dict_path=dict_path,
-                        extra_args=tuple(extra_args),
-                    ),
-                )
+            for chunk in chunk_iterator:
+                write_merged(handle, invoke_chunk(chunk))
     return out_path
 
 
@@ -552,6 +572,76 @@ def _read_jsonl(path: str | Path) -> Iterator[dict[str, Any]]:
         for line in handle:
             if line.strip():
                 yield json.loads(line)
+
+
+def _count_jsonl_lines(path: str | Path) -> int:
+    """Count JSONL rows without parsing large DAG objects."""
+    count = 0
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                count += 1
+    return count
+
+
+def iter_shuffled_jsonl_batches(
+    path: str | Path,
+    batch_size: int,
+    buffer_size: int = 2048,
+    seed: int | None = None,
+) -> Iterator[list[dict[str, Any]]]:
+    """Yield deterministic shuffle-buffered JSONL batches across repeated epochs.
+
+    The iterator owns at most ``buffer_size`` parsed rows internally, and even
+    including the yielded batch the live rows produced by the stream remain
+    bounded by that same capacity. Rows are randomly popped from a bounded
+    reservoir-style shuffle buffer, which is then refilled from the stream.
+    Because batch rows share that capacity, ``batch_size`` must not exceed
+    ``buffer_size``.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if buffer_size < 1:
+        raise ValueError("buffer_size must be positive")
+    if batch_size > buffer_size:
+        raise ValueError("batch_size must not exceed buffer_size")
+    rng = random.Random(seed)
+    pending: list[dict[str, Any]] = []
+    first_epoch = True
+
+    while True:
+        stream = iter(_read_jsonl(path))
+        stream_exhausted = False
+        reservoir: list[dict[str, Any]] = []
+
+        def fill_reservoir() -> None:
+            nonlocal stream_exhausted
+            target = buffer_size - len(pending)
+            while len(reservoir) < target and not stream_exhausted:
+                try:
+                    reservoir.append(next(stream))
+                except StopIteration:
+                    stream_exhausted = True
+
+        fill_reservoir()
+        if not reservoir and not pending:
+            if first_epoch:
+                return
+            return
+        first_epoch = False
+
+        while reservoir:
+            while reservoir and len(pending) < batch_size:
+                index = rng.randrange(len(reservoir))
+                item = reservoir[index]
+                reservoir[index] = reservoir[-1]
+                reservoir.pop()
+                pending.append(item)
+            if len(pending) == batch_size:
+                batch = pending
+                pending = []
+                yield batch
+                fill_reservoir()
 
 
 def _node_items(record: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -769,13 +859,28 @@ def _batched_values(values: Sequence[Any], size: int) -> Iterator[tuple[Any, ...
         yield tuple(values[start : start + size])
 
 
-def _training_texts(records: Sequence[Mapping[str, Any]]) -> Iterator[str]:
+def _training_texts(records: Iterable[Mapping[str, Any]]) -> Iterator[str]:
     for record in records:
         yield str(record.get("reading") or record.get("input") or "")
         yield str(record.get("surface") or record.get("output") or "")
         yield str(record.get("left_context") or record.get("context") or "")
         for node in _node_items(record):
             yield str(node.get("surface") or node.get("text") or "")
+
+
+def _source_texts(path: str | Path) -> Iterator[str]:
+    """Yield compact source-row text fields for tokenizer construction."""
+    for record in _read_jsonl(path):
+        yield str(record.get("input") or record.get("reading") or "")
+        yield str(record.get("output") or record.get("surface") or "")
+        yield str(record.get("left_context") or record.get("context") or "")
+
+
+def _jsonl_has_text_field(path: str | Path, *keys: str) -> bool:
+    for record in _read_jsonl(path):
+        if any(str(record.get(key) or "") for key in keys):
+            return True
+    return False
 
 
 def charlm_sequence_logprobs(
@@ -1307,6 +1412,7 @@ def train_scratch_pipeline(
     preset: Mapping[str, Any],
     stage: str,
     eval_dag_path: str | Path | None = None,
+    source_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Train Lite, both CharLMs, and fusion from harvested DAG records."""
     import torch
@@ -1323,8 +1429,8 @@ def train_scratch_pipeline(
         fusion_loss,
     )
 
-    records = list(_read_jsonl(dag_path))
-    if not records:
+    record_count = _count_jsonl_lines(dag_path)
+    if not record_count:
         raise RuntimeError("no DAG records survived harvesting and leak filtering")
     eval_records = list(_read_jsonl(eval_dag_path)) if eval_dag_path else []
     out_dir = Path(out_dir)
@@ -1339,12 +1445,20 @@ def train_scratch_pipeline(
     charlm_batch = stage_batch_size(preset, "charlm")
     fusion_batch_size = stage_batch_size(preset, "fusion")
 
-    # Frequency order is deterministic because record order is deterministic.
+    # Build the vocabulary from compact source rows when available. Parsing
+    # full DAG rows is only a fallback for direct local use of this function.
     from ml.train.kotoha_bi_crf import KotohaCharTokenizer
 
-    tokenizer = KotohaCharTokenizer.build_vocab_from_texts(_training_texts(records), max_vocab=6144)
+    if source_path is not None:
+        vocab_texts = _source_texts(source_path)
+        charlm_path: str | Path = source_path
+    else:
+        vocab_texts = _training_texts(_read_jsonl(dag_path))
+        charlm_path = dag_path
+    tokenizer = KotohaCharTokenizer.build_vocab_from_texts(vocab_texts, max_vocab=6144)
+    shuffle_buffer = int(preset.get("shuffle_buffer", 2048))
     metrics: dict[str, Any] = {
-        "records": len(records),
+        "records": record_count,
         "device": str(device),
         "vocab_size": tokenizer.vocab_size,
         "eval_rows": len(eval_records),
@@ -1366,9 +1480,14 @@ def train_scratch_pipeline(
     lite_steps = int(preset["lite_steps"])
     scheduler = make_cosine_scheduler(optimizer, lite_steps)
     losses: list[float] = []
+    lite_batches = iter_shuffled_jsonl_batches(
+        dag_path,
+        lite_batch,
+        buffer_size=shuffle_buffer,
+        seed=seed,
+    )
     for step in range(lite_steps):
-        offset = (step * lite_batch) % len(records)
-        batch_records = [records[(offset + index) % len(records)] for index in range(lite_batch)]
+        batch_records = next(lite_batches)
         batch = collate_dag_records(batch_records, tokenizer)
         with bf16_autocast(device):
             output = lite(batch)
@@ -1379,6 +1498,7 @@ def train_scratch_pipeline(
         optimizer.step()
         scheduler.step()
         losses.append(float(loss.detach().cpu()))
+    del lite_batches
     metrics["stages"]["lite"] = {
         "steps": lite_steps,
         "batch_size": lite_batch,
@@ -1401,14 +1521,7 @@ def train_scratch_pipeline(
 
     fwd = KotohaCharLM(FwdConfig(vocab_size=tokenizer.vocab_size)).to(device)
     rev = KotohaCharLM(RevConfig(vocab_size=tokenizer.vocab_size)).to(device)
-    sft_inputs: list[tuple[str, str, str]] = []
-    for record in records:
-        surface = str(record.get("surface") or record.get("output") or "")
-        context = str(record.get("left_context") or record.get("context") or "")
-        domain = str(record.get("app_domain") or "generic")
-        if surface:
-            sft_inputs.append((surface, context, domain))
-    if not sft_inputs:
+    if not _jsonl_has_text_field(charlm_path, "output", "surface"):
         raise RuntimeError("no CharLM examples were harvested")
     charlm_metrics: dict[str, Any] = {}
     charlm_steps = int(preset["charlm_steps"])
@@ -1417,13 +1530,24 @@ def train_scratch_pipeline(
         opt = torch.optim.AdamW(model.parameters(), lr=2e-4, weight_decay=0.01)
         char_scheduler = make_cosine_scheduler(opt, charlm_steps)
         direction_losses: list[float] = []
+        charlm_batches = iter_shuffled_jsonl_batches(
+            charlm_path,
+            charlm_batch,
+            buffer_size=shuffle_buffer,
+            seed=seed,
+        )
         for step in range(charlm_steps):
-            offset = (step * charlm_batch) % len(sft_inputs)
-            chosen_meta = [sft_inputs[(offset + index) % len(sft_inputs)] for index in range(charlm_batch)]
-            chosen = [
-                build_sft_example(tokenizer, surface, context, domain, direction)
-                for surface, context, domain in chosen_meta
-            ]
+            batch_records = next(charlm_batches)
+            chosen = []
+            for record in batch_records:
+                surface = str(record.get("output") or record.get("surface") or "")
+                if not surface:
+                    continue
+                context = str(record.get("left_context") or record.get("context") or "")
+                domain = str(record.get("app_domain") or "generic")
+                chosen.append(build_sft_example(tokenizer, surface, context, domain, direction))
+            if not chosen:
+                continue
             ids, labels, mask = collate_sft_examples(chosen)
             ids = ids.to(device)
             labels = labels.to(device)
@@ -1436,6 +1560,7 @@ def train_scratch_pipeline(
             opt.step()
             char_scheduler.step()
             direction_losses.append(float(loss.detach().cpu()))
+        del charlm_batches
         charlm_metrics[direction] = {
             "steps": charlm_steps,
             "batch_size": charlm_batch,
@@ -1446,7 +1571,6 @@ def train_scratch_pipeline(
         opt.zero_grad(set_to_none=True)
         del opt, char_scheduler, direction_losses
         cleanup_device_memory(device)
-    del sft_inputs
     metrics["stages"]["charlm"] = charlm_metrics
     cleanup_device_memory(device)
     if stage == "charlm":
@@ -1498,51 +1622,34 @@ def train_scratch_pipeline(
     fusion_scheduler = make_cosine_scheduler(fusion_opt, fusion_steps)
     fusion_losses: list[float] = []
     fusion_k = int(preset.get("fusion_k", 8))
-    scan_limit = min(len(records), max(fusion_batch_size * 16, fusion_steps * fusion_batch_size))
-    scan_batch = max(32, fusion_batch_size * 4)
-    candidate_rows: list[dict[str, Any]] = []
-    for start in range(0, scan_limit, scan_batch):
-        batch_records = records[start : start + scan_batch]
-        try:
-            candidate_rows.extend(extract_fusion_candidate_rows(
-                batch_records,
-                lite,
-                tokenizer,
-                device,
-                k=fusion_k,
-                include_gold=True,
-                require_reference=True,
-            ))
-        except (ValueError, IndexError, RuntimeError):
-            continue
-    if not candidate_rows:
-        raise RuntimeError("no valid lattice-listwise fusion batches could be extracted")
-    random.Random(seed).shuffle(candidate_rows)
+    fusion_batches = iter_shuffled_jsonl_batches(
+        dag_path,
+        fusion_batch_size,
+        buffer_size=shuffle_buffer,
+        seed=seed + 1,
+    )
     cleanup_device_memory(device)
 
     for step in range(fusion_steps):
-        offset = (step * fusion_batch_size) % len(candidate_rows)
-        chosen_rows = [
-            candidate_rows[(offset + index) % len(candidate_rows)]
-            for index in range(fusion_batch_size)
-        ]
-        batch_records = [row["record"] for row in chosen_rows]
-        with bf16_autocast(device):
-            fusion_batch = build_fusion_batch(
-                batch_records,
-                lite,
-                fwd,
-                rev,
-                tokenizer,
-                device,
-                k=fusion_k,
-                candidate_rows=chosen_rows,
-                grad_enabled=True,
-            )
-            if fusion_batch is None:
-                raise RuntimeError("cached lattice-listwise fusion batch became invalid")
-            crf_scores, fwd_logprobs, rev_logprobs, lengths, gold_idx = fusion_batch
-            loss = fusion_loss(crf_scores, fwd_logprobs, rev_logprobs, lengths, gold_idx, fusion).float()
+        batch_records = next(fusion_batches)
+        try:
+            with bf16_autocast(device):
+                fusion_batch = build_fusion_batch(
+                    batch_records,
+                    lite,
+                    fwd,
+                    rev,
+                    tokenizer,
+                    device,
+                    k=fusion_k,
+                    grad_enabled=True,
+                )
+                if fusion_batch is None:
+                    continue
+                crf_scores, fwd_logprobs, rev_logprobs, lengths, gold_idx = fusion_batch
+                loss = fusion_loss(crf_scores, fwd_logprobs, rev_logprobs, lengths, gold_idx, fusion).float()
+        except (ValueError, IndexError, RuntimeError):
+            continue
         fusion_opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
@@ -1550,17 +1657,21 @@ def train_scratch_pipeline(
         fusion_scheduler.step()
         fusion_losses.append(float(loss.detach().cpu()))
         del fusion_batch, crf_scores, fwd_logprobs, rev_logprobs, lengths, gold_idx, loss
+    del fusion_batches
+    if not fusion_losses:
+        raise RuntimeError("no valid lattice-listwise fusion batches could be extracted")
     metrics["stages"]["fusion"] = {
         "steps": len(fusion_losses),
         "batch_size": fusion_batch_size,
-        "candidate_rows": len(candidate_rows),
+        "candidate_rows": "streamed",
+        "stream_buffer": shuffle_buffer,
         "initial_loss": fusion_losses[0] if fusion_losses else None,
         "final_loss": fusion_losses[-1] if fusion_losses else None,
         "fusion_lr_final": fusion_opt.param_groups[0]["lr"],
         "backbone_lr_final": fusion_opt.param_groups[1]["lr"],
     }
     fusion_opt.zero_grad(set_to_none=True)
-    del candidate_rows, fusion_opt, fusion_scheduler, trainable_params
+    del fusion_opt, fusion_scheduler, trainable_params
     cleanup_device_memory(device)
     if eval_records:
         metrics["standard_dev_top1_acc"] = standard_top1_accuracy(
@@ -1612,17 +1723,26 @@ def run_remote_impl(payload: Mapping[str, Any]) -> Iterator[tuple[str, bytes]]:
         remote_root / "dev_dags.jsonl",
         workers=min(4, int(preset["workers"])),
         drop_invalid=False,
+        include_targets=False,
     )
     dag_path = run_kotoha_dag(
         rows,
         remote_root / "train_dags.jsonl",
         workers=int(preset["workers"]),
+        include_targets=True,
     )
     row_count = len(rows)
     del rows, eval_rows
     gc.collect()
     out_dir = remote_root / "out"
-    metrics = train_scratch_pipeline(dag_path, out_dir, preset, stage, eval_dag_path=eval_dag_path)
+    metrics = train_scratch_pipeline(
+        dag_path,
+        out_dir,
+        preset,
+        stage,
+        eval_dag_path=eval_dag_path,
+        source_path=source_path,
+    )
     metrics["harvest"] = {
         "dataset": DATASET_REPO,
         "shards": shard_names,
@@ -1669,7 +1789,7 @@ if modal is not None:  # pragma: no cover - exercised by live Modal runs
         .add_local_file(str(ML_ROOT / "train" / "kotoha_charlm.py"), f"{REMOTE_TRAIN_DIR}/kotoha_charlm.py", copy=True)
         .add_local_file(str(Path(__file__).resolve()), f"{REMOTE_TRAIN_DIR}/modal_kotoha_scratch.py", copy=True)
         .run_commands(
-            f"cd {REMOTE_REPO} && /root/.cargo/bin/cargo build --release -p kotoha-cli",
+            f"cd {REMOTE_REPO} && /root/.cargo/bin/cargo build --release --no-default-features -p kotoha-cli",
             "git clone --depth 1 https://github.com/google/mozc /opt/mozc-src",
             "mkdir -p /opt/sudachi && curl -fL -o /tmp/small_lex.zip http://sudachi.s3-website-ap-northeast-1.amazonaws.com/sudachidict-raw/20261015/small_lex.zip && curl -fL -o /tmp/core_lex.zip http://sudachi.s3-website-ap-northeast-1.amazonaws.com/sudachidict-raw/20261015/core_lex.zip && curl -fL -o /tmp/notcore_lex.zip http://sudachi.s3-website-ap-northeast-1.amazonaws.com/sudachidict-raw/20261015/notcore_lex.zip && unzip -q /tmp/small_lex.zip -d /opt/sudachi && unzip -q /tmp/core_lex.zip -d /opt/sudachi && unzip -q /tmp/notcore_lex.zip -d /opt/sudachi && rm -f /tmp/*_lex.zip",
             f"mkdir -p {mozc_dir} && cp /opt/mozc-src/src/data/dictionary_oss/* {mozc_dir}/ && cp /opt/mozc-src/src/data/rules/boundary.def /opt/mozc-src/src/data/rules/segmenter.def {mozc_dir}/",
@@ -1682,14 +1802,17 @@ if modal is not None:  # pragma: no cover - exercised by live Modal runs
         yield from run_remote_impl(payload)
 
     train_a100_80 = _app.function(
+        name="train_a100_80",
         gpu="A100-80GB", timeout=8 * 60 * 60, cpu=8, memory=65536,
         max_containers=1, is_generator=True,
     )(_remote_entry)
     train_a100_40 = _app.function(
+        name="train_a100_40",
         gpu="A100-40GB", timeout=8 * 60 * 60, cpu=8, memory=65536,
         max_containers=1, is_generator=True,
     )(_remote_entry)
     train_l40s = _app.function(
+        name="train_l40s",
         gpu="L40S", timeout=8 * 60 * 60, cpu=8, memory=49152,
         max_containers=1, is_generator=True,
     )(_remote_entry)
@@ -1720,7 +1843,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
         },
         "modal": {
             "image": "debian-slim + rust/cargo + torch + numpy + httpx + zstandard + mozc/sudachi unified dictionary",
-            "crate_build": "cargo build --release -p kotoha-cli",
+            "crate_build": "cargo build --release --no-default-features -p kotoha-cli",
             "dictionary": REMOTE_DICT,
             "persistent_storage": "none",
             "artifact_stream": "remote_gen, 16 MiB chunks, sha256 manifest",
