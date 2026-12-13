@@ -687,6 +687,47 @@ impl KotohaConfig {
         }
     }
 
+    /// Model candidates in priority order, with user data before system data.
+    pub fn model_candidates_with(&self, lookup: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(dir) = data_dir_with(&lookup) {
+            dirs.push(dir);
+        }
+        if cfg!(windows) {
+            if let Some(dir) = lookup("PROGRAMDATA").and_then(trimmed_path) {
+                dirs.push(dir.join("kotoha"));
+            }
+            if let Some(dir) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+            {
+                dirs.push(dir);
+            }
+        } else if cfg!(target_os = "macos") {
+            dirs.push(PathBuf::from("/Library/Application Support/kotoha"));
+        } else {
+            dirs.push(PathBuf::from("/usr/share/kotoha"));
+            dirs.push(PathBuf::from("/usr/local/share/kotoha"));
+        }
+        let mut candidates = Vec::new();
+        for dir in dirs {
+            for name in ["kotoha-standard.gguf", "kotoha-lite.gguf"] {
+                candidates.push(dir.join(name));
+                candidates.push(dir.join("models").join(name));
+            }
+        }
+        candidates
+    }
+
+    /// Resolve an explicit model or discover an installed model.
+    pub fn resolve_model_path(&self, lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+        self.model_path.clone().or_else(|| {
+            self.model_candidates_with(lookup)
+                .into_iter()
+                .find(|p| p.is_file())
+        })
+    }
+
     /// An explicit dictionary path or a dictionary beside the configuration file.
     pub fn user_dict_path(&self, lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
         self.user_dict_path
@@ -983,6 +1024,37 @@ mod tests {
                 .find(|(candidate, _)| candidate == key)
                 .map(|(_, value)| value.clone())
         }
+    }
+
+    #[test]
+    fn discovers_models_and_honours_explicit_path() {
+        let root = std::env::temp_dir().join(format!("kotoha-model-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = if cfg!(target_os = "macos") {
+            root.join("Library/Application Support/kotoha")
+        } else {
+            root.join("kotoha")
+        };
+        std::fs::create_dir_all(data.join("models")).unwrap();
+        let lookup = |key: &str| match key {
+            "HOME" | "XDG_DATA_HOME" | "LOCALAPPDATA" => Some(root.to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let mut config = KotohaConfig::default();
+        let explicit = root.join("missing.gguf");
+        config.model_path = Some(explicit.clone());
+        assert_eq!(config.resolve_model_path(lookup), Some(explicit));
+        config.model_path = None;
+        let candidates = config.model_candidates_with(lookup);
+        if candidates.iter().all(|path| !path.is_file()) {
+            assert_eq!(config.resolve_model_path(lookup), None);
+        }
+        let lite = data.join("kotoha-lite.gguf");
+        let standard = data.join("models/kotoha-standard.gguf");
+        std::fs::write(&lite, b"").unwrap();
+        std::fs::write(&standard, b"").unwrap();
+        assert_eq!(config.resolve_model_path(lookup), Some(standard));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -185,7 +185,7 @@ kotoha-cli config reset
 | Key | Meaning |
 | --- | --- |
 | `dict_path` | compiled dictionary; `null` uses the lookup order above |
-| `model_path` | GGUF checkpoint; `null` disables the neural stage |
+| `model_path` | GGUF checkpoint; `null` enables automatic model discovery |
 | `prompt_format` | `auto`, `kotoha_zenz`, `kotoha_v1`, or `zenz_v3` |
 | `ngl` | `0` selects CPU only, a positive value selects the best available backend for Lite and Standard |
 | `threads` | CPU threads for inference |
@@ -262,7 +262,7 @@ public catalog from OpenRouter when you enable catalog updates.
 | Kotoha missing from `fcitx5-configtool` | `/usr/lib/fcitx5/kotoha.so` not installed, or Fcitx5 not restarted |
 | No candidate window while typing | expected: inline live conversion remains visible, and the candidate list opens only in explicit selection, which `Space`/`Henkan`, `Tab`, or `Down` can start |
 | Slow addon startup | the addon is loading the GGUF; check the Fcitx5 log |
-| No neural preview | check that `enable_neural` is true and `model_path` points to a readable, supported GGUF file |
+| No neural preview | check that `enable_neural` is true and an installed or explicitly configured GGUF file is readable |
 
 Keyboard behaviour while composing: inline live conversion stays visible while
 typing, and no candidate list appears until `Space`/`Henkan`, `Tab`, or `Down`
@@ -299,3 +299,5 @@ sentence-ending `。`, `！`, or `？` does the same unless the key is closing o
 continuation punctuation. Turning Kotoha off, switching input methods, or moving
 focus away commits the current composition instead of discarding it.
 `Zenkaku_Hankaku` is left to Fcitx5's global trigger binding.
+
+Optional `kotoha-lite.gguf` and `kotoha-standard.gguf` models are installed and detected automatically when included in the package. Supply a GGUF file or directory with `--model PATH` (Linux/macOS) or `-ModelPath PATH` (Windows).

@@ -1,5 +1,16 @@
 #!/bin/bash
 set -euo pipefail
+model=
+while (($#)); do
+    case $1 in
+        --model) [[ $# -ge 2 ]] || { echo '--model requires a path' >&2; exit 1; }; model=$2; shift ;;
+        *) echo "Unknown argument: $1" >&2; exit 1 ;;
+    esac
+    shift
+done
+if [[ -n $model && ! -d $model && ( ! -f $model || $model != *.gguf ) ]]; then
+    echo "Model must be a GGUF file or directory: $model" >&2; exit 1
+fi
 here=$(cd "$(dirname "$0")" && pwd)
 app="$here/Kotoha.app"
 if [[ ! -d $app ]]; then app="$here/../../dist/Kotoha.app"; fi
@@ -34,5 +45,14 @@ if [[ -f $resources/mozc.kdict ]]; then
 elif [[ ! -f $data/mozc.kdict ]]; then
     echo "Copy a compiled mozc.kdict to $data before typing."
 fi
+if [[ -n $model ]]; then
+    if [[ -d $model ]]; then models=("$model"/*.gguf); else models=("$model"); fi
+else
+    models=("$resources"/*.gguf "$here"/*.gguf)
+fi
+for model_file in "${models[@]}"; do
+    [[ -f $model_file ]] || continue
+    [[ $model_file -ef $data/${model_file##*/} ]] || install -m644 "$model_file" "$data/"
+done
 "$installed/Contents/MacOS/KotohaIME" --register
 echo 'Open System Settings > Keyboard > Text Input > Edit, then add Kotoha under Japanese.'

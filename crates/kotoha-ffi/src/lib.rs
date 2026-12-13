@@ -267,8 +267,8 @@ impl KotohaEngine {
         neural: Option<Arc<WorkerEngine>>,
     ) -> Result<Self, DictError> {
         let mut engine = Self::open(path, config.history_path(env_lookup), neural)?;
-        engine.prompt_format =
-            resolve_prompt_format(config.prompt_format, config.model_path.as_deref());
+        let model_path = config.resolve_model_path(env_lookup);
+        engine.prompt_format = resolve_prompt_format(config.prompt_format, model_path.as_deref());
         engine.watch_config = true;
         engine.config = config.clone();
         refresh_model_catalog(config);
@@ -1722,7 +1722,7 @@ fn load_neural(config: &KotohaConfig) -> Option<Arc<WorkerEngine>> {
     if !config.enable_neural {
         return None;
     }
-    let path = config.model_path.clone()?;
+    let path = config.resolve_model_path(env_lookup)?;
     if !path.is_file() {
         warn(format_args!(
             "model {} is not a file; continuing without the neural rescorer",
@@ -3158,7 +3158,8 @@ mod tests {
         let path = fixture_path();
         let engine = engine_for(&path, None);
         let session = session_for(engine);
-        for (raw, kana, kata) in [("ime", "いめ", "イメ"), ("github", "ぎてゅb", "ギテュb")] {
+        for (raw, kana, kata) in [("ime", "いめ", "イメ"), ("github", "ぎてゅb", "ギテュb")]
+        {
             let upper = raw.to_ascii_uppercase();
             let live = unsafe { type_text(session, raw) };
             assert_eq!(live["reading"], raw, "{raw}");
@@ -4576,20 +4577,20 @@ mod tests {
             }),
             None
         );
-        assert_eq!(
-            resolve_history_path_from(|key| match key {
-                "XDG_DATA_HOME" => Some("/var/data".to_owned()),
-                _ => None,
-            }),
-            Some(PathBuf::from("/var/data/kotoha/history.db"))
-        );
-        assert_eq!(
-            resolve_history_path_from(|key| match key {
-                "HOME" => Some("/home/tester".to_owned()),
-                _ => None,
-            }),
-            Some(PathBuf::from("/home/tester/.local/share/kotoha/history.db"))
-        );
+        let resolved = resolve_history_path_from(|key| match key {
+            "XDG_DATA_HOME" => Some("/var/data".to_owned()),
+            "HOME" => Some("/home/tester".to_owned()),
+            "LOCALAPPDATA" => Some("C:/local".to_owned()),
+            _ => None,
+        });
+        let expected = if cfg!(target_os = "macos") {
+            PathBuf::from("/home/tester/Library/Application Support/kotoha/history.db")
+        } else if cfg!(windows) {
+            PathBuf::from("C:/local").join("kotoha").join("history.db")
+        } else {
+            PathBuf::from("/var/data/kotoha/history.db")
+        };
+        assert_eq!(resolved, Some(expected));
         assert_eq!(resolve_history_path_from(|_| None), None);
     }
 

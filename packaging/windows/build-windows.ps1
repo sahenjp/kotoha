@@ -3,6 +3,7 @@ param(
     [switch]$WithNeural,
     [switch]$NoNeural,
     [switch]$Installer,
+    [string]$ModelPath,
     [string]$LlamaIncludeDir = $env:LLAMA_INCLUDE_DIR,
     [string]$LlamaLibDir = $env:LLAMA_LIB_DIR,
     [string]$Configuration = 'Release'
@@ -97,6 +98,22 @@ Copy-Item (Join-Path $ScriptDir 'install.ps1') $Dist
 Copy-Item (Join-Path $ScriptDir 'uninstall.ps1') $Dist
 Copy-Item (Join-Path $ScriptDir 'config.json.example') (Join-Path $Dist 'config.json.example')
 Copy-Item (Join-Path $ScriptDir 'INSTALL_WINDOWS.md') (Join-Path $Dist 'INSTALL_WINDOWS.md')
+
+$dict = Join-Path $Root 'data\mozc.kdict'
+if (Test-Path -LiteralPath $dict -PathType Leaf) { Copy-Item $dict $Dist }
+if ($ModelPath) {
+    if (Test-Path -LiteralPath $ModelPath -PathType Container) {
+        Get-ChildItem -LiteralPath $ModelPath -Filter '*.gguf' -File | Copy-Item -Destination $Dist -Force
+    } elseif ((Test-Path -LiteralPath $ModelPath -PathType Leaf) -and $ModelPath.EndsWith('.gguf', [StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -LiteralPath $ModelPath -Destination $Dist -Force
+    } else { throw "ModelPath must be a GGUF file or directory: $ModelPath" }
+} else {
+    foreach ($dir in @((Join-Path $Root 'data\models'), (Join-Path $Root 'data'))) {
+        if (Test-Path -LiteralPath $dir -PathType Container) {
+            Get-ChildItem -LiteralPath $dir -Filter 'kotoha-*.gguf' -File | Copy-Item -Destination $Dist -Force
+        }
+    }
+}
 
 if ($Installer) {
     $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue

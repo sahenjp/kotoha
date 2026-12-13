@@ -17,7 +17,7 @@ pkgver=0.1.0
 pkgrel=12
 pkgdesc='Japanese input method for Fcitx5: Rust-Mozc lattice with an optional local GGUF verifier'
 arch=('x86_64')
-url='https://github.com/kotoha-ime/kotoha'
+url='https://github.com/sahenjp/kotoha'
 license=('MIT')
 depends=('fcitx5' 'llama-cpp' 'sqlite' 'libglvnd')
 makedepends=('rust' 'cargo' 'cmake' 'ninja' 'gcc')
@@ -74,6 +74,11 @@ package() {
     install -Dm644 "$_srcroot/packaging/config.json.example" \
         "$pkgdir/usr/share/kotoha/config.json.example"
     install -Dm644 "$_srcroot/packaging/INSTALL.md" "$pkgdir/usr/share/doc/kotoha/INSTALL.md"
+
+    for model in "$_srcroot"/data/models/*.gguf "$_srcroot"/data/*.gguf; do
+        [[ -f $model ]] || continue
+        install -Dm644 "$model" "$pkgdir/usr/share/kotoha/${model##*/}"
+    done
 
     if [[ -f "$_srcroot/data/mozc.kdict" ]]; then
         install -Dm644 "$_srcroot/data/mozc.kdict" "$pkgdir/usr/share/kotoha/mozc.kdict"

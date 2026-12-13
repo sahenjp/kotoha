@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'kotoha')
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'kotoha'),
+    [string]$ModelPath
 )
 
 Set-StrictMode -Version Latest
@@ -21,6 +22,17 @@ Get-ChildItem $SourceDir -Filter '*.dll' | Copy-Item -Destination $InstallDir -F
 Copy-Item (Join-Path $SourceDir 'kotoha-cli.exe') $InstallDir -Force
 $settings = Join-Path $SourceDir 'kotoha-settings.exe'
 if (Test-Path $settings) { Copy-Item $settings $InstallDir -Force }
+
+foreach ($pattern in @('*.gguf', 'mozc.kdict')) {
+    Get-ChildItem -LiteralPath $SourceDir -Filter $pattern -File | Where-Object { $_.DirectoryName -ne [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') } | Copy-Item -Destination $InstallDir -Force
+}
+if ($ModelPath) {
+    if (Test-Path -LiteralPath $ModelPath -PathType Container) {
+        Get-ChildItem -LiteralPath $ModelPath -Filter '*.gguf' -File | Copy-Item -Destination $InstallDir -Force
+    } elseif ((Test-Path -LiteralPath $ModelPath -PathType Leaf) -and $ModelPath.EndsWith('.gguf', [StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -LiteralPath $ModelPath -Destination $InstallDir -Force
+    } else { throw "ModelPath must be a GGUF file or directory: $ModelPath" }
+}
 
 $configDir = Join-Path $env:APPDATA 'kotoha'
 $configPath = Join-Path $configDir 'config.json'
@@ -47,6 +59,14 @@ if ($configWasCreated -and
     } else {
         $configObject | Add-Member -NotePropertyName dict_path -NotePropertyValue $dictPath
     }
+    $installedModel = @('kotoha-standard.gguf', 'kotoha-lite.gguf') | ForEach-Object {
+        $candidate = Join-Path $InstallDir $_
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
+    } | Select-Object -First 1
+    if ($installedModel) {
+        if ($configObject.PSObject.Properties['model_path']) { $configObject.model_path = $installedModel }
+        else { $configObject | Add-Member -NotePropertyName model_path -NotePropertyValue $installedModel }
+    }
     $configObject | ConvertTo-Json -Depth 16 | Set-Content -Encoding UTF8 $configPath
 }
 
@@ -56,4 +76,4 @@ if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed with exit code $LASTEXITCODE" 
 
 Write-Host "Kotoha was installed to $InstallDir."
 Write-Host 'Sign out and sign in again (or restart the applications you use) so they pick up the new input method.'
-Write-Host "Compile or copy a dictionary to $dictPath, then edit $configPath if you use a neural GGUF model."
+Write-Host "Compile or copy a dictionary to $dictPath, if no dictionary was included."

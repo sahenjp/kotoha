@@ -66,7 +66,7 @@ Kotoha needs a compiled `mozc.kdict`. Compile one with `kotoha-cli.exe` or copy 
 %LOCALAPPDATA%\kotoha\mozc.kdict
 ```
 
-The dictionary path can also be changed in `%APPDATA%\kotoha\config.json` with `kotoha-settings.exe` or `kotoha-cli.exe config set dict_path <path>`. For a `-WithNeural` build, set `model_path` to the full path of `kotoha-lite.gguf` (lightweight CPU model) or `kotoha-standard.gguf` (higher accuracy) and set `enable_neural` to `true`. Set `model_path` to `null` or `enable_neural` to `false` for the lightweight lattice-only configuration. Scriptable configuration examples:
+The dictionary path can also be changed in `%APPDATA%\kotoha\config.json` with `kotoha-settings.exe` or `kotoha-cli.exe config set dict_path <path>`. For a `-WithNeural` build, set `enable_neural` to `true`. Leave `model_path` as `null` to discover an installed model automatically, or set it to the full path of a GGUF file. Set `enable_neural` to `false` for lattice-only conversion. Scriptable configuration examples:
 
 ```powershell
 .\kotoha-cli.exe config show
@@ -105,8 +105,10 @@ Configuration and history are preserved by default. To remove `%APPDATA%\kotoha`
 | --- | --- |
 | Kotoha does not appear in Windows Settings | confirm `regsvr32` completed successfully, then sign out and sign in again |
 | The IME types romaji without conversion | `%LOCALAPPDATA%\kotoha\mozc.kdict` is missing or invalid |
-| No neural preview | confirm that the build was made with `-WithNeural`, the llama runtime DLLs are next to `kotoha_ffi.dll`, and `model_path` is valid |
+| No neural preview | confirm that the build was made with `-WithNeural`, the llama runtime DLLs are next to `kotoha_ffi.dll`, and an installed or explicitly configured model is readable |
 | Candidate window does not follow the caret | the application may not implement the optional TSF caret rectangle interface; input still works |
 | Password fields behave normally | this is intentional: Kotoha disables composition and does not inspect surrounding text in password or PIN fields |
 
 For registration diagnostics, run `regsvr32` without `/s` against `%LOCALAPPDATA%\kotoha\kotoha_tsf.dll` and read the displayed error.
+
+Optional `kotoha-lite.gguf` and `kotoha-standard.gguf` models are installed and detected automatically when included in the package. Supply a GGUF file or directory with `--model PATH` (Linux/macOS) or `-ModelPath PATH` (Windows).

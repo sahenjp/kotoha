@@ -29,6 +29,10 @@ swiftc -swift-version 5 -O -module-name KotohaIME -I frontends/macos/Sources/CKo
 for tool in kotoha-cli kotoha-settings; do install -m755 "$release/$tool" "$contents/Helpers/$tool"; done
 install -m644 packaging/config.json.example "$contents/Resources/"
 if [[ -f data/mozc.kdict ]]; then install -m644 data/mozc.kdict "$contents/Resources/"; fi
+for model in data/models/kotoha-*.gguf data/kotoha-*.gguf; do
+    [[ -f $model ]] || continue
+    install -m644 "$model" "$contents/Resources/"
+done
 for binary in "$frameworks/libkotoha_ffi.dylib" "$contents/Helpers/"*; do codesign --force --sign - "$binary"; done
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
@@ -42,6 +46,11 @@ if [[ -f $contents/Resources/mozc.kdict ]]; then
     ln -s '/Library/Input Methods/Kotoha.app/Contents/Resources/mozc.kdict' \
         "$pkgroot/Library/Application Support/kotoha/mozc.kdict"
 fi
+for model in "$contents"/Resources/*.gguf; do
+    [[ -f $model ]] || continue
+    mkdir -p "$pkgroot/Library/Application Support/kotoha"
+    ln -s "/Library/Input Methods/Kotoha.app/Contents/Resources/${model##*/}" "$pkgroot/Library/Application Support/kotoha/${model##*/}"
+done
 for tool in kotoha-cli kotoha-settings; do
     ln -s "/Library/Input Methods/Kotoha.app/Contents/Helpers/$tool" "$pkgroot/usr/local/bin/$tool"
 done

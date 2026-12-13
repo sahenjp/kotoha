@@ -14,10 +14,7 @@
 
 #ifdef __MINGW32__
 // mingw-w64 declares the input-scope GUIDs in headers but some releases do
-// not carry them in libuuid. Supply the two definitions used here.
-extern "C" const GUID GUID_PROP_INPUTSCOPE = {
-    0x1713dd5a, 0x68e7, 0x4a5b,
-    {0x9a, 0xf6, 0x59, 0x2a, 0x59, 0x5c, 0x77, 0x8d}};
+// not carry IID_ITfInputScope in libuuid.
 extern "C" const GUID IID_ITfInputScope = {
     0xfde1eaee, 0x6924, 0x4cdf,
     {0x91, 0xe7, 0xda, 0x38, 0xcf, 0xf5, 0x55, 0x9d}};
@@ -31,6 +28,9 @@ extern "C" const GUID IID_ITfTextInputProcessorEx = {
 
 namespace kotoha {
 namespace {
+
+constexpr GUID kGuidPropInputScope = {0x1713dd5a, 0x68e7, 0x4a5b,
+    {0x9a, 0xf6, 0x59, 0x2a, 0x59, 0x5c, 0x77, 0x8d}};
 
 constexpr wchar_t kMessageClassName[] = L"KotohaTextServiceMessageWindow";
 constexpr UINT WM_KOTOHA_NEURAL_RESULT = WM_APP + 1;
@@ -588,7 +588,7 @@ HRESULT KotohaTextService::GetSurroundingEditSession(TfEditCookie editCookie,
     }
 
     ITfReadOnlyProperty *inputScopeProperty = nullptr;
-    if (SUCCEEDED(context->GetAppProperty(GUID_PROP_INPUTSCOPE, &inputScopeProperty)) &&
+    if (SUCCEEDED(context->GetAppProperty(kGuidPropInputScope, &inputScopeProperty)) &&
         inputScopeProperty) {
         VARIANT value;
         VariantInit(&value);

@@ -1,7 +1,7 @@
 [project]
 name = "kotoha-ml"
 version = "0.1.0"
-description = "Python benchmarking and evaluation tooling for Kotoha"
+description = "Training scripts for Kotoha Lite and Kotoha Standard GGML models"
 requires-python = ">=3.11"
 dependencies = [
     "httpx",

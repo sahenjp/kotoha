@@ -14,9 +14,6 @@ SolidCompression=yes
 [Files]
 Source: "..\..\dist\kotoha-windows-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Source: "..\..\dist\kotoha-windows-x64\config.json.example"; DestDir: "{userappdata}\kotoha"; DestName: "config.json"; Flags: onlyifdoesntexist uninsneveruninstall
-#ifexist "..\..\data\mozc.kdict"
-Source: "..\..\data\mozc.kdict"; DestDir: "{app}"; Flags: ignoreversion
-#endif
 
 [Icons]
 Name: "{group}\Kotoha Settings"; Filename: "{app}\kotoha-settings.exe"

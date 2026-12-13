@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
     cat <<'HELP'
 Usage: install.sh [--prefix PATH] [--no-neural] [--dict PATH] [--skip-build]
-                  [--arch-pkg] [--dry-run] [--help]
+                  [--model PATH] [--arch-pkg] [--dry-run] [--help]
 Install Kotoha for Fcitx5. Source builds default to /usr/local. On Arch a
 local package is preferred (/usr). --no-neural selects a source build.
 --skip-build reuses target/release and target/fcitx5-install.
@@ -16,12 +16,13 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 prefix=/usr/local
 explicit=false arch=false dry=false skip=false no_neural=false
 dict=
+model=
 while (($#)); do
     case $1 in
         --help) usage; exit ;;
-        --prefix|--dict)
+        --prefix|--dict|--model)
             [[ -n ${2:-} && $2 != --* ]] || fail "$1 requires a path"
-            if [[ $1 == --dict ]]; then dict=$(realpath -m -- "$2"); else prefix=$2; explicit=true; fi
+            if [[ $1 == --dict ]]; then dict=$(realpath -m -- "$2"); elif [[ $1 == --model ]]; then model=$(realpath -m -- "$2"); else prefix=$2; explicit=true; fi
             shift ;;
         --no-neural) no_neural=true ;;
         --skip-build) skip=true ;;
@@ -104,6 +105,21 @@ else
     if ((EUID != 0)); then dest="${XDG_DATA_HOME:-$HOME/.local/share}/kotoha/mozc.kdict"; fi
     if [[ ! $dict -ef $dest ]]; then run install -Dm644 -- "$dict" "$dest"; fi
 fi
+models=()
+if [[ -n $model ]]; then
+    if [[ -d $model ]]; then models=("$model"/*.gguf)
+    elif [[ -f $model && $model == *.gguf ]]; then models=("$model")
+    else fail "model must be a GGUF file or directory: $model"; fi
+else
+    models=("$root"/data/models/*.gguf "$root"/data/*.gguf)
+fi
+dest_dir="$prefix/share/kotoha"
+if ((EUID != 0)); then dest_dir="${XDG_DATA_HOME:-$HOME/.local/share}/kotoha"; fi
+for model_file in "${models[@]}"; do
+    if [[ ! $model_file -ef $dest_dir/${model_file##*/} ]]; then
+        run install -Dm644 -- "$model_file" "$dest_dir/${model_file##*/}"
+    fi
+done
 if ! "$arch"; then
     run "${sudo_cmd[@]}" cmake --install "$build" --prefix "$prefix"
     for exe in kotoha-cli kotoha-settings; do
