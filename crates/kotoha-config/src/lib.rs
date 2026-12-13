@@ -1314,30 +1314,45 @@ mod tests {
 
     #[test]
     fn loaded_paths_expand_leading_tilde_except_memory_sentinel() {
-        let config = KotohaConfig::load_with(env(&[("HOME", "/test/user")]), |_| {
-            Some(
-                r#"{"model_path": "~/models/kotoha.gguf",
+        let config = KotohaConfig::load_with(
+            env(&[
+                ("HOME", "/test/user"),
+                (CONFIG_PATH_ENV, "/test/config.json"),
+            ]),
+            |_| {
+                Some(
+                    r#"{"model_path": "~/models/kotoha.gguf",
                     "dict_path": "~/kotoha/mozc.kdict",
                     "history_db_path": "~/kotoha/history.db"}"#
-                    .to_owned(),
-            )
-        });
+                        .to_owned(),
+                )
+            },
+        );
         assert_eq!(
             config.model_path,
-            Some(PathBuf::from("/test/user/models/kotoha.gguf"))
+            Some(PathBuf::from("/test/user").join("models/kotoha.gguf"))
         );
         assert_eq!(
             config.dict_path,
-            Some(PathBuf::from("/test/user/kotoha/mozc.kdict"))
+            Some(PathBuf::from("/test/user").join("kotoha/mozc.kdict"))
         );
         assert_eq!(
             config.history_db_path.as_deref(),
-            Some("/test/user/kotoha/history.db")
+            Some(
+                PathBuf::from("/test/user")
+                    .join("kotoha/history.db")
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
 
-        let memory = KotohaConfig::load_with(env(&[("HOME", "/test/user")]), |_| {
-            Some(r#"{"history_db_path": ":memory:"}"#.to_owned())
-        });
+        let memory = KotohaConfig::load_with(
+            env(&[
+                ("HOME", "/test/user"),
+                (CONFIG_PATH_ENV, "/test/config.json"),
+            ]),
+            |_| Some(r#"{"history_db_path": ":memory:"}"#.to_owned()),
+        );
         assert_eq!(memory.history_db_path.as_deref(), Some(IN_MEMORY_HISTORY));
     }
 
@@ -1432,7 +1447,12 @@ mod tests {
         let mut config = config.expand_home(lookup);
         assert_eq!(
             config.get_field("user_dict_path").as_deref(),
-            Some("/test/user/my_dict.json")
+            Some(
+                PathBuf::from("/test/user")
+                    .join("my_dict.json")
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
         assert_eq!(
             KotohaConfig::from_json(&config.to_pretty_json()).unwrap(),
