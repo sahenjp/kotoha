@@ -1,0 +1,4 @@
+module CKotoha {
+    header "shim.h"
+    export *
+}

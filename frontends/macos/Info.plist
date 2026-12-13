@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>site.kotoha.inputmethod.Kotoha</string>
+    <key>CFBundleExecutable</key><string>KotohaIME</string>
+    <key>CFBundleName</key><string>Kotoha</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>InputMethodConnectionName</key><string>Kotoha_Connection</string>
+    <key>InputMethodServerControllerClass</key><string>KotohaIME.KotohaInputController</string>
+    <key>TISInputSourceID</key><string>site.kotoha.inputmethod.Kotoha.Japanese</string>
+    <key>TISIntendedLanguage</key><string>ja</string>
+    <key>tsInputMethodCharacterRepertoireKey</key><array><string>Jpan</string></array>
+    <key>LSBackgroundOnly</key><true/>
+    <key>LSUIElement</key><true/>
+</dict>
+</plist>

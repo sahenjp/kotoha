@@ -56,6 +56,20 @@ jobs:
         run: |
           packaging/windows/build-windows.ps1 -NoNeural
 
+      - name: Build setup executable
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (!$iscc) {
+            $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+            if (!(Test-Path $iscc)) {
+              choco install innosetup -y
+              if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+            }
+          }
+          & $iscc packaging/windows/kotoha.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup build failed' }
+
       - name: Run Rust tests without the neural crate
         shell: pwsh
         run: |
@@ -71,6 +85,7 @@ jobs:
             'dist/kotoha-windows-x64/kotoha-cli.exe',
             'dist/kotoha-windows-x64/kotoha-settings.exe',
             'dist/kotoha-windows-x64/install.ps1',
+            'dist/kotoha-windows-x64/install.bat',
             'dist/kotoha-windows-x64/uninstall.ps1',
             'dist/kotoha-windows-x64/config.json.example',
             'dist/kotoha-windows-x64/INSTALL_WINDOWS.md'
@@ -90,4 +105,12 @@ jobs:
         with:
           name: kotoha-windows-x64
           path: dist/kotoha-windows-x64.zip
+          retention-days: 14
+
+      - name: Upload setup executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kotoha-Setup-x64
+          path: dist/Kotoha-Setup-x64.exe
+          if-no-files-found: error
           retention-days: 14

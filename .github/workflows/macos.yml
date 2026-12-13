@@ -1,0 +1,40 @@
+name: macOS
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'crates/**'
+      - 'frontends/macos/**'
+      - 'packaging/macos/**'
+      - 'packaging/config.json.example'
+      - '.github/workflows/macos.yml'
+      - 'Cargo.*'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'frontends/macos/**'
+      - 'packaging/macos/**'
+      - 'packaging/config.json.example'
+      - '.github/workflows/macos.yml'
+      - 'Cargo.*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test without neural support
+        run: cargo test --workspace --exclude kotoha-neural --no-default-features
+      - name: Build input method and installers
+        run: packaging/macos/build-macos.sh --no-neural
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kotoha-macOS
+          path: |
+            dist/Kotoha-macOS.dmg
+            dist/Kotoha-macOS.pkg
+          if-no-files-found: error

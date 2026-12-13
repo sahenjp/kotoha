@@ -2,6 +2,7 @@
 param(
     [switch]$WithNeural,
     [switch]$NoNeural,
+    [switch]$Installer,
     [string]$LlamaIncludeDir = $env:LLAMA_INCLUDE_DIR,
     [string]$LlamaLibDir = $env:LLAMA_LIB_DIR,
     [string]$Configuration = 'Release'
@@ -91,9 +92,19 @@ if ($WithNeural) {
         }
     }
 }
+Copy-Item (Join-Path $ScriptDir 'install.bat') $Dist
 Copy-Item (Join-Path $ScriptDir 'install.ps1') $Dist
 Copy-Item (Join-Path $ScriptDir 'uninstall.ps1') $Dist
 Copy-Item (Join-Path $ScriptDir 'config.json.example') (Join-Path $Dist 'config.json.example')
 Copy-Item (Join-Path $ScriptDir 'INSTALL_WINDOWS.md') (Join-Path $Dist 'INSTALL_WINDOWS.md')
 
+if ($Installer) {
+    $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    $compiler = if ($command) { $command.Source } else {
+        Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+    }
+    if (-not (Test-Path $compiler)) { throw 'Install Inno Setup 6 to build the installer.' }
+    & $compiler (Join-Path $ScriptDir 'kotoha.iss')
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+}
 Write-Host "Done: $Dist"

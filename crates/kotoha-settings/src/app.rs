@@ -28,8 +28,8 @@ use crate::ui::{
 const POS_CHOICES: &[&str] = &["名詞", "固有名詞", "短縮よみ", "顔文字", "定型文"];
 const SANDBOX_SAMPLES: &[&str] = &[
     "kyouhaiitenkidesu",
-    "asitanoMTGmadeni,READMEto",
-    "settei.jsonwonaosimasu.",
+    "kyouhaAPIwotsukau",
+    "gitdePRwodasu",
     "jon/sumisu",
     "Rust/Go",
     "=12*34",

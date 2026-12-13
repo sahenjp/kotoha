@@ -1,58 +1,44 @@
 # Kotoha
 
-Kotoha is a Japanese input method for **Linux (Fcitx5)** and **Windows (TSF)**.
-It combines a Rust conversion engine with C++20 frontends and optional local
-GGML models. A compiled dictionary is enough to start typing.
+Kotoha は Linux（Fcitx5）、Windows（TSF）、macOS（InputMethodKit）に対応した日本語入力システムです。変換エンジンは Rust、Linux と Windows の入力機能との連携部分は C++20 で実装しています。macOS 版は同梱のソースコードを macOS 上でビルドします。コンパイル済みの辞書があれば入力を始められます。端末上で動く GGML モデルも利用できます。
 
-## Type Japanese and English together
+## 日本語の文に英単語を入力する
 
-Keep typing in romaji when a sentence includes an acronym or a filename.
-Here is the reading before kanji conversion.
+英単語や略語を含む文も、ローマ字で続けて入力できます。右の列は漢字に変換する前の読みです。
 
-| Keystrokes | Reading |
+| キー入力 | 読み |
 | --- | --- |
-| `asitanoMTGmadeni,READMEto` | あしたのMTGまでに、READMEと |
-| `settei.jsonwonaosimasu.` | settei.jsonをなおします。 |
+| `kyouhaAPIwotsukau` | きょうはAPIをつかう |
+| `gitdePRwodasu` | gitでPRをだす |
 
-Kotoha shows a live conversion as you type. The key bindings follow Mozc
-conventions. Press **Space** to select or cycle candidates, **Shift+Space**
-to go back, and **Enter** to commit.
+入力すると変換結果がその場に表示されます。キー操作は Mozc と共通です。**スペース**で候補を選び、もう一度押すと次の候補に進みます。**Shift＋スペース**で前の候補に戻り、**Enter** で確定します。
 
-You can combine Mozc and Sudachi entries in one dictionary. Kotoha uses
-local context and conversion history to rank candidates. Privacy guards
-skip learning and neural conversion in sensitive fields. Clipboard vocabulary
-is off by default.
+Mozc と Sudachi の見出し語を一つの辞書にまとめられます。Kotoha は前後の文脈と変換履歴を使って候補を並べます。機密情報を扱う入力欄では、学習とモデルによる変換を停止します。クリップボードの語句を候補に使う機能は初期設定では無効です。
 
-## Install
+## インストール
 
-- **Linux** · Follow the [Fcitx5 installation guide](packaging/INSTALL.md).
-  On Arch Linux, build and install the [package](packaging/arch/PKGBUILD)
-  with `cd packaging/arch && makepkg -si`.
-- **Windows** · Follow the [TSF build and installation guide](packaging/windows/INSTALL_WINDOWS.md).
-  Use `-WithNeural` if you plan to load a model.
+- **Linux** は [packaging/linux/install.sh](packaging/linux/install.sh) でインストールし、[packaging/linux/uninstall.sh](packaging/linux/uninstall.sh) で削除します。Arch Linux と CachyOS では [packaging/arch/PKGBUILD](packaging/arch/PKGBUILD) のあるディレクトリで `makepkg -si` を実行できます。（[Fcitx5 導入ガイド](packaging/INSTALL.md)）
+- **Windows** はビルド後に [packaging/windows/install.bat](packaging/windows/install.bat) または [packaging/windows/install.ps1](packaging/windows/install.ps1) で登録します。インストーラーの作成には [packaging/windows/kotoha.iss](packaging/windows/kotoha.iss) を使います。モデルを使う場合はビルド時に `-WithNeural` を指定します。（[Windows 導入ガイド](packaging/windows/INSTALL_WINDOWS.md)）
+- **macOS** は [packaging/macos/build-macos.sh](packaging/macos/build-macos.sh) でビルドし、[packaging/macos/install.sh](packaging/macos/install.sh) でインストールします。削除には [packaging/macos/uninstall.sh](packaging/macos/uninstall.sh) を使います。（[frontends/macos/](frontends/macos/)）
 
-Provide a [compiled dictionary](packaging/INSTALL.md#5-provide-a-dictionary)
-and select Kotoha in your input method settings.
+[辞書の配置手順](packaging/INSTALL.md#5-provide-a-dictionary)に従ってコンパイル済みの辞書を用意し、OS の入力設定で Kotoha を選んでください。
 
-## Optional local models
+## ローカルモデル（任意）
 
-| Model | GGUF file | Approximate size | Choose it for |
+| モデル | GGUF ファイル | サイズの目安 | 用途 |
 | --- | --- | ---: | --- |
-| Kotoha Lite | `kotoha-lite.gguf` | 30 MB | Lightweight CPU inference |
-| Kotoha Standard | `kotoha-standard.gguf` | 170 MB | Higher conversion accuracy |
+| Kotoha Lite | `kotoha-lite.gguf` | 約 30 MB | CPU の負荷を抑えたいとき |
+| Kotoha Standard | `kotoha-standard.gguf` | 約 170 MB | 変換精度を重視するとき |
 
-Open `kotoha-settings`, enable local AI conversion, select the GGUF file,
-and restart the input method. Both models run on your device. If the model
-cannot load, dictionary conversion stays available.
+`kotoha-settings` でローカル AI 変換を有効にし、GGUF ファイルを選んでから入力メソッドを再起動してください。どちらのモデルも端末上で動作します。モデルを読み込めない場合も辞書による変換は使えます。
 
-## Build and test
+## ビルドとテスト
 
-Use a Rust toolchain supporting edition 2024, a C++20 compiler, and the
-llama.cpp and GGML headers and libraries. From the repository root, run
+エディション 2024 に対応した Rust ツールチェーン、C++20 コンパイラ、llama.cpp と GGML のヘッダーとライブラリを用意し、リポジトリのルートで次のコマンドを実行してください。
 
 ```sh
 cargo build --workspace --release
 cargo test --workspace --release
 ```
 
-The platform guides cover building and registering the native frontends.
+各 OS の入力機能と連携するためのビルド方法と登録手順は、上の「インストール」を参照してください。
