@@ -126,14 +126,37 @@ fn convert_context_uses_configured_dictionaries() {
     };
     for (reading, surface) in [
         ("=12*34", "408"),
-        ("どやこんが", "水瀬いのり"),
-        ("じゃくしゃだんせい", "弱者男性"),
-        ("ふにゃおす", "ふにゃおす"),
+        ("どやこんが", "どやこんが"),
+        ("じゃくしゃだんせい", "じゃくしゃだんせい"),
+        ("おし", "おし"),
+        ("sol", "sol"),
         ("こじんじしょ", "個人登録テスト"),
     ] {
         assert_eq!(convert(reading).trim_end(), surface);
     }
     assert!(convert("なう").starts_with("なう("));
+
+    fs::write(
+        &config,
+        json!({
+            "user_dict_path": user_dict,
+            "enable_seiyuu_aliases": true,
+            "enable_slang_conversions": true,
+            "enable_otaku_correction": true,
+            "enable_ai_model_aliases": true,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for (reading, surface) in [
+        ("どやこんが", "水瀬いのり"),
+        ("じゃくしゃだんせい", "弱者男性"),
+        ("おし", "推し"),
+        ("ふにゃおす", "ふにゃおす"),
+        ("こじんじしょ", "個人登録テスト"),
+    ] {
+        assert_eq!(convert(reading).trim_end(), surface);
+    }
     assert!(convert("るいずこぴぺ").starts_with("ルイズ！ルイズ！"));
     for (reading, family) in [("sol", "Sol"), ("opus", "Opus"), ("hydrogen", "Hydrogen")] {
         assert!(convert(reading).contains(family));

@@ -107,15 +107,24 @@ Kotoha needs a compiled `.kdict`. The lookup order is:
 3. `~/.local/share/kotoha/mozc.kdict`
 4. `/usr/share/kotoha/mozc.kdict`
 
-Compile one from a Mozc OSS sources tree:
+The compiler reads all inputs directly from one directory. From a Mozc
+checkout, gather `dictionary00.txt` through `dictionary09.txt`, `id.def` and
+`connection_single_column.txt` from `src/data/dictionary_oss`, plus
+`boundary.def` and `segmenter.def` from `src/data/rules`.
 
 ```sh
-kotoha-cli compile --mozc-dir /path/to/mozc/src/data --out mozc.kdict
+data=/path/to/mozc/src/data
+mkdir -p mozc-input
+cp "$data"/dictionary_oss/dictionary0[0-9].txt \
+   "$data/dictionary_oss/id.def" "$data/dictionary_oss/connection_single_column.txt" \
+   "$data/rules/boundary.def" "$data/rules/segmenter.def" mozc-input/
+kotoha-cli compile --mozc-dir mozc-input --out mozc.kdict
 install -Dm644 mozc.kdict ~/.local/share/kotoha/mozc.kdict
 ```
 
 To combine Mozc and Sudachi entries in one dictionary, add
-`--sudachi-dir /path/to/sudachi` to the compile command.
+`--sudachi-dir /path/to/sudachi` to the compile command. Point it to the
+directory containing the Sudachi `*_lex.csv` files.
 
 If no dictionary is found, Kotoha says so once per text field instead of failing
 silently: the preedit shows `[Kotoha: mozc.kdict not found]` and your keys keep

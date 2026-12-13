@@ -98,6 +98,8 @@ struct Node {
     lid: i32,
     rid: i32,
     word_cost: f32,
+    is_unknown: u8,
+    is_ascii: u8,
 }
 
 #[repr(C)]
@@ -239,7 +241,13 @@ impl KotohaNativeEngine {
                 "invalid lattice sentinels or IDs".into(),
             ));
         }
-        let reading = hira_to_kata(&dag.reading);
+        // Composing a dakuten can otherwise invalidate the DAG's character offsets.
+        let kata = hira_to_kata(&dag.reading);
+        let reading = if kata.chars().count() == dag.reading.chars().count() {
+            std::borrow::Cow::Owned(kata)
+        } else {
+            std::borrow::Cow::Borrowed(dag.reading.as_str())
+        };
         let nodes: Vec<_> = dag
             .nodes
             .iter()
@@ -249,7 +257,9 @@ impl KotohaNativeEngine {
                 end: node.end_char,
                 lid: node.lid.into(),
                 rid: node.rid.into(),
-                word_cost: node.word_cost as f32,
+                word_cost: (node.word_cost + node.prefix_cost + node.suffix_cost) as f32,
+                is_unknown: u8::from(node.is_unknown),
+                is_ascii: u8::from(node.surface.is_ascii()),
             })
             .collect();
         let edges: Vec<_> = dag
@@ -262,7 +272,7 @@ impl KotohaNativeEngine {
             })
             .collect();
         let input = Dag {
-            reading: reading.as_str().into(),
+            reading: reading.as_ref().into(),
             context: context.into(),
             domain: domain.into(),
             nodes: nodes.as_ptr(),

@@ -1,4 +1,5 @@
 #include "kotoha_nn.h"
+#include "llama_shim.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -6,7 +7,6 @@
 #include <fstream>
 #include <ggml-cpp.h>
 #include <limits>
-#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -183,8 +183,20 @@ struct KotohaNN {
             fusion_weights = tensor("fusion.weights", 8);
         }
 
-        static std::once_flag once;
-        std::call_once(once, ggml_backend_load_all);
+        // Validate every tensor, including unused ones allocated with the context.
+        std::ifstream stream(path, std::ios::binary | std::ios::ate);
+        const std::streamoff file_size = stream.tellg();
+        const size_t data_offset = gguf_get_data_offset(f);
+        require(file_size >= 0 && data_offset <= uint64_t(file_size), "invalid GGUF data offset");
+        const uint64_t data_size = uint64_t(file_size) - data_offset;
+        for (int64_t i = 0; i < gguf_get_n_tensors(f); ++i) {
+            const size_t offset = gguf_get_tensor_offset(f, i);
+            require(offset <= data_size && gguf_get_tensor_size(f, i) <= data_size - offset,
+                    "GGUF tensor exceeds file size");
+        }
+
+        // Both engine types populate the same process-wide GGML registry.
+        kotoha_llama_init_backend();
         if (gpu != 0)
             backend.reset(ggml_backend_init_best());
         if (!backend)
@@ -200,11 +212,10 @@ struct KotohaNN {
         require(buffer && allocator, "cannot allocate model buffers");
 
         // Stream the weights so a GPU model never needs a second host copy.
-        std::ifstream stream(path, std::ios::binary);
         vector<char> chunk(1 << 20);
         for (int64_t i = 0; i < gguf_get_n_tensors(f); ++i) {
             Tensor t = ggml_get_tensor(raw, gguf_get_tensor_name(f, i));
-            stream.seekg(gguf_get_data_offset(f) + gguf_get_tensor_offset(f, i));
+            stream.seekg(data_offset + gguf_get_tensor_offset(f, i));
             for (size_t offset = 0; offset < ggml_nbytes(t);) {
                 size_t n = std::min(chunk.size(), ggml_nbytes(t) - offset);
                 require(bool(stream.read(chunk.data(), n)), "truncated GGUF tensor");
@@ -353,7 +364,8 @@ vector<double> potentials(KotohaNN &m, const KotohaDag &dag, Ids ids) {
         h2.push_back(hash[1]);
         left.push_back(node.lid % cfg.pos_buckets);
         right.push_back(node.rid % cfg.pos_buckets);
-        scalar.insert(scalar.end(), {node.word_cost, float(node.end - node.start), 0, 0});
+        scalar.insert(scalar.end(), {node.word_cost, node.is_unknown ? 1.0f : 0.0f,
+                                     float(node.end - node.start) / 16.0f, node.is_ascii ? 1.0f : 0.0f});
     }
     Graph g(m, m.lite);
     auto c = g.ctx;

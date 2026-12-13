@@ -79,20 +79,31 @@ impl Weights {
 }
 
 fn fixture(arch: &str) -> Fixture {
+    fixture_with_scalars(arch, [0.; 4])
+}
+
+fn fixture_with_scalars(arch: &str, scalar_weights: [f32; 4]) -> Fixture {
     let mut w = Weights::default();
     let trunk = json!({"vocab_size":VOCAB,"d_model":32,"d_ff":32,"n_heads":2,"n_layers":1,"rope_theta":10000.0,"norm_eps":1e-5});
     let mut config = trunk.clone();
     config.as_object_mut().unwrap().extend(json!({"span_dim":32,"trans_rank":4,"surf_dim":32,"surf_buckets":7,"pos_buckets":5,"max_span_len":4}).as_object().unwrap().clone());
     w.trunk("lite");
     for name in ["span_start", "span_end"] {
-        w.add(&format!("lite.{name}.weight"), &[32, 32], 8, 1.);
+        // Isolate the constant span length embedding for the scalar reference.
+        let value = if scalar_weights == [0.; 4] { 1. } else { 0. };
+        w.add(&format!("lite.{name}.weight"), &[32, 32], 8, value);
     }
     for name in ["lid_emb", "rid_emb", "span_len_emb"] {
         w.add(&format!("lite.{name}.weight"), &[32, 5], 1, 0.);
     }
     w.add("lite.surf_emb.weight", &[32, 7], 8, 1.);
     w.add("lite.span_norm.weight", &[32], 0, 1.);
+    let projection = w.data.len();
     w.add("lite.node_proj.weight", &[100, 32], 0, 0.);
+    for (i, weight) in scalar_weights.iter().enumerate() {
+        let offset = projection + (96 + i) * 4;
+        w.data[offset..offset + 4].copy_from_slice(&weight.to_le_bytes());
+    }
     w.add("lite.unary_v", &[32], 0, 0.);
     w.add("lite.unary_scale", &[2], 0, 1.);
     w.add("lite.conn_scale", &[1], 0, 1.);
@@ -203,6 +214,66 @@ fn hash_matches_python() {
         unsafe { kotoha_nn_hash(text.into(), buckets, hashes.as_mut_ptr()) };
         assert_eq!(hashes, expected);
     }
+}
+
+#[test]
+fn lite_scalar_features_match_pytorch_unary() {
+    let file = fixture_with_scalars("kotoha-lite", [0.002, 0.5, 4., 1.5]);
+    let mut model = KotohaNativeEngine::open(&file.0, 1, 0).unwrap();
+    let mut lattice = dag();
+    lattice.nodes[1].prefix_cost = 50;
+    lattice.nodes[1].is_unknown = true;
+    lattice.nodes[2].surface = "abc".into();
+    lattice.nodes[2].suffix_cost = 80;
+    // Only one projection row contributes to dot(z_span, silu(proj)) / sqrt(32).
+    // Each span embedding element is the f16 constant 0x3000 (0.125).
+    let z = 0.125 / (0.125_f64.powi(2) + 1e-5).sqrt();
+    let unary = |cost: f64, unknown: f64, span: f64, ascii: f64| {
+        let x = 0.002 * cost + 0.5 * unknown + 4. * (span / 16.) + 1.5 * ascii;
+        z * (x / (1. + (-x).exp())) / 32_f64.sqrt() - 0.001 * cost
+    };
+    let result = model.convert(&lattice, "", "generic", 2).unwrap();
+    assert_eq!(result.candidates.len(), 2);
+    for candidate in result.candidates {
+        let expected = match candidate.node_ids.as_slice() {
+            [1, 3] => unary(150., 1., 1., 0.) + unary(200., 0., 1., 0.) - 0.3,
+            [2] => unary(1180., 0., 2., 1.),
+            path => panic!("unexpected path {path:?}"),
+        };
+        assert!(
+            (candidate.crf_score - expected).abs() < 1e-3,
+            "{candidate:?} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn katakana_composition_preserves_lattice_boundaries() {
+    let file = fixture("kotoha-lite");
+    let mut model = KotohaNativeEngine::open(&file.0, 1, 0).unwrap();
+    let mut lattice = dag();
+    lattice.reading = "か\u{3099}".into();
+    assert_eq!(hira_to_kata(&lattice.reading), "ガ");
+    assert_eq!(
+        model.convert(&lattice, "", "", 2).unwrap().candidates.len(),
+        2
+    );
+}
+
+#[test]
+fn truncated_tensor_is_rejected_before_allocation() {
+    let file = fixture("kotoha-lite");
+    let len = fs::metadata(&file.0).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file.0)
+        .unwrap()
+        .set_len(len - 64)
+        .unwrap();
+    assert!(matches!(
+        KotohaNativeEngine::open(&file.0, 1, 0),
+        Err(NeuralError::Native(message)) if message == "GGUF tensor exceeds file size"
+    ));
 }
 
 #[test]

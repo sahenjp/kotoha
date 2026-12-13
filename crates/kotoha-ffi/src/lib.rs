@@ -20,8 +20,10 @@ use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
+#[cfg(feature = "neural")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use kotoha_config::{CompositionStyle, KotohaConfig};
@@ -42,7 +44,8 @@ use kotoha_dict::{CompiledDict, DictError};
 use kotoha_neural::guard::{sanitize_with_context, should_bypass_neural};
 #[cfg(feature = "neural")]
 use kotoha_neural::{
-    AnyNeuralEngine, LlamaEngineConfig, PromptFormat, PromptInput, SpeculativeConverter,
+    AnyNeuralEngine, KotohaNativeEngine, LlamaEngine, LlamaEngineConfig, NeuralError, PromptFormat,
+    PromptInput, SpeculativeConverter,
 };
 
 #[cfg(not(feature = "neural"))]
@@ -59,13 +62,19 @@ enum PromptFormat {
 struct WorkerEngine;
 
 #[cfg(feature = "neural")]
-struct WorkerEngine(AnyNeuralEngine);
+enum WorkerEngine {
+    Kotoha(Mutex<WorkerNative>),
+    Llama(Mutex<Box<LlamaEngine>>),
+}
+
+#[cfg(feature = "neural")]
+struct WorkerNative(KotohaNativeEngine);
 
 // SAFETY: The native handle owns its model, backend and scratch buffers. GGML
 // computes synchronously and the error string is copied on the calling thread.
 // The mutex serializes all access, including across frontend worker threads.
 #[cfg(feature = "neural")]
-unsafe impl Send for WorkerEngine {}
+unsafe impl Send for WorkerNative {}
 use serde::{Deserialize, Serialize};
 
 use config::{
@@ -76,6 +85,7 @@ use config::{
 /// Verifier rounds per explicit conversion.
 #[cfg(feature = "neural")]
 const NEURAL_MAX_ROUNDS: usize = 3;
+const MAX_NATIVE_NEURAL_CHARS: usize = 128;
 /// Committed text retained as fallback left context when the focused
 /// application cannot report surrounding text.
 const PREVIOUS_COMMITTED_CONTEXT_CHARS: usize = 48;
@@ -88,7 +98,7 @@ static LOGGED_CONTEXT_FAILURE: AtomicBool = AtomicBool::new(false);
 pub struct KotohaEngine {
     dict: Arc<CompiledDict>,
     history_path: Option<PathBuf>,
-    neural: Option<Arc<Mutex<WorkerEngine>>>,
+    neural: Option<Arc<WorkerEngine>>,
     prompt_format: PromptFormat,
     config: KotohaConfig,
     watch_config: bool,
@@ -97,7 +107,7 @@ pub struct KotohaEngine {
 pub struct KotohaSession {
     dict: Arc<CompiledDict>,
     #[cfg_attr(not(feature = "neural"), allow(dead_code))]
-    neural: Option<Arc<Mutex<WorkerEngine>>>,
+    neural: Option<Arc<WorkerEngine>>,
     context: Option<ContextManager>,
     persistent_history_path: Option<PathBuf>,
     live: LiveSession,
@@ -232,7 +242,7 @@ impl KotohaEngine {
     fn open(
         path: &Path,
         history_path: Option<PathBuf>,
-        neural: Option<Arc<Mutex<WorkerEngine>>>,
+        neural: Option<Arc<WorkerEngine>>,
     ) -> Result<Self, DictError> {
         Ok(Self {
             dict: Arc::new(CompiledDict::open(path)?),
@@ -249,7 +259,7 @@ impl KotohaEngine {
     fn from_config(
         path: &Path,
         config: &KotohaConfig,
-        neural: Option<Arc<Mutex<WorkerEngine>>>,
+        neural: Option<Arc<WorkerEngine>>,
     ) -> Result<Self, DictError> {
         let mut engine = Self::open(path, config.history_path(env_lookup), neural)?;
         engine.prompt_format =
@@ -635,7 +645,7 @@ impl KotohaSession {
             return;
         }
         let view = self.live.view();
-        if view.mode != SessionMode::Selecting || view.reading.is_empty() {
+        if view.mode != SessionMode::Selecting || !valid_neural_reading(&view.reading) {
             return;
         }
         let left_context = self.effective_left_context(snapshot);
@@ -648,22 +658,13 @@ impl KotohaSession {
             snapshot,
             self.config.enable_datetime_candidates,
         );
-        let mut guard = match neural.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                warn_once(|| {
-                    "neural engine lock is poisoned; keeping the lattice result".to_owned()
-                });
-                return;
-            }
-        };
         let rag = if self.prompt_format == PromptFormat::KotohaZenz {
             NeuralRequest::format_rag(snapshot, self.prompt_format)
         } else {
             String::new()
         };
         let app_domain = if self.prompt_format == PromptFormat::KotohaV1
-            && matches!(&guard.0, AnyNeuralEngine::Llama(_))
+            && matches!(neural.as_ref(), WorkerEngine::Llama(_))
         {
             // Preserve the synchronous KotohaV1 prompt's default domain.
             ""
@@ -672,7 +673,7 @@ impl KotohaSession {
         };
         let input = PromptInput::new(&view.reading, left_context).with_metadata(app_domain, &rag);
         match infer_surface(
-            &mut guard.0,
+            &neural,
             &lexicon,
             input,
             self.prompt_format,
@@ -1598,20 +1599,28 @@ fn looks_like_gguf(path: &Path) -> bool {
     }
 }
 
+fn valid_neural_reading(reading: &str) -> bool {
+    !reading.is_empty() && reading.chars().nth(MAX_NATIVE_NEURAL_CHARS).is_none()
+}
+
 #[cfg(feature = "neural")]
 fn infer_surface(
-    engine: &mut AnyNeuralEngine,
+    engine: &WorkerEngine,
     lexicon: &ContextLexicon<'_>,
     input: PromptInput<'_>,
     format: PromptFormat,
     max_context_chars: usize,
 ) -> kotoha_neural::Result<String> {
     match engine {
-        AnyNeuralEngine::Kotoha(native) => {
+        WorkerEngine::Kotoha(native) => {
             let dag = Lattice::extract_dag(lexicon, input.reading, ConvertOptions::default());
             let pruned = dag.prune(180, 12_000, &[]);
             let context = truncate_tail(input.context, max_context_chars);
-            let conversion = native.convert(&pruned, &context, input.app_domain, 1)?;
+            let conversion = native
+                .lock()
+                .map_err(|_| NeuralError::Native("neural engine lock is poisoned".into()))?
+                .0
+                .convert(&pruned, &context, input.app_domain, 1)?;
             Ok(conversion
                 .candidates
                 .into_iter()
@@ -1619,8 +1628,11 @@ fn infer_surface(
                 .map(|c| c.surface)
                 .unwrap_or_default())
         }
-        AnyNeuralEngine::Llama(llama) => {
-            let mut converter = SpeculativeConverter::new(llama, lexicon, format)
+        WorkerEngine::Llama(llama) => {
+            let mut llama = llama
+                .lock()
+                .map_err(|_| NeuralError::Native("neural engine lock is poisoned".into()))?;
+            let mut converter = SpeculativeConverter::new(&mut llama, lexicon, format)
                 .with_max_rounds(NEURAL_MAX_ROUNDS)
                 .with_max_context_chars(max_context_chars);
             if lexicon.has_runtime_entries_for(input.reading) {
@@ -1636,7 +1648,7 @@ fn infer_surface(
 /// Loads the optional neural rescorer. Any failure is logged and degrades to
 /// pure Rust-Mozc conversion.
 #[cfg(feature = "neural")]
-fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<WorkerEngine>>> {
+fn load_neural(config: &KotohaConfig) -> Option<Arc<WorkerEngine>> {
     if !config.enable_neural {
         return None;
     }
@@ -1659,7 +1671,10 @@ fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<WorkerEngine>>> {
     engine_config.n_gpu_layers = config.ngl;
     engine_config.n_threads = config.threads.max(1);
     match AnyNeuralEngine::open(engine_config) {
-        Ok(engine) => Some(Arc::new(Mutex::new(WorkerEngine(engine)))),
+        Ok(AnyNeuralEngine::Kotoha(native)) => Some(Arc::new(WorkerEngine::Kotoha(Mutex::new(
+            WorkerNative(native),
+        )))),
+        Ok(AnyNeuralEngine::Llama(llama)) => Some(Arc::new(WorkerEngine::Llama(Mutex::new(llama)))),
         Err(error) => {
             warn(format_args!(
                 "failed to load {} ({error}); continuing without the neural rescorer",
@@ -1671,7 +1686,7 @@ fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<WorkerEngine>>> {
 }
 
 #[cfg(not(feature = "neural"))]
-fn load_neural(_config: &KotohaConfig) -> Option<Arc<Mutex<WorkerEngine>>> {
+fn load_neural(_config: &KotohaConfig) -> Option<Arc<WorkerEngine>> {
     None
 }
 
@@ -2540,7 +2555,7 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
             return ptr::null_mut();
         }
         let view = session.live.view();
-        if view.mode == SessionMode::Direct || view.reading.is_empty() {
+        if view.mode == SessionMode::Direct || !valid_neural_reading(&view.reading) {
             return ptr::null_mut();
         }
         if view.mode == SessionMode::LiveComposing
@@ -2618,7 +2633,7 @@ pub unsafe extern "C" fn kotoha_engine_infer_neural(
                 return ptr::null_mut();
             }
         };
-        if request.reading.is_empty() {
+        if !valid_neural_reading(&request.reading) {
             return ptr::null_mut();
         }
         // The request carries no history state by design; the draft comes from
@@ -2635,14 +2650,10 @@ pub unsafe extern "C" fn kotoha_engine_infer_neural(
             &snapshot,
             request.enable_datetime_candidates,
         );
-        let mut guard = match neural.lock() {
-            Ok(guard) => guard,
-            Err(_) => return ptr::null_mut(),
-        };
         let input = PromptInput::new(&request.reading, &request.context)
             .with_metadata(&request.app_domain, &request.rag);
         match infer_surface(
-            &mut guard.0,
+            &neural,
             &lexicon,
             input,
             engine.prompt_format,
@@ -4325,6 +4336,14 @@ mod tests {
             kotoha_engine_free(engine);
         }
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn neural_reading_limit_counts_characters() {
+        assert!(!valid_neural_reading(""));
+        assert!(valid_neural_reading(&"か".repeat(128)));
+        assert!(!valid_neural_reading(&"か".repeat(129)));
+        assert!(!valid_neural_reading(&"a".repeat(1_000_000)));
     }
 
     #[test]

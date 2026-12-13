@@ -99,7 +99,12 @@ fn pos(features: &[String], key: &str, default: u16) -> u16 {
     let p: Vec<_> = key.split(',').collect();
     let kind = match &p[..] {
         ["名詞", "普通名詞", "サ変可能", ..] => "名詞,サ変接続",
-        ["名詞", "普通名詞", "形状詞可能", ..] => "名詞,形容動詞語幹",
+        ["名詞", "普通名詞", "形状詞可能", ..] | ["形状詞", ..] => {
+            "名詞,形容動詞語幹"
+        }
+        ["名詞", "数詞", ..] => "名詞,数",
+        ["代名詞", ..] => "名詞,代名詞,一般",
+        ["助動詞", ..] => "助動詞",
         ["名詞", "普通名詞", "副詞可能", ..] => "名詞,副詞可能",
         ["名詞", "固有名詞", "人名", "名", ..] => "名詞,固有名詞,人名,名",
         ["名詞", "固有名詞", "人名", "姓", ..] => "名詞,固有名詞,人名,姓",
@@ -137,6 +142,7 @@ fn pos(features: &[String], key: &str, default: u16) -> u16 {
         .max_by_key(|(i, s)| {
             let f: Vec<_> = s.split(',').collect();
             (
+                kind == "助動詞" && s.as_str() == "助動詞,*,*,*,*,*,*",
                 f.get(6).is_none_or(|v| *v == "*"),
                 f.get(5) == Some(&form),
                 f.get(4).is_some_and(|v| v.starts_with(class)),
@@ -187,15 +193,17 @@ pub(crate) fn merge(
     for path in paths {
         let mut reader = BufReader::new(fs::File::open(path)?);
         while record(&mut reader, &mut line, &mut fields)? {
-            if fields.len() < 12
-                || fields[1] == "-1"
-                || matches!(fields[5].as_str(), "補助記号" | "空白" | "記号")
+            if fields.len() < 12 || matches!(fields[5].as_str(), "補助記号" | "空白" | "記号")
             {
                 continue;
             }
             let Ok(cost) = fields[3].parse::<i64>() else {
                 continue;
             };
+            // Auto-assigned rows often have zero cost. Apply the floor in Mozc
+            // units before deduplicating them against explicitly priced rows.
+            let floor = if fields[1] == "-1" { 9000 } else { 3800 };
+            let cost = (cost.saturating_mul(45) / 100 + 4200).clamp(floor, 14500) as i16;
             let Some(kana) = reading(&decode(&fields[11])) else {
                 continue;
             };
@@ -216,15 +224,11 @@ pub(crate) fn merge(
     }
     drop(existing);
     let start = entries.len();
-    entries.extend(extra.into_iter().map(|((kana, surface), (cost, id))| {
-        InputEntry::new(
-            kana,
-            surface,
-            id,
-            id,
-            (cost.saturating_mul(45) / 100 + 4200).clamp(3800, 14500) as i16,
-        )
-    }));
+    entries.extend(
+        extra
+            .into_iter()
+            .map(|((kana, surface), (cost, id))| InputEntry::new(kana, surface, id, id, cost)),
+    );
     entries[start..]
         .sort_unstable_by(|a, b| (&a.reading, &a.surface).cmp(&(&b.reading, &b.surface)));
     Ok(())
@@ -273,6 +277,23 @@ mod tests {
     }
 
     #[test]
+    fn additional_pos_mapping() {
+        let features = [
+            "名詞,一般,*,*,*,*,*",
+            "名詞,形容動詞語幹,*,*,*,*,*",
+            "助動詞,*,*,*,特殊・ダ,基本形,*",
+            "助動詞,*,*,*,*,*,*",
+            "名詞,代名詞,一般,*,*,*,*",
+            "名詞,数,*,*,*,*,*",
+        ]
+        .map(String::from);
+        assert_eq!(pos(&features, "形状詞,一般,*,*,*,*", 0), 1);
+        assert_eq!(pos(&features, "助動詞,*,*,*,助動詞-ダ,終止形-一般", 0), 3);
+        assert_eq!(pos(&features, "代名詞,*,*,*,*,*", 0), 4);
+        assert_eq!(pos(&features, "名詞,数詞,*,*,*,*", 0), 5);
+    }
+
+    #[test]
     fn merge_csv() {
         let dir = std::env::temp_dir().join(format!("sudachi-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -280,9 +301,13 @@ mod tests {
             dir.join("small_lex.csv"),
             r#"a,1,1,1234,"A\u002c""B",名詞,普通名詞,一般,*,*,*,エー
 a,1,1,100,既存,名詞,普通名詞,一般,*,*,*,キソン
-a,-1,1,100,無効,名詞,普通名詞,一般,*,*,*,ムコウ
-a,1,1,100,記号,記号,*,*,*,*,*,キゴウ
-a,1,1,100,無効,名詞,普通名詞,一般,*,*,*,ム!コウ
+a,-1,1,0,100,名詞,数詞,*,*,*,*,ヒャク
+a,-1,1,0,1000本,名詞,普通名詞,一般,*,*,*,センボン
+a,-1,1,15000,高額,形状詞,一般,*,*,*,*,コウガク
+a,-1,1,0,"A,""B",名詞,普通名詞,一般,*,*,*,エー
+a,-1,1,0,記号,記号,*,*,*,*,*,キゴウ
+a,-1,1,0,無効,名詞,普通名詞,一般,*,*,*,ム!コウ
+a,-1,1,0,,名詞,普通名詞,一般,*,*,*,カラ
 "#,
         )
         .unwrap();
@@ -294,6 +319,9 @@ a,1,1,100,無効,名詞,普通名詞,一般,*,*,*,ム!コウ
         let mut entries = vec![InputEntry::new("きそん", "既存", 3, 4, 9000)];
         let mut expected = entries.clone();
         expected.push(InputEntry::new("えー", "A,\"B", 1, 1, 4650));
+        expected.push(InputEntry::new("こうがく", "高額", 0, 0, 10950));
+        expected.push(InputEntry::new("せんぼん", "1000本", 0, 0, 9000));
+        expected.push(InputEntry::new("ひゃく", "100", 0, 0, 9000));
         merge(
             &dir,
             &mut entries,

@@ -30,7 +30,8 @@ typedef struct {
     KotohaText surface;
     size_t start, end;
     int32_t lid, rid;
-    float word_cost;
+    float word_cost; // Includes prefix and suffix charges.
+    uint8_t is_unknown, is_ascii;
 } KotohaNode;
 
 typedef struct {
