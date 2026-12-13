@@ -859,6 +859,18 @@ class SchemaAndScalingTests(unittest.TestCase):
         smoke = modal_kotoha_scratch.PRESETS["smoke"]
         self.assertEqual(modal_kotoha_scratch.stage_batch_size(smoke, "charlm"), 2)
 
+    def test_eval_preserves_model_order_when_reference_is_second(self):
+        lite = mock.Mock()
+        lite.pruned_kbest.return_value = [[
+            {"nodes": [2], "edges": []},
+            {"nodes": [0, 1], "edges": [0]},
+        ]]
+        rows = modal_kotoha_scratch.extract_fusion_candidate_rows(
+            [make_gold_id_schema_record()], lite, tiny_tokenizer(), torch.device("cpu"),
+            include_gold=False, require_reference=False,
+        )
+        self.assertEqual([c["surface"] for c in rows[0]["candidates"]], ["A", "アイ"])
+
     def test_fusion_batch_uses_gold_ids_and_live_batched_gradients(self):
         record = make_gold_id_schema_record()
         record["nodes"][2]["surface"] = "亜"

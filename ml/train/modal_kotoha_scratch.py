@@ -1025,7 +1025,7 @@ def extract_fusion_candidate_rows(
             ]
             add_candidate(gold_surface, gold_nodes, gold_edges)
 
-        if reference:
+        if reference and (include_gold or require_reference):
             reference_index = next(
                 (index for index, candidate in enumerate(candidates) if candidate["surface"] == reference),
                 None,
@@ -1772,7 +1772,7 @@ if modal is not None:  # pragma: no cover - exercised by live Modal runs
         modal.Image.debian_slim(python_version="3.11")
         .apt_install(
             "build-essential", "cmake", "git", "curl", "ca-certificates",
-            "pkg-config", "libssl-dev", "unzip",
+            "pkg-config", "libssl-dev", "libsqlite3-dev", "unzip",
         )
         .run_commands(rustup)
         .env({

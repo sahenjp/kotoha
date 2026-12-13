@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn normal_urls_are_not_secrets_or_card_numbers() {
         for text in [
-            "https://github.com/sahenjp/kototok/commit/a1cb63af3e52cd0450768af8d15875efc618b0a4",
+            "https://github.com/example/kotoha-test/commit/a1cb63af3e52cd0450768af8d15875efc618b0a4",
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
             "https://x.com/user/status/1847293847293847293",
             "HTTP://example.com/a/b/c/2026-12-09-post?foo=bar",
