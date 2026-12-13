@@ -8,6 +8,8 @@ fn env_paths(key: &str) -> Vec<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/llama_shim.h");
+    println!("cargo:rerun-if-changed=csrc/kotoha_nn.h");
+    println!("cargo:rerun-if-changed=csrc/kotoha_nn.cpp");
     println!("cargo:rerun-if-changed=csrc/llama_shim.cpp");
     println!("cargo:rerun-if-env-changed=LLAMA_INCLUDE_DIR");
     println!("cargo:rerun-if-env-changed=LLAMA_LIB_DIR");
@@ -38,6 +40,7 @@ fn main() {
 
     build
         .file("csrc/llama_shim.cpp")
+        .file("csrc/kotoha_nn.cpp")
         .compile("kotoha_llama_shim");
 
     let lib_paths = env_paths("LLAMA_LIB_DIR");

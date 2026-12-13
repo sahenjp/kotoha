@@ -257,9 +257,10 @@ fn real_llama_hybrid_fast_path_and_ambiguous_rescore() {
         fast.verified
     );
     assert!(fast.rescored.is_none());
-    assert!(fast
-        .verified
-        .is_some_and(|verified| verified.matched_all && verified.eos_after_draft));
+    assert!(
+        fast.verified
+            .is_some_and(|verified| verified.matched_all && verified.eos_after_draft)
+    );
 
     let mut ambiguous_lexicon = MemoryLexicon::new();
     ambiguous_lexicon.insert(reading, wrong, 1, 1, 100);
@@ -275,10 +276,12 @@ fn real_llama_hybrid_fast_path_and_ambiguous_rescore() {
         rescored.shared_prefix_tokens > 0,
         "wrong/correct candidates should share a token prefix"
     );
-    assert!(rescored
-        .candidates
-        .iter()
-        .all(|candidate| candidate.neural_logprob.is_finite()));
+    assert!(
+        rescored
+            .candidates
+            .iter()
+            .all(|candidate| candidate.neural_logprob.is_finite())
+    );
 }
 
 #[test]
@@ -306,7 +309,9 @@ fn real_llama_lcp_suffix_scoring_preserves_relative_differences() {
 
     let fresh_score = |prompt: &[i32], candidate: &[i32]| {
         let mut fresh = LlamaEngine::new(engine_config(model.clone())).expect("open fresh model");
-        fresh.score_candidate(prompt, candidate).expect("fresh score")
+        fresh
+            .score_candidate(prompt, candidate)
+            .expect("fresh score")
     };
     let full_a = fresh_score(&prompt_tokens, &cand_a);
     let full_b = fresh_score(&prompt_tokens, &cand_b);

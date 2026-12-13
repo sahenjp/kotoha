@@ -9,6 +9,8 @@ use crate::prompt::{PromptFormat, PromptInput};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NeuralError {
+    #[error("Kotoha native engine: {0}")]
+    Native(String),
     #[error("model path is not valid Unicode: {0}")]
     InvalidPath(PathBuf),
     #[error("model path contains an interior NUL byte: {0}")]

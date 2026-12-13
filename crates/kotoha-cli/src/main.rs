@@ -20,7 +20,7 @@ use kotoha_core::{
 use kotoha_dict::{CompiledDict, compile_mozc_and_sudachi_dir, compile_mozc_dir};
 #[cfg(feature = "neural")]
 use kotoha_neural::{
-    HybridConverter as NeuralHybridConverter, LatticeRescorer, LlamaEngine, LlamaEngineConfig,
+    AnyNeuralEngine, HybridConverter as NeuralHybridConverter, LatticeRescorer, LlamaEngineConfig,
     PromptFormat, PromptInput, SpeculativeConverter,
 };
 
@@ -164,7 +164,7 @@ enum Commands {
         /// Negative per-entry cost adjustment applied to exact history pairs.
         #[arg(long, default_value_t = -500, allow_negative_numbers = true)]
         history_boost: i32,
-        /// GGUF model for the neural stage; omit for pure Rust-Mozc conversion.
+        /// GGUF model. Kotoha-Lite and Standard use native lattice decoding.
         #[arg(long)]
         model: Option<PathBuf>,
         /// Neural prompt format. Auto infers it from the model filename.
@@ -284,7 +284,7 @@ struct Pipeline<'a> {
     options: PipelineOptions,
     context: Option<ContextManager>,
     #[cfg(feature = "neural")]
-    engine: Option<LlamaEngine>,
+    engine: Option<AnyNeuralEngine>,
 }
 
 impl<'a> Pipeline<'a> {
@@ -295,7 +295,7 @@ impl<'a> Pipeline<'a> {
                 .model
                 .clone()
                 .ok_or("--mode speculative/rescore/hybrid requires --model")?;
-            Some(LlamaEngine::new(LlamaEngineConfig {
+            Some(AnyNeuralEngine::open(LlamaEngineConfig {
                 model_path: model,
                 n_ctx: 2048,
                 n_gpu_layers: options.ngl,
@@ -439,6 +439,26 @@ impl<'a> Pipeline<'a> {
                 .engine
                 .as_mut()
                 .ok_or("speculative/rescore/hybrid mode requires --model")?;
+            let engine = match engine {
+                AnyNeuralEngine::Llama(engine) => engine.as_mut(),
+                AnyNeuralEngine::Kotoha(engine) => {
+                    let spans = hints.as_ref().map_or(&[][..], |h| h.spans.as_slice());
+                    return convert_with_spans(
+                        &normalized,
+                        request.context,
+                        spans,
+                        |reading, context| {
+                            let dag = Lattice::extract_dag(lexicon, reading, options.clone());
+                            let result = engine.convert(&dag, context, request.app_domain, 1)?;
+                            Ok(result
+                                .candidates
+                                .into_iter()
+                                .next()
+                                .map_or_else(String::new, |c| c.surface))
+                        },
+                    );
+                }
+            };
             match self.options.mode {
                 ConvertMode::Lattice => unreachable!("lattice mode already converted"),
                 ConvertMode::Speculative => {

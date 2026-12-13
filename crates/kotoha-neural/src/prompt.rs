@@ -225,7 +225,8 @@ mod tests {
 
     #[test]
     fn kotoha_v1_converts_hiragana_reading_to_katakana_but_keeps_ascii_katakana_and_punctuation() {
-        let render = |reading: &str| PromptFormat::KotohaV1.render(PromptInput::new(reading, "天気"));
+        let render =
+            |reading: &str| PromptFormat::KotohaV1.render(PromptInput::new(reading, "天気"));
         assert_eq!(render("きょう"), "<app:generic><ctx>天気<in>キョウ<out>");
         assert_eq!(render("キョウ"), "<app:generic><ctx>天気<in>キョウ<out>");
         assert_eq!(render("A-b.2、"), "<app:generic><ctx>天気<in>A-b.2、<out>");
