@@ -512,6 +512,300 @@ class GGUFTests(unittest.TestCase):
         self.assertEqual(parsed["tensors"]["fusion.weights"]["type"], GGUFTensorType.F32)
 
 
+def make_gold_id_schema_record() -> dict:
+    return {
+        "reading": "あい",
+        "input": "あい",
+        "output": "アイ",
+        "left_context": "前",
+        "app_domain": "generic",
+        "gold_node_ids": [0, 1],
+        "nodes": [
+            {
+                "start_char": 0,
+                "end_char": 1,
+                "surface": "ア",
+                "lid": 1,
+                "rid": 1,
+                "word_cost": 100,
+                "prefix_cost": 2,
+                "suffix_cost": 3,
+                "is_unknown": False,
+            },
+            {
+                "start_char": 1,
+                "end_char": 2,
+                "surface": "イ",
+                "lid": 1,
+                "rid": 1,
+                "word_cost": 200,
+                "prefix_cost": 4,
+                "suffix_cost": 5,
+                "is_unknown": True,
+            },
+            {
+                "start_char": 0,
+                "end_char": 2,
+                "surface": "A",
+                "lid": 1,
+                "rid": 1,
+                "word_cost": 500,
+                "prefix_cost": 0,
+                "suffix_cost": 0,
+                "is_unknown": False,
+            },
+        ],
+        "edges": [
+            {"src": 0, "dst": 1, "conn_cost": 7},
+            {"src": 0, "dst": 2, "conn_cost": 11},
+        ],
+    }
+
+
+class SchemaAndScalingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        old_threads = torch.get_num_threads()
+        cls.addClassCleanup(torch.set_num_threads, old_threads)
+        torch.set_num_threads(1)
+
+    def test_gold_node_ids_costs_and_schema_flags_collate(self):
+        tokenizer = tiny_tokenizer()
+        batch = modal_kotoha_scratch.collate_dag_records(
+            [make_gold_id_schema_record()],
+            tokenizer,
+        )
+        scalar = batch["node_scalar_feats"][0]
+        self.assertEqual(scalar[0].tolist(), [105.0, 0.0, 1.0 / 16.0, 0.0])
+        self.assertEqual(scalar[1].tolist(), [209.0, 1.0, 1.0 / 16.0, 0.0])
+        self.assertEqual(scalar[2].tolist(), [500.0, 0.0, 2.0 / 16.0, 1.0])
+        self.assertEqual(batch["gold_node_mask"][0].tolist(), [True, True, False])
+        self.assertEqual(batch["gold_edge_mask"][0].tolist(), [True, False])
+        self.assertEqual(batch["edge_conn_cost"][0].tolist(), [7.0, 11.0])
+        self.assertEqual(
+            modal_kotoha_scratch.lattice_reading_for_model({"reading": "あい"}),
+            "アイ",
+        )
+        combining = "わ\u3099"
+        self.assertEqual(
+            modal_kotoha_scratch.lattice_reading_for_model({"reading": combining}),
+            combining,
+        )
+
+    def test_run_kotoha_dag_parallel_stub_schema_and_filtering(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log_path = root / "argv.jsonl"
+            binary = root / "stub_kotoha_cli.py"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"log_path = {str(log_path)!r}\n"
+                "lines = sys.stdin.read().splitlines()\n"
+                "with open(log_path, 'a', encoding='utf-8') as log:\n"
+                "    log.write(json.dumps({'argv': sys.argv[1:], 'stdin': lines}, ensure_ascii=False) + '\\n')\n"
+                "for line in lines:\n"
+                "    row = json.loads(line)\n"
+                "    if row.get('input') == 'skip':\n"
+                "        print(json.dumps({'reading': 'skip', 'gold_node_ids': None, 'nodes': [], 'edges': []}))\n"
+                "    else:\n"
+                "        print(json.dumps({\n"
+                "            'reading': 'あい',\n"
+                "            'gold_node_ids': [0, 1],\n"
+                "            'nodes': [\n"
+                "                {'start_char': 0, 'end_char': 1, 'surface': 'ア'},\n"
+                "                {'start_char': 1, 'end_char': 2, 'surface': 'イ'},\n"
+                "            ],\n"
+                "            'edges': [{'src': 0, 'dst': 1, 'conn_cost': 0}],\n"
+                "        }, ensure_ascii=False))\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            rows = [
+                {"input": "あい", "output": "アイ", "left_context": "前", "app_domain": "generic"},
+                {"input": "skip", "output": " skip ", "left_context": "", "app_domain": "generic"},
+            ]
+            out_path = root / "dags.jsonl"
+            modal_kotoha_scratch.run_kotoha_dag(
+                rows,
+                out_path,
+                binary=str(binary),
+                dict_path="unused.kdict",
+                workers=2,
+                chunk_size=1,
+            )
+            emitted = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(emitted), 1)
+            self.assertEqual(emitted[0]["gold_node_ids"], [0, 1])
+            self.assertIn("nodes", emitted[0])
+            self.assertIn("edges", emitted[0])
+            logs = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(logs), 2)
+            self.assertIn("--max-nodes", logs[0]["argv"])
+            self.assertIn("180", logs[0]["argv"])
+            self.assertIn("--max-slack", logs[0]["argv"])
+            self.assertIn("12000", logs[0]["argv"])
+            requests = [json.loads(line) for entry in logs for line in entry["stdin"]]
+            first_request = next(request for request in requests if request["input"] == "あい")
+            self.assertEqual(first_request["targets"], ["アイ"])
+            self.assertEqual(first_request["context"], "前")
+            target_request = modal_kotoha_scratch._dag_request_row({"input": "x", "target": "Y"})
+            self.assertNotIn("target", target_request)
+            self.assertEqual(target_request["targets"], ["Y"])
+
+    def test_semi_markov_logZ_casts_bf16_to_float32_with_gradients(self):
+        unary = torch.tensor([[1.0, 0.5]], dtype=torch.bfloat16, requires_grad=True)
+        trans = torch.zeros((1, 1), dtype=torch.bfloat16, requires_grad=True)
+        node_start = torch.tensor([[0, 1]])
+        node_end = torch.tensor([[1, 2]])
+        node_valid = torch.ones((1, 2), dtype=torch.bool)
+        edge_src = torch.tensor([[0]])
+        edge_dst = torch.tensor([[1]])
+        edge_valid = torch.ones((1, 1), dtype=torch.bool)
+        log_z = BiLatticeCRF.semi_markov_logZ(
+            unary,
+            trans,
+            node_start,
+            node_end,
+            node_valid,
+            edge_src,
+            edge_dst,
+            edge_valid,
+            2,
+        )
+        self.assertEqual(log_z.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(log_z).all())
+        log_z.sum().backward()
+        self.assertIsNotNone(unary.grad)
+        self.assertIsNotNone(trans.grad)
+        self.assertTrue(torch.isfinite(unary.grad.float()).all())
+        self.assertTrue(torch.isfinite(trans.grad.float()).all())
+
+    def test_fusion_loss_reduction_is_float32_for_bf16_inputs(self):
+        shape = (2, 3)
+        loss = fusion_loss(
+            torch.randn(shape, dtype=torch.bfloat16),
+            torch.randn(shape, dtype=torch.bfloat16),
+            torch.randn(shape, dtype=torch.bfloat16),
+            torch.full(shape, 2.0, dtype=torch.bfloat16),
+            torch.zeros(shape[0], dtype=torch.long),
+            FusionParams(),
+        )
+        self.assertEqual(loss.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(loss))
+
+    def test_batched_charlm_logprobs_match_sequential_scores(self):
+        tokenizer = tiny_tokenizer()
+        torch.manual_seed(7)
+        model = KotohaCharLM(FwdConfig(
+            vocab_size=tokenizer.vocab_size,
+            d_model=32,
+            n_layers=1,
+            n_heads=2,
+            d_ff=64,
+        ))
+        surfaces = ["漢字", "ア", "hello", "漢"]
+        device = torch.device("cpu")
+        batched = modal_kotoha_scratch.charlm_sequence_logprobs(
+            model,
+            tokenizer,
+            surfaces,
+            "前",
+            "code",
+            "fwd",
+            device,
+        )
+        sequential = torch.tensor([
+            modal_kotoha_scratch.charlm_sequence_logprob(
+                model, tokenizer, surface, "前", "code", "fwd", device,
+            )
+            for surface in surfaces
+        ])
+        self.assertTrue(torch.allclose(batched, sequential, atol=1e-4, rtol=0.0))
+
+    def test_cosine_warmup_schedule_reaches_peak_and_decays_to_floor(self):
+        total = 100
+        self.assertAlmostEqual(modal_kotoha_scratch.cosine_warmup_lr(0, total, 2.0), 0.4)
+        self.assertAlmostEqual(modal_kotoha_scratch.cosine_warmup_lr(4, total, 2.0), 2.0)
+        self.assertAlmostEqual(modal_kotoha_scratch.cosine_warmup_lr(99, total, 2.0), 0.1)
+        curve = [
+            modal_kotoha_scratch.cosine_warmup_multiplier(step, total)
+            for step in range(4, total)
+        ]
+        self.assertTrue(all(
+            first >= second - 1e-12
+            for first, second in zip(curve, curve[1:], strict=False)
+        ))
+        self.assertGreater(curve[1], curve[-1])
+
+    def test_full_preset_uses_a100_scale_and_stage_batches(self):
+        full = modal_kotoha_scratch.PRESETS["full"]
+        self.assertEqual(full["shards"], 16)
+        self.assertEqual(full["max_rows"], 500000)
+        self.assertEqual(full["lite_batch"], 48)
+        self.assertEqual(full["charlm_batch"], 96)
+        self.assertEqual(full["fusion_batch"], 8)
+        self.assertEqual(full["lite_steps"], 16000)
+        self.assertEqual(full["charlm_steps"], 20000)
+        self.assertEqual(full["fusion_steps"], 2000)
+        self.assertEqual(full["workers"], 8)
+        self.assertEqual(modal_kotoha_scratch.stage_batch_size(full, "lite"), 48)
+        smoke = modal_kotoha_scratch.PRESETS["smoke"]
+        self.assertEqual(modal_kotoha_scratch.stage_batch_size(smoke, "charlm"), 2)
+
+    def test_fusion_batch_uses_gold_ids_and_live_batched_gradients(self):
+        record = make_gold_id_schema_record()
+        record["nodes"][2]["surface"] = "亜"
+        tokenizer = tiny_tokenizer()
+        torch.manual_seed(11)
+        lite_config = tiny_config(tokenizer.vocab_size)
+        lite = BiLatticeCRF(lite_config)
+        fwd = KotohaCharLM(FwdConfig(
+            vocab_size=tokenizer.vocab_size,
+            d_model=32,
+            n_layers=1,
+            n_heads=2,
+            d_ff=64,
+        ))
+        rev = KotohaCharLM(RevConfig(
+            vocab_size=tokenizer.vocab_size,
+            d_model=32,
+            n_layers=1,
+            n_heads=2,
+            d_ff=64,
+        ))
+        device = torch.device("cpu")
+        rows = modal_kotoha_scratch.extract_fusion_candidate_rows(
+            [record], lite, tokenizer, device, k=4,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["candidates"][0]["nodes"], (0, 1))
+        fusion_batch = modal_kotoha_scratch.build_fusion_batch(
+            [record],
+            lite,
+            fwd,
+            rev,
+            tokenizer,
+            device,
+            k=4,
+            candidate_rows=rows,
+            grad_enabled=True,
+        )
+        self.assertIsNotNone(fusion_batch)
+        crf, fwd_scores, rev_scores, lengths, gold = fusion_batch
+        self.assertEqual(crf.shape, (1, 2))
+        self.assertEqual(fwd_scores.shape, (1, 2))
+        self.assertEqual(rev_scores.shape, (1, 2))
+        self.assertEqual(lengths.shape, (1, 2))
+        self.assertEqual(gold.tolist(), [0])
+        params = FusionParams()
+        loss = fusion_loss(crf, fwd_scores, rev_scores, lengths, gold, params)
+        loss.backward()
+        self.assertIsNotNone(fwd.lm_head.weight.grad)
+        self.assertIsNotNone(rev.lm_head.weight.grad)
+        self.assertIsNotNone(params.weights.grad)
+
+
 class ModalContractTests(unittest.TestCase):
     def test_modal_orchestrator_has_no_persistent_volume_api(self):
         source_path = ML_ROOT / "train" / "modal_kotoha_scratch.py"

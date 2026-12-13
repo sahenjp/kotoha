@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from dataclasses import asdict, dataclass
@@ -159,6 +160,35 @@ def collate_sft_examples(
     )
 
 
+def batched_sequence_logprobs(
+    model: KotohaCharLM,
+    examples: Sequence[tuple[Sequence[int], Sequence[int]]],
+    device: torch.device | str | None = None,
+    *,
+    grad_enabled: bool = False,
+) -> Tensor:
+    """Return length-unnormalized target logprobs for many SFT examples.
+
+    This is the batched equivalent of scoring each example independently. The
+    reduction stays in float32 even when the caller uses bf16 autocast.
+    """
+    if not examples:
+        raise ValueError("examples must not be empty")
+    if device is None:
+        device = next(model.parameters()).device
+    input_ids, labels, attn_mask = collate_sft_examples(examples)
+    input_ids = input_ids.to(device)
+    labels = labels.to(device)
+    attn_mask = attn_mask.to(device)
+    context = contextlib.nullcontext() if grad_enabled else torch.no_grad()
+    with context:
+        logits = model(input_ids, attn_mask).float()
+        logprobs = torch.log_softmax(logits, dim=-1)
+        valid = labels.ne(-100)
+        gathered = logprobs.gather(2, labels.clamp_min(0).unsqueeze(-1)).squeeze(-1)
+        return (gathered * valid).sum(dim=1)
+
+
 class FusionParams(nn.Module):
     """Trainable positive fusion coefficients exported as ``fusion.weights``.
 
@@ -226,9 +256,13 @@ def fusion_loss(
     if gold_idx.shape != (shape[0],):
         raise ValueError("gold_idx must have shape [batch]")
 
-    weights = _fusion_weights(fusion_params).to(device=crf_scores.device, dtype=crf_scores.dtype)
+    crf_scores = crf_scores.float()
+    fwd_logprobs = fwd_logprobs.float()
+    rev_logprobs = rev_logprobs.float()
+    char_lens = char_lens.float()
+    weights = _fusion_weights(fusion_params).to(device=crf_scores.device, dtype=torch.float32)
     positive = F.softplus(weights)
-    lengths = char_lens.to(crf_scores.dtype).clamp_min(1.0)
+    lengths = char_lens.clamp_min(1.0)
     length_power = positive[6]
     fwd_reward = fwd_logprobs / lengths.pow(length_power)
     rev_reward = rev_logprobs / lengths.pow(length_power)
