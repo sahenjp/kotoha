@@ -1,6 +1,7 @@
 mod compile;
 mod format;
 mod pattern;
+mod sudachi;
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -12,7 +13,9 @@ use memmap2::Advice;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
-pub use compile::{CompileStats, InputEntry, compile_from_entries, compile_mozc_dir};
+pub use compile::{
+    CompileStats, InputEntry, compile_from_entries, compile_mozc_and_sudachi_dir, compile_mozc_dir,
+};
 use format::{
     PACKED_ENTRY_SIZE, TRIE_EDGE_SIZE, TRIE_NODE_SIZE, get_bit, read_i16, read_u16, read_u32,
     slice_at, validate_header,

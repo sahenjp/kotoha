@@ -1,5 +1,7 @@
 //! Exact shortest paths over dictionary entries and unknown tokens.
 
+mod dag;
+pub use dag::{LatticeDag, LatticeDagEdge, LatticeDagNode};
 mod japanese;
 mod numbers;
 
@@ -530,6 +532,33 @@ impl<'a> Search<'a> {
             });
 
             let suffix = &reading[start..cut];
+            if mozc
+                && start > 0
+                && suffix.len() >= 6
+                && let Some(base) = unvoice(ch)
+            {
+                let mut key = String::with_capacity(suffix.len());
+                key.push(base);
+                key.push_str(&suffix[ch.len_utf8()..]);
+                lexicon.visit_prefix_matches(&key, &mut |len, entry| {
+                    if len >= 6
+                        && len <= suffix.len()
+                        && suffix.is_char_boundary(len)
+                        && (434..2060).contains(&entry.lid)
+                    {
+                        add(Node {
+                            start,
+                            end: start + len,
+                            end_char: byte_to_char[start + len],
+                            surface: Cow::Borrowed(entry.surface),
+                            lid: entry.lid,
+                            rid: entry.rid,
+                            word_cost: i64::from(entry.cost) + 2000,
+                            is_unknown: false,
+                        });
+                    }
+                });
+            }
             let mut variant = |len: usize, surface: String, lid, rid, word_cost, is_unknown| {
                 add(Node {
                     start,
@@ -901,4 +930,16 @@ fn find_end(
         index += 1;
     }
     (reading.len(), index)
+}
+
+fn unvoice(ch: char) -> Option<char> {
+    match ch {
+        'ゔ' => Some('う'),
+        'が' | 'ぎ' | 'ぐ' | 'げ' | 'ご' | 'ざ' | 'じ' | 'ず' | 'ぜ' | 'ぞ' | 'だ' | 'ぢ'
+        | 'づ' | 'で' | 'ど' | 'ば' | 'び' | 'ぶ' | 'べ' | 'ぼ' => {
+            char::from_u32(ch as u32 - 1)
+        }
+        'ぱ' | 'ぴ' | 'ぷ' | 'ぺ' | 'ぽ' => char::from_u32(ch as u32 - 2),
+        _ => None,
+    }
 }

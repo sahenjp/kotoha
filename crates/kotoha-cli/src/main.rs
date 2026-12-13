@@ -1,3 +1,4 @@
+mod dag;
 mod hybrid;
 mod mozkey;
 
@@ -16,7 +17,7 @@ use kotoha_core::{
     ConvertOptions, HistoryBoosts, Lattice, LatticePath, Lexicon, LiveSession, kata_to_hira,
     segment_path,
 };
-use kotoha_dict::{CompiledDict, compile_mozc_dir};
+use kotoha_dict::{CompiledDict, compile_mozc_and_sudachi_dir, compile_mozc_dir};
 #[cfg(feature = "neural")]
 use kotoha_neural::{
     HybridConverter as NeuralHybridConverter, LatticeRescorer, LlamaEngine, LlamaEngineConfig,
@@ -138,12 +139,16 @@ enum Commands {
         #[arg(long)]
         mozc_dir: PathBuf,
         #[arg(long)]
+        sudachi_dir: Option<PathBuf>,
+        #[arg(long)]
         out: PathBuf,
         #[arg(long)]
         overlay: Vec<PathBuf>,
         #[arg(long)]
         json: bool,
     },
+    /// Export a lattice, or check exact surface reachability with --target.
+    Dag(dag::Args),
     /// Convert a reading once, or serve newline-delimited JSON requests.
     Convert {
         #[arg(long)]
@@ -627,13 +632,15 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     match Cli::parse().command {
+        Commands::Dag(args) => dag::run(args),
         Commands::Config { command } => config_command(command),
         Commands::Compile {
             mozc_dir,
+            sudachi_dir,
             out,
             overlay,
             json,
-        } => compile_command(&mozc_dir, &out, &overlay, json),
+        } => compile_command(&mozc_dir, sudachi_dir.as_deref(), &out, &overlay, json),
         Commands::Convert {
             dict,
             nbest,
@@ -767,13 +774,18 @@ fn config_command(command: ConfigCommands) -> Result<(), Box<dyn Error>> {
 
 fn compile_command(
     mozc_dir: &Path,
+    sudachi_dir: Option<&Path>,
     out: &Path,
     overlays: &[PathBuf],
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     let overlay_refs: Vec<_> = overlays.iter().map(PathBuf::as_path).collect();
-    let stats = compile_mozc_dir(mozc_dir, out, &overlay_refs)?;
+    let stats = if let Some(dir) = sudachi_dir {
+        compile_mozc_and_sudachi_dir(mozc_dir, dir, out, &overlay_refs)?
+    } else {
+        compile_mozc_dir(mozc_dir, out, &overlay_refs)?
+    };
     let report = CompileReport {
         entry_count: stats.entry_count,
         unique_readings: stats.unique_readings,

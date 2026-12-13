@@ -20,6 +20,34 @@ pub(super) fn mozc(lexicon: &dyn Lexicon) -> bool {
 
 pub(super) fn adjustment(left: &str, key: &str, right: &str, entry: EntryRef<'_>) -> i64 {
     let word = entry.surface;
+    // In Japanese prose prefer kana for spelled-out loanwords, leaving
+    // acronyms and standalone conversion unchanged.
+    if (!left.is_empty() || !right.is_empty())
+        && word.len() >= 4
+        && word.bytes().all(|b| b.is_ascii_alphabetic())
+        && word.bytes().any(|b| b.is_ascii_lowercase())
+        && key.starts_with(|c| matches!(c, 'ぁ'..='ゖ'))
+    {
+        return 2200;
+    }
+    // 半濁音 normally follows a moraic nasal or a geminate. Prefer an
+    // exact katakana loanword over a speculative unvoiced surname elsewhere.
+    if !left.is_empty()
+        && !left.ends_with(['っ', 'ん'])
+        && key.starts_with(['ぱ', 'ぴ', 'ぷ', 'ぺ', 'ぽ'])
+        && key.len() >= 9
+        && word == crate::hira_to_kata(key)
+    {
+        return -3000;
+    }
+    // 一昨 is a bound temporal prefix (一昨年, 一昨夜, 一昨日).
+    if word == "一昨"
+        && !["ねん", "や", "じつ", "ばん", "しゅう", "げつ"]
+            .iter()
+            .any(|s| right.starts_with(s))
+    {
+        return 3500;
+    }
     if left.is_empty()
         && key.len() == 3
         && !right.is_empty()

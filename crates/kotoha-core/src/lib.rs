@@ -7,7 +7,10 @@ pub mod segmenter;
 pub mod typo;
 
 pub use embedding::{EMBED_DIM, EmbeddingPredictor, PredictedCompletion};
-pub use lattice::{ConvertOptions, DynamicEntry, HistoryBoosts, Lattice, LatticeNode, LatticePath};
+pub use lattice::{
+    ConvertOptions, DynamicEntry, HistoryBoosts, Lattice, LatticeDag, LatticeDagEdge,
+    LatticeDagNode, LatticeNode, LatticePath,
+};
 pub use lexicon::{EntryRef, Lexicon, MemoryLexicon};
 pub use live::{CommitResult, LiveSession, SessionMode, SessionOptions, SessionView};
 pub use romaji::{

@@ -383,6 +383,22 @@ pub fn compile_mozc_dir(
     out_path: &Path,
     overlays: &[&Path],
 ) -> Result<CompileStats, DictError> {
+    compile_dir(mozc_dir, None, out_path, overlays)
+}
+pub fn compile_mozc_and_sudachi_dir(
+    mozc_dir: &Path,
+    sudachi_dir: &Path,
+    out_path: &Path,
+    overlays: &[&Path],
+) -> Result<CompileStats, DictError> {
+    compile_dir(mozc_dir, Some(sudachi_dir), out_path, overlays)
+}
+fn compile_dir(
+    mozc_dir: &Path,
+    sudachi: Option<&Path>,
+    out_path: &Path,
+    overlays: &[&Path],
+) -> Result<CompileStats, DictError> {
     let id_path = mozc_dir.join("id.def");
     let connection_path = mozc_dir.join("connection_single_column.txt");
     let boundary_path = mozc_dir.join("boundary.def");
@@ -403,6 +419,9 @@ pub fn compile_mozc_dir(
 
     let mut entries = load_dictionary_entries(mozc_dir)?;
     let common_noun_id = resolve_common_noun_id(&pos_features, pos_size)?;
+    if let Some(dir) = sudachi {
+        crate::sudachi::merge(dir, &mut entries, &pos_features, common_noun_id)?;
+    }
     for overlay in overlays {
         entries.extend(load_overlay_entries(overlay, common_noun_id)?);
     }
