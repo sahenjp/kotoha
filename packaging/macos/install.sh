@@ -1,8 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 model=
+dict=
+no_model=false
 while (($#)); do
     case $1 in
+        --no-model) no_model=true ;;
+        --dict) [[ $# -ge 2 && -f $2 ]] || { echo '--dict requires a file' >&2; exit 1; }; dict=$2; shift ;;
         --model) [[ $# -ge 2 ]] || { echo '--model requires a path' >&2; exit 1; }; model=$2; shift ;;
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
     esac
@@ -40,10 +44,17 @@ for tool in kotoha-cli kotoha-settings; do
 done
 resources="$installed/Contents/Resources"
 if [[ ! -e $data/config.json ]]; then install -m600 "$resources/config.json.example" "$data/config.json"; fi
-if [[ -f $resources/mozc.kdict ]]; then
+if [[ -n $dict ]]; then
+    [[ $dict -ef $data/mozc.kdict ]] || install -m644 "$dict" "$data/mozc.kdict"
+elif [[ -f $resources/mozc.kdict ]]; then
     install -m644 "$resources/mozc.kdict" "$data/mozc.kdict"
 elif [[ ! -f $data/mozc.kdict ]]; then
-    echo "Copy a compiled mozc.kdict to $data before typing."
+    if curl -fL --retry 3 -o "$data/mozc.kdict.part" "https://github.com/sahenjp/kotoha/releases/latest/download/mozc.kdict"; then
+        mv "$data/mozc.kdict.part" "$data/mozc.kdict"
+    else
+        rm -f "$data/mozc.kdict.part"
+        echo 'Warning: dictionary download failed; install mozc.kdict before typing.' >&2
+    fi
 fi
 if [[ -n $model ]]; then
     if [[ -d $model ]]; then models=("$model"/*.gguf); else models=("$model"); fi
@@ -54,5 +65,15 @@ for model_file in "${models[@]}"; do
     [[ -f $model_file ]] || continue
     [[ $model_file -ef $data/${model_file##*/} ]] || install -m644 "$model_file" "$data/"
 done
+existing_models=("$data"/*.gguf)
+if [[ -z $model ]] && ! "$no_model" && [[ ! -f ${existing_models[0]} ]]; then
+    model_dest="$data/kotoha-ultra-310m-v1-s3-Q8_0.gguf"
+    if curl -fL --retry 3 -o "$model_dest.part" "https://github.com/sahenjp/kotoha/releases/latest/download/kotoha-ultra-310m-v1-s3-Q8_0.gguf"; then
+        mv "$model_dest.part" "$model_dest"
+    else
+        rm -f "$model_dest.part"
+        echo 'Warning: model download failed; continuing without a model.' >&2
+    fi
+fi
 "$installed/Contents/MacOS/KotohaIME" --register
 echo 'Open System Settings > Keyboard > Text Input > Edit, then add Kotoha under Japanese.'

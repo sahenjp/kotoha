@@ -51,6 +51,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-windows-
 
+      - name: Download dictionary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force data | Out-Null
+          curl.exe -fL --retry 3 -o data/mozc.kdict https://github.com/sahenjp/kotoha/releases/download/v0.1.0-12/mozc.kdict
+          if ($LASTEXITCODE -ne 0) { throw 'Dictionary download failed' }
+          if ((Get-FileHash data/mozc.kdict -Algorithm SHA256).Hash -ne '079465b74621139ca8b5d891ce46fafff905db80cc3de59d0aadb97c359bc96c') { throw 'Dictionary checksum mismatch' }
+
       - name: Build Rust FFI, CLI, and TSF DLL
         shell: pwsh
         run: |

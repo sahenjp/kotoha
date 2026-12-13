@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'kotoha'),
-    [string]$ModelPath
+    [string]$ModelPath,
+    [switch]$NoModel
 )
 
 Set-StrictMode -Version Latest
@@ -34,6 +35,25 @@ if ($ModelPath) {
     } else { throw "ModelPath must be a GGUF file or directory: $ModelPath" }
 }
 
+
+function Get-ReleaseFile([string]$Name) {
+    $destination = Join-Path $InstallDir $Name
+    $partial = "$destination.part"
+    try {
+        Invoke-WebRequest -Uri "https://github.com/sahenjp/kotoha/releases/latest/download/$Name" -OutFile $partial
+        Move-Item -LiteralPath $partial -Destination $destination -Force
+    } catch {
+        Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+        Write-Warning "Download failed for ${Name}: $_"
+    }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'mozc.kdict') -PathType Leaf)) {
+    Get-ReleaseFile 'mozc.kdict'
+}
+if (-not $NoModel -and -not $ModelPath -and @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.gguf' -File).Count -eq 0) {
+    Get-ReleaseFile 'kotoha-ultra-310m-v1-s3-Q8_0.gguf'
+}
+
 $configDir = Join-Path $env:APPDATA 'kotoha'
 $configPath = Join-Path $configDir 'config.json'
 New-Item -ItemType Directory -Force $configDir | Out-Null
@@ -59,10 +79,11 @@ if ($configWasCreated -and
     } else {
         $configObject | Add-Member -NotePropertyName dict_path -NotePropertyValue $dictPath
     }
-    $installedModel = @('kotoha-standard.gguf', 'kotoha-lite.gguf') | ForEach-Object {
+    $installedModel = @('kotoha-standard.gguf', 'kotoha-lite.gguf', 'kotoha-ultra-310m-v1-s3-Q8_0.gguf') | ForEach-Object {
         $candidate = Join-Path $InstallDir $_
         if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
     } | Select-Object -First 1
+    if (-not $installedModel) { $installedModel = Get-ChildItem -LiteralPath $InstallDir -Filter '*.gguf' -File | Sort-Object Name | Select-Object -First 1 -ExpandProperty FullName }
     if ($installedModel) {
         if ($configObject.PSObject.Properties['model_path']) { $configObject.model_path = $installedModel }
         else { $configObject | Add-Member -NotePropertyName model_path -NotePropertyValue $installedModel }

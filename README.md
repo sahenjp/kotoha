@@ -48,3 +48,6 @@ cargo test --workspace --release
 ## ライセンス
 
 MIT ライセンスです。詳細は [LICENSE](LICENSE) を参照してください。
+
+
+Installers use a bundled `mozc.kdict` and GGUF model when available. Otherwise, they download the dictionary and default model from the latest Kotoha release. Use `--no-model` on Linux or macOS, or `-NoModel` on Windows, to skip the automatic model download. Linux `--no-neural` also skips it. Offline downloads warn and can be retried later; a dictionary is required for conversion.

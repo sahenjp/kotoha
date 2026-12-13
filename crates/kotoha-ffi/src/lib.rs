@@ -5790,7 +5790,10 @@ mod tests {
         assert!(!ptr.is_null());
         let path = unsafe { CString::from_raw(ptr) };
         let path = path.to_str().expect("utf-8 path");
-        assert!(path.starts_with('/'), "{path} is absolute");
+        assert!(
+            std::path::Path::new(path).is_absolute(),
+            "{path} is absolute"
+        );
         assert!(path.ends_with("mozc.kdict"), "{path} names the dictionary");
         assert!(!unsafe { kotoha_engine_has_neural(ptr::null()) });
     }

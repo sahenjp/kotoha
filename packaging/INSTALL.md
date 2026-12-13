@@ -301,3 +301,6 @@ focus away commits the current composition instead of discarding it.
 `Zenkaku_Hankaku` is left to Fcitx5's global trigger binding.
 
 Optional `kotoha-lite.gguf` and `kotoha-standard.gguf` models are installed and detected automatically when included in the package. Supply a GGUF file or directory with `--model PATH` (Linux/macOS) or `-ModelPath PATH` (Windows).
+
+
+Installers use a bundled `mozc.kdict` and GGUF model when available. Otherwise, they download the dictionary and default model from the latest Kotoha release. Use `--no-model` on Linux or macOS, or `-NoModel` on Windows, to skip the automatic model download. Linux `--no-neural` also skips it. Offline downloads warn and can be retried later; a dictionary is required for conversion.

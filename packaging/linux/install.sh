@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
     cat <<'HELP'
 Usage: install.sh [--prefix PATH] [--no-neural] [--dict PATH] [--skip-build]
-                  [--model PATH] [--arch-pkg] [--dry-run] [--help]
+                  [--model PATH] [--no-model] [--arch-pkg] [--dry-run] [--help]
 Install Kotoha for Fcitx5. Source builds default to /usr/local. On Arch a
 local package is preferred (/usr). --no-neural selects a source build.
 --skip-build reuses target/release and target/fcitx5-install.
@@ -14,7 +14,7 @@ HELP
 fail() { echo "install: $*" >&2; exit 1; }
 root=$(cd "$(dirname "$0")/../.." && pwd)
 prefix=/usr/local
-explicit=false arch=false dry=false skip=false no_neural=false
+explicit=false arch=false dry=false skip=false no_neural=false no_model=false
 dict=
 model=
 while (($#)); do
@@ -25,6 +25,7 @@ while (($#)); do
             if [[ $1 == --dict ]]; then dict=$(realpath -m -- "$2"); elif [[ $1 == --model ]]; then model=$(realpath -m -- "$2"); else prefix=$2; explicit=true; fi
             shift ;;
         --no-neural) no_neural=true ;;
+        --no-model) no_model=true ;;
         --skip-build) skip=true ;;
         --arch-pkg) arch=true ;;
         --dry-run) dry=true ;;
@@ -95,11 +96,29 @@ if [[ -z $dict ]] && "$arch" && { [[ -f /usr/share/kotoha/mozc.kdict ]] || "$dry
 else
     if [[ -z $dict && -f $root/data/mozc.kdict ]]; then dict="$root/data/mozc.kdict"; fi
     if [[ -z $dict ]]; then
-        [[ -d $root/data/mozc_oss ]] || fail 'supply --dict PATH or populate data/mozc_oss'
-        if "$dry"; then dict='<temporary>/mozc.kdict'; else scratch=$(mktemp -d); dict="$scratch/mozc.kdict"; fi
-        extra=()
-        if [[ -d $root/data/sudachi ]]; then extra+=(--sudachi-dir "$root/data/sudachi"); fi
-        run "$cli" compile --mozc-dir "$root/data/mozc_oss" "${extra[@]}" --out "$dict"
+        if "$dry"; then scratch='<temporary>'; else scratch=$(mktemp -d); fi
+        dict="$scratch/mozc.kdict"
+        mozc_dir="$root/data/mozc_oss"
+        if [[ ! -d $mozc_dir ]]; then
+            if "$dry"; then
+                run curl -fL --retry 3 -o "$dict" "https://github.com/sahenjp/kotoha/releases/latest/download/mozc.kdict"
+            elif command -v curl >/dev/null && curl -fL --retry 3 -o "$dict.part" "https://github.com/sahenjp/kotoha/releases/latest/download/mozc.kdict"; then
+                mv "$dict.part" "$dict"
+            else
+                rm -f "$dict.part"
+                for tool in git curl unzip; do need "$tool"; done
+                git clone --depth 1 https://github.com/google/mozc.git "$scratch/mozc"
+                mozc_dir="$scratch/mozc/src/data/dictionary_oss"
+                for rule in boundary segmenter special_pos; do
+                    cp "$scratch/mozc/src/data/rules/$rule.def" "$mozc_dir/$rule.def"
+                done
+            fi
+        fi
+        if [[ -d $mozc_dir ]] || { ! "$dry" && [[ ! -f $dict ]]; }; then
+            extra=()
+            if [[ -d $root/data/sudachi ]]; then extra+=(--sudachi-dir "$root/data/sudachi"); fi
+            run "$cli" compile --mozc-dir "$mozc_dir" "${extra[@]}" --out "$dict"
+        fi
     fi
     dest="$prefix/share/kotoha/mozc.kdict"
     if ((EUID != 0)); then dest="${XDG_DATA_HOME:-$HOME/.local/share}/kotoha/mozc.kdict"; fi
@@ -115,6 +134,17 @@ else
 fi
 dest_dir="$prefix/share/kotoha"
 if ((EUID != 0)); then dest_dir="${XDG_DATA_HOME:-$HOME/.local/share}/kotoha"; fi
+if ((${#models[@]} == 0)) && [[ -z $model ]] && ! "$no_model" && ! "$no_neural" && [[ -z $(find "$dest_dir" -maxdepth 1 -name '*.gguf' -type f -print -quit 2>/dev/null) ]]; then
+    model_dest="$dest_dir/kotoha-ultra-310m-v1-s3-Q8_0.gguf"
+    if "$dry"; then
+        run curl -fL --retry 3 -o "$model_dest.part" "https://github.com/sahenjp/kotoha/releases/latest/download/kotoha-ultra-310m-v1-s3-Q8_0.gguf"
+    elif mkdir -p "$dest_dir" && command -v curl >/dev/null && curl -fL --retry 3 -o "$model_dest.part" "https://github.com/sahenjp/kotoha/releases/latest/download/kotoha-ultra-310m-v1-s3-Q8_0.gguf"; then
+        mv "$model_dest.part" "$model_dest"
+    else
+        rm -f "$model_dest.part"
+        echo 'Warning: model download failed; continuing without a model.' >&2
+    fi
+fi
 for model_file in "${models[@]}"; do
     if [[ ! $model_file -ef $dest_dir/${model_file##*/} ]]; then
         run install -Dm644 -- "$model_file" "$dest_dir/${model_file##*/}"

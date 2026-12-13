@@ -29,6 +29,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test without neural support
         run: cargo test --release --locked --workspace --exclude kotoha-neural --no-default-features
+      - name: Download dictionary
+        run: |
+          mkdir -p data
+          curl -fL --retry 3 -o data/mozc.kdict https://github.com/sahenjp/kotoha/releases/download/v0.1.0-12/mozc.kdict
+          echo "079465b74621139ca8b5d891ce46fafff905db80cc3de59d0aadb97c359bc96c  data/mozc.kdict" | shasum -a 256 -c -
       - name: Build input method and installers
         run: packaging/macos/build-macos.sh --no-neural
       - uses: actions/upload-artifact@v4

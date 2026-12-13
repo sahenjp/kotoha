@@ -711,7 +711,11 @@ impl KotohaConfig {
         }
         let mut candidates = Vec::new();
         for dir in dirs {
-            for name in ["kotoha-standard.gguf", "kotoha-lite.gguf"] {
+            for name in [
+                "kotoha-standard.gguf",
+                "kotoha-lite.gguf",
+                "kotoha-ultra-310m-v1-s3-Q8_0.gguf",
+            ] {
                 candidates.push(dir.join(name));
                 candidates.push(dir.join("models").join(name));
             }
@@ -722,9 +726,41 @@ impl KotohaConfig {
     /// Resolve an explicit model or discover an installed model.
     pub fn resolve_model_path(&self, lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
         self.model_path.clone().or_else(|| {
-            self.model_candidates_with(lookup)
-                .into_iter()
-                .find(|p| p.is_file())
+            let candidates = self.model_candidates_with(lookup);
+            if let Some(path) = candidates.iter().find(|p| p.is_file()) {
+                return Some(path.clone());
+            }
+            let mut dirs = Vec::new();
+            for candidate in candidates {
+                if let Some(dir) = candidate.parent() {
+                    let dir = dir.to_path_buf();
+                    if !dirs.contains(&dir) {
+                        dirs.push(dir);
+                    }
+                }
+            }
+            for dir in dirs {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                let mut paths: Vec<_> = entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension().is_some_and(|ext| ext == "gguf")
+                            && path.is_file()
+                            && std::fs::File::open(path).is_ok()
+                    })
+                    .collect();
+                paths.sort_by_key(|path| {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    (!name.starts_with("kotoha-"), name.into_owned())
+                });
+                if let Some(path) = paths.into_iter().next() {
+                    return Some(path);
+                }
+            }
+            None
         })
     }
 
@@ -1054,6 +1090,12 @@ mod tests {
         std::fs::write(&lite, b"").unwrap();
         std::fs::write(&standard, b"").unwrap();
         assert_eq!(config.resolve_model_path(lookup), Some(standard));
+        std::fs::remove_file(&lite).unwrap();
+        std::fs::remove_file(data.join("models/kotoha-standard.gguf")).unwrap();
+        let fallback = data.join("kotoha-ultra-custom.gguf");
+        std::fs::write(data.join("aaa.gguf"), b"").unwrap();
+        std::fs::write(&fallback, b"").unwrap();
+        assert_eq!(config.resolve_model_path(lookup), Some(fallback));
         std::fs::remove_dir_all(root).unwrap();
     }
 
