@@ -42,7 +42,7 @@ class KotohaInputController: IMKInputController {
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
-        panel = IMKCandidates(server: server, panelType: UInt(kIMKSingleColumnScrollingCandidatePanel))
+        panel = IMKCandidates(server: server, panelType: IMKCandidatePanelType(kIMKSingleColumnScrollingCandidatePanel))
     }
 
     deinit { kotoha_session_free(session) }
@@ -82,7 +82,7 @@ class KotohaInputController: IMKInputController {
         choices = view["candidates"] as? [String] ?? []
         if selecting && !choices.isEmpty {
             panel?.update()
-            panel?.show(UInt(kIMKLocateCandidatesBelowHint))
+            panel?.show(IMKCandidatesLocationHint(kIMKLocateCandidatesBelowHint))
             if let index = view["candidate_index"] as? Int, choices.indices.contains(index), let panel = panel {
                 _ = panel.selectCandidate(withIdentifier: panel.candidateIdentifier(atLineNumber: index))
             }
