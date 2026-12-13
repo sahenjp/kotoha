@@ -179,7 +179,7 @@ impl ContextManager {
             special_dict_options: SpecialDictOptions::default(),
             enable_convenience_conversions: true,
             enable_legacy_datetime_readings: false,
-            enable_ai_model_aliases: true,
+            enable_ai_model_aliases: false,
             model_aliases: ModelAliasRegistry::default(),
             clipboard: ClipboardContext::new(),
             left_context: String::new(),
@@ -710,6 +710,20 @@ mod tests {
     #[test]
     fn snapshot_combines_dictionaries_and_convenience_with_feature_toggles() {
         let mut manager = ContextManager::in_memory().unwrap();
+        for reading in ["あやねる", "SOL"] {
+            assert!(
+                manager
+                    .build_snapshot(reading)
+                    .unwrap()
+                    .dynamic_entries
+                    .is_empty()
+            );
+        }
+        manager.set_special_dict_options(SpecialDictOptions {
+            seiyuu_aliases: true,
+            ..Default::default()
+        });
+        manager.configure_model_aliases(true, None, false);
         assert_eq!(
             manager
                 .user_dict_mut()

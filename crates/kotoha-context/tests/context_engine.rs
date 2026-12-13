@@ -412,6 +412,10 @@ fn history_db_reports_its_own_state() {
 #[test]
 fn utility_and_dictionary_entries_rank_in_the_lattice() {
     let mut manager = ContextManager::in_memory().unwrap();
+    manager.set_special_dict_options(kotoha_context::SpecialDictOptions {
+        slang_conversions: true,
+        ..Default::default()
+    });
     manager.set_datetime_candidates_enabled(true);
     manager
         .user_dict_mut()

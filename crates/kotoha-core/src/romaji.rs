@@ -40,6 +40,7 @@ const TECH_WORDS: &[&str] = &[
     "ime",
     "impl",
     "info",
+    "iphone",
     "javascript",
     "json",
     "kotoha",
@@ -205,12 +206,29 @@ impl EnglishDetector {
                 .any(|cluster| lower.starts_with(cluster))
     }
 
+    fn english_prefix_len(&self, word: &str) -> usize {
+        if TECH_WORDS.contains(&word.to_ascii_lowercase().as_str()) {
+            return word.len();
+        }
+        let english = self.is_english(word);
+        if let Some(len) = mixed_word_prefix_len(word)
+            && (!english || starts_complete_japanese_follower(&word[len..]))
+        {
+            return len;
+        }
+        if english { word.len() } else { 0 }
+    }
+
     /// Returns the byte ranges to preserve as ASCII within mixed input.
     pub fn spans(&self, raw: &str) -> Vec<Range<usize>> {
         let mut spans = Vec::new();
         for (start, token) in chunks(raw, |ch| {
             ch.is_ascii_graphic() && !matches!(ch, ',' | '<' | '>' | '"')
         }) {
+            // Avoid treating a partial name as a path with a Japanese suffix.
+            if is_romaji_name(token.trim_end_matches(['.', ';', '!'])) {
+                continue;
+            }
             // A separator after a code token belongs to the ASCII prefix.
             // Split before path detection, which would consume e.g. API/no.
             if let Some((head, suffix)) = token.rsplit_once(['-', '/', ':', '.', '_'])
@@ -239,17 +257,19 @@ impl EnglishDetector {
             for (offset, word) in chunks(token, |ch| {
                 ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\'')
             }) {
-                let len = if let Some(len) = mixed_word_prefix_len(word) {
-                    let suffix = &word[len..];
-                    if self.is_english(word) && !starts_complete_japanese_follower(suffix) {
-                        word.len()
-                    } else {
-                        len
-                    }
-                } else if self.is_english(word) {
-                    word.len()
+                let lower = word.bytes().take_while(u8::is_ascii_lowercase).count();
+                let upper = word[lower..]
+                    .bytes()
+                    .take_while(u8::is_ascii_uppercase)
+                    .count();
+                let (offset, word, len) = if upper >= 2
+                    && complete_romaji_segment(&word[..lower])
+                    && (lower + upper == word.len()
+                        || valid_mixed_japanese_suffix(&word[lower + upper..]))
+                {
+                    (offset + lower, &word[lower..], upper)
                 } else {
-                    0
+                    (offset, word, self.english_prefix_len(word))
                 };
                 if len != 0 {
                     let begin = start + offset;
@@ -466,6 +486,18 @@ fn valid_romaji_from(bytes: &[u8], offset: usize, memo: &mut [Option<bool>]) -> 
     valid
 }
 
+fn complete_romaji_segment(segment: &str) -> bool {
+    segment.len() >= 2
+        && segment.ends_with(['a', 'i', 'u', 'e', 'o', 'n'])
+        && segment.bytes().all(|b| b.is_ascii_lowercase())
+        && !TECH_WORDS.contains(&segment)
+        && is_valid_romaji(segment)
+}
+
+fn is_romaji_name(token: &str) -> bool {
+    token.contains('/') && token.split('/').all(complete_romaji_segment)
+}
+
 fn is_address_or_path(token: &str) -> bool {
     if let Some((scheme, _)) = token.split_once("://") {
         return !scheme.is_empty()
@@ -492,7 +524,8 @@ fn is_address_or_path(token: &str) -> bool {
         return true;
     }
     if let Some((head, tail)) = token.split_once(['/', '\\']) {
-        return !tail.is_empty()
+        return !is_romaji_name(token)
+            && !tail.is_empty()
             && !head.contains([',', '[', ']'])
             && (head != "z" || tail.contains(['/', '.']));
     }
@@ -653,7 +686,10 @@ pub fn romaji_to_hiragana(raw: &str) -> String {
 
 /// Converts a complete romaji string with explicit input behavior options.
 pub fn romaji_to_hiragana_with_options(raw: &str, options: RomajiOptions) -> String {
-    if options.auto_english_mix && raw.bytes().any(|byte| byte.is_ascii_uppercase()) {
+    if options.auto_english_mix
+        && (raw.bytes().any(|byte| byte.is_ascii_uppercase())
+            || (raw.contains(['/', '\\', '.', '_']) && !raw.starts_with("z/")))
+    {
         let mut composition = Composition::default();
         composition.push_ascii_with_options(raw, true, true, options);
         return composition.reading;
@@ -661,6 +697,15 @@ pub fn romaji_to_hiragana_with_options(raw: &str, options: RomajiOptions) -> Str
     let mut result = String::with_capacity(raw.len());
     romanize_with_options(raw, true, options, |_, kana| result.push_str(kana));
     result
+}
+
+fn between_japanese_segments(before: &str, after: &str) -> bool {
+    let japanese = |ch: char| matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '一'..='鿿');
+    let boundary = |ch: char| !ch.is_ascii_alphabetic();
+    (before.ends_with(japanese)
+        || complete_romaji_segment(before.rsplit(boundary).next().unwrap_or_default()))
+        && (after.starts_with(japanese)
+            || complete_romaji_segment(after.split(boundary).next().unwrap_or_default()))
 }
 
 fn romanize_with_options(
@@ -673,6 +718,11 @@ fn romanize_with_options(
     let mut offset = 0;
     while offset < raw.len() {
         let tail = &lower.as_bytes()[offset..];
+        if tail[0] == b'/' && between_japanese_segments(&raw[..offset], &raw[offset + 1..]) {
+            emit(offset..offset + 1, "・");
+            offset += 1;
+            continue;
+        }
         if options.numeric_punctuation
             && matches!(tail[0], b'.' | b',')
             && offset > 0

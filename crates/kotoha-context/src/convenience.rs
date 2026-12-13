@@ -30,7 +30,14 @@ pub fn convenience_candidates(reading: &str) -> Vec<DynamicEntry> {
                 .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok());
             epoch.and_then(|epoch| date_candidates(&key, epoch))
         }
-        _ => calculate(&key).map(|result| vec![(result, 1200)]),
+        _ => calculate(&key).map(|result| {
+            if key.ends_with(['=', '＝']) {
+                let equation = format!("{key}{result}");
+                vec![(result, 1200), (equation, 1250)]
+            } else {
+                vec![(result, 1200)]
+            }
+        }),
     };
     candidates
         .unwrap_or_default()
@@ -82,7 +89,13 @@ pub(crate) fn is_generated_conversion(reading: &str, surface: &str) -> bool {
                         _ => byte.is_ascii_hexdigit(),
                     })
         }
-        _ => surface.parse::<f64>().is_ok() && calculate(reading).is_some(),
+        key => {
+            (surface.parse::<f64>().is_ok() && calculate(key).is_some())
+                || (key.ends_with(['=', '＝'])
+                    && surface
+                        .strip_prefix(key)
+                        .is_some_and(|suffix| calculate(key).as_deref() == Some(suffix)))
+        }
     }
 }
 
@@ -305,6 +318,22 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_equals_offers_result_and_equation_without_learning_either() {
+        let entries = convenience_candidates("1+2=");
+        assert_eq!(entries.len(), 2);
+        assert_eq!((entries[0].surface.as_str(), entries[0].cost), ("3", 1200));
+        assert_eq!(
+            (entries[1].surface.as_str(), entries[1].cost),
+            ("1+2=3", 1250)
+        );
+        for entry in entries {
+            assert!(is_generated_conversion(&entry.reading, &entry.surface));
+        }
+        assert!(!is_generated_conversion("1+2=", "1+2=4"));
+        assert_eq!(convenience_candidates("=1+2").len(), 1);
+    }
 
     #[test]
     fn calculator_handles_precedence_unicode_and_invalid_input() {

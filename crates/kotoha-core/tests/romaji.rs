@@ -68,6 +68,7 @@ fn mozc_romaji_spellings_and_punctuation() {
         ("namba", "なんば"),
         ("sempai", "せんぱい"),
         ("z/z.z,zhzjzkzlz-z[z]", "・…‥←↓↑→〜『』"),
+        ("ジョン/スミス", "ジョン・スミス"),
         ("漢字🦀kana", "漢字🦀かな"),
         ("KANA", "KANA"),
     ] {
@@ -517,6 +518,20 @@ fn ascii_backspace_retype_restores_the_original_english_token() {
 fn mixed_ascii_words_and_japanese_followers_keep_latin_acronyms() {
     let lexicon = MemoryLexicon::new();
     for (typed, expected) in [
+        ("asitanoMTGmadeni,READMEto", "あしたのMTGまでに、READMEと"),
+        ("settei.jsonwonaosimasu.", "settei.jsonをなおします。"),
+        ("jon/sumisu", "じょん・すみす"),
+        ("Rust/Go", "Rust/Go"),
+        ("src/lib.rs", "src/lib.rs"),
+        ("api/v1", "api/v1"),
+        ("foo/bar.json", "foo/bar.json"),
+        ("camelCase", "camelCase"),
+        ("snake_case", "snake_case"),
+        ("iPhone", "iPhone"),
+        ("setTimeout", "setTimeout"),
+        ("gitHub", "gitHub"),
+        ("gitCommit", "gitCommit"),
+        ("zhzjzkzl", "←↓↑→"),
         ("IMEwotsukau", "IMEをつかう"),
         ("GitHubdePR", "GitHubでPR"),
         ("APInoURL", "APIのURL"),
@@ -525,6 +540,7 @@ fn mixed_ascii_words_and_japanese_followers_keep_latin_acronyms() {
         ("GitHubdePR2", "GitHubでPR2"),
         ("APInoURL2", "APIのURL2"),
     ] {
+        assert_eq!(romaji_to_hiragana(typed), expected, "{typed}");
         let mut live = LiveSession::new();
         type_ascii(&mut live, &lexicon, typed);
         assert_eq!(live.view().reading, expected, "{typed}");

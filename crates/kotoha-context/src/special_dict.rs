@@ -4,21 +4,11 @@ use kotoha_core::DynamicEntry;
 
 use crate::history::normalize_reading;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpecialDictOptions {
     pub seiyuu_aliases: bool,
     pub slang_conversions: bool,
     pub otaku_correction: bool,
-}
-
-impl Default for SpecialDictOptions {
-    fn default() -> Self {
-        Self {
-            seiyuu_aliases: true,
-            slang_conversions: true,
-            otaku_correction: true,
-        }
-    }
 }
 
 pub const LOUISE_COPYPASTA: &str = "ルイズ！ルイズ！ルイズ！ルイズぅぅうううわぁああああああああああああああああん！！！
@@ -284,7 +274,15 @@ mod tests {
 
     #[test]
     fn aliases_and_slang_are_independently_toggleable() {
-        let mut options = SpecialDictOptions::default();
+        let defaults = SpecialDictOptions::default();
+        for reading in ["うっちー", "るいず", "おし"] {
+            assert!(defaults.lookup_candidates(reading).is_empty());
+        }
+        let mut options = SpecialDictOptions {
+            seiyuu_aliases: true,
+            slang_conversions: true,
+            otaku_correction: true,
+        };
         let names = options.lookup_candidates("ウッチー");
         assert_eq!(names[0].surface, "内田彩");
         assert_eq!(names[1].surface, "内山昂輝");

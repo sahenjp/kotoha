@@ -273,12 +273,12 @@ impl Default for KotohaConfig {
             neural_max_context_chars: 48,
             dict_path: None,
             user_dict_path: None,
-            enable_seiyuu_aliases: true,
-            enable_slang_conversions: true,
-            enable_otaku_correction: true,
+            enable_seiyuu_aliases: false,
+            enable_slang_conversions: false,
+            enable_otaku_correction: false,
             enable_convenience_conversions: true,
-            enable_ai_model_aliases: true,
-            auto_fetch_ai_models: true,
+            enable_ai_model_aliases: false,
+            auto_fetch_ai_models: false,
             enable_history: true,
             enable_auto_learning: true,
             history_db_path: None,
@@ -1316,16 +1316,22 @@ mod tests {
             "enable_tab_completion",
             "enable_typo_correction",
             "enable_auto_learning",
-            "enable_seiyuu_aliases",
-            "enable_slang_conversions",
-            "enable_otaku_correction",
             "enable_convenience_conversions",
-            "enable_ai_model_aliases",
-            "auto_fetch_ai_models",
         ] {
             assert_eq!(config.get_field(key).as_deref(), Some("true"));
             config.set_field(key, "false").unwrap();
             assert_eq!(config.get_field(key).as_deref(), Some("false"));
+        }
+        for key in [
+            "enable_seiyuu_aliases",
+            "enable_slang_conversions",
+            "enable_otaku_correction",
+            "enable_ai_model_aliases",
+            "auto_fetch_ai_models",
+        ] {
+            assert_eq!(config.get_field(key).as_deref(), Some("false"));
+            config.set_field(key, "true").unwrap();
+            assert_eq!(config.get_field(key).as_deref(), Some("true"));
         }
         let lookup = env(&[
             ("HOME", "/test/user"),
