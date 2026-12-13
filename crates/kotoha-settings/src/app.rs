@@ -28,12 +28,10 @@ use crate::ui::{
 const POS_CHOICES: &[&str] = &["名詞", "固有名詞", "短縮よみ", "顔文字", "定型文"];
 const SANDBOX_SAMPLES: &[&str] = &[
     "kyouhaiitenkidesu",
-    "nau",
-    "sol",
-    "opus",
-    "doyakonga",
-    "jakushadansei",
-    "ruizukopipe",
+    "asitanoMTGmadeni,READMEto",
+    "settei.jsonwonaosimasu.",
+    "jon/sumisu",
+    "Rust/Go",
     "=12*34",
 ];
 
@@ -112,10 +110,10 @@ mod catalog {
         AutoCommit, AUTO_COMMIT_ON_FOCUS_OUT, "フォーカス移動で確定", "入力欄や IME のフォーカスが外れたとき、未確定文字列を確定します。";
         Neural, LOCAL_MODEL, "ローカル AI 変換 (GGUF)", "";
         Neural, ENABLE_NEURAL, "AI 変換を使う", "ローカル GGUF モデルで候補を検証します。モデル設定は IME 再起動後に反映されます。";
-        Neural, MODEL_TEXT, "モデル", "GGUF チェックポイントのパスです。";
-        Neural, PROMPT_FORMAT, "プロンプト形式", "モデルに渡すプロンプトの方言です。自動はファイル名から判定します。";
+        Neural, MODEL_TEXT, "モデル", "GGUF ファイルのパスです。";
+        Neural, PROMPT_FORMAT, "プロンプト形式", "従来の llama.cpp モデル用です。Lite と Standard では使いません。";
         Neural, NGL, "GPU レイヤ数", "0 は CPU のみ、99 は可能な範囲で GPU に載せます。";
-        Neural, THREADS, "スレッド数", "llama.cpp の CPU スレッド数です。";
+        Neural, THREADS, "スレッド数", "変換に使う CPU スレッド数です。";
         Neural, NEURAL_MAX_CONTEXT_CHARS, "周辺テキスト上限", "AI に渡す周辺テキストの文字数です。0 で無効、最大 128（保存直後に反映）。";
         Neural, ALIASES, "AI モデル名エイリアス", "";
         Neural, ENABLE_AI_MODEL_ALIASES, "モデルエイリアス変換", "sol / opus / hydrogen などの読みを最新の正式モデル名へ変換します。";
@@ -905,6 +903,16 @@ impl SettingsApp {
             catalog::ENABLE_NEURAL,
             &mut self.config.enable_neural,
         );
+        note(
+            ui,
+            palette,
+            "Kotoha Lite（kotoha-lite.gguf）は CPU 向けの軽量モデルです。",
+        );
+        note(
+            ui,
+            palette,
+            "変換精度を重視する場合は Kotoha Standard（kotoha-standard.gguf）を選んでください。",
+        );
         let model_status = path_status(&self.model_text, self.config.model_path.as_ref());
         path_row(
             ui,
@@ -922,18 +930,20 @@ impl SettingsApp {
             &mut self.model_text,
         );
 
-        segmented_row(
-            ui,
-            palette,
-            catalog::PROMPT_FORMAT,
-            &[
-                ("自動", PromptFormatSetting::Auto),
-                ("Kotoha-Zenz", PromptFormatSetting::KotohaZenz),
-                ("Kotoha v1", PromptFormatSetting::KotohaV1),
-                ("Zenz v3", PromptFormatSetting::ZenzV3),
-            ],
-            &mut self.config.prompt_format,
-        );
+        ui.collapsing("従来の llama.cpp モデルの設定", |ui| {
+            segmented_row(
+                ui,
+                palette,
+                catalog::PROMPT_FORMAT,
+                &[
+                    ("自動", PromptFormatSetting::Auto),
+                    ("Kotoha-Zenz", PromptFormatSetting::KotohaZenz),
+                    ("Kotoha v1", PromptFormatSetting::KotohaV1),
+                    ("Zenz v3", PromptFormatSetting::ZenzV3),
+                ],
+                &mut self.config.prompt_format,
+            );
+        });
         number_row(ui, palette, catalog::NGL, &mut self.config.ngl, 0..=99);
         number_row(
             ui,

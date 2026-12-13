@@ -1,12 +1,8 @@
 # Kotoha installation
 
-Kotoha is a Japanese input method engine for Fcitx5 on Arch/CachyOS. It runs a
-Rust-Mozc lattice locally and, when a GGUF checkpoint is configured, verifies the
-conversion with `llama.cpp` on a background thread.
-
-This guide is self-contained: it covers the packaged install, the manual file
-layout, Fcitx5 wiring, dictionary and model configuration, and the privacy rules
-the engine enforces.
+Kotoha runs Japanese conversion locally in Fcitx5 on Arch Linux and CachyOS.
+You need a compiled dictionary. You can also use Kotoha Lite or Kotoha Standard
+for local GGML inference on a background thread.
 
 - [1. Install the package](#1-install-the-package)
 - [2. Build a package yourself](#2-build-a-package-yourself)
@@ -22,7 +18,7 @@ the engine enforces.
 ## 1. Install the package
 
 ```sh
-sudo pacman -U kotoha-ime-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U kotoha-ime-*-x86_64.pkg.tar.zst
 fcitx5 -rd
 ```
 
@@ -32,7 +28,7 @@ built without `data/mozc.kdict`.
 ## 2. Build a package yourself
 
 The PKGBUILD builds the checkout it lives in, so the package can include the
-91 MB compiled dictionary at `data/mozc.kdict`:
+compiled dictionary at `data/mozc.kdict`:
 
 ```sh
 cd packaging/arch
@@ -118,17 +114,27 @@ kotoha-cli compile --mozc-dir /path/to/mozc/src/data --out mozc.kdict
 install -Dm644 mozc.kdict ~/.local/share/kotoha/mozc.kdict
 ```
 
+To combine Mozc and Sudachi entries in one dictionary, add
+`--sudachi-dir /path/to/sudachi` to the compile command.
+
 If no dictionary is found, Kotoha says so once per text field instead of failing
 silently: the preedit shows `[Kotoha: mozc.kdict not found]` and your keys keep
 going to the application.
 
 ## 6. Configure the neural stage
 
-The neural verifier is optional. Copy the example and edit `model_path`:
+Choose one local model if you want neural conversion.
+
+- **Kotoha Lite** (`kotoha-lite.gguf`, about 30 MB) is designed for CPU use.
+- **Kotoha Standard** (`kotoha-standard.gguf`, about 170 MB) prioritizes accuracy.
+
+Save the file in `~/models/` for automatic discovery, or enter its path manually.
+The example leaves neural conversion disabled. To start from it without
+overwriting existing settings, run
 
 ```sh
 mkdir -p ~/.config/kotoha
-cp /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
+cp -n /usr/share/kotoha/config.json.example ~/.config/kotoha/config.json
 ```
 
 The native settings application edits the same file:
@@ -137,7 +143,8 @@ The native settings application edits the same file:
 kotoha-settings
 ```
 
-It is also available as **Kotoha Settings** in the desktop application menu.
+Select the model, enable local AI conversion, and restart Fcitx5 with
+`fcitx5 -rd`. For CPU inference, set GPU layers to zero.
 Changes are saved atomically; input-method frontends reload live settings within
 about half a second, while neural model, GPU layer, and thread settings apply to
 newly restarted IME processes. `kotoha-settings --check` prints a compact JSON
@@ -155,9 +162,9 @@ kotoha-cli config reset
 ```json
 {
   "dict_path": "/usr/share/kotoha/mozc.kdict",
-  "model_path": "~/models/kotoha-ultra-310m-v1-s3-Q8_0.gguf",
+  "model_path": "~/models/kotoha-lite.gguf",
   "prompt_format": "auto",
-  "ngl": 99,
+  "ngl": 0,
   "threads": 4,
   "enable_neural": true,
   "enable_clipboard_rag": false,
@@ -171,8 +178,8 @@ kotoha-cli config reset
 | `dict_path` | compiled dictionary; `null` uses the lookup order above |
 | `model_path` | GGUF checkpoint; `null` disables the neural stage |
 | `prompt_format` | `auto`, `kotoha_zenz`, `kotoha_v1`, or `zenz_v3` |
-| `ngl` | layers offloaded to the GPU (`0` = CPU only) |
-| `threads` | llama.cpp CPU threads |
+| `ngl` | `0` selects CPU only, a positive value selects the best available backend for Lite and Standard |
+| `threads` | CPU threads for inference |
 | `enable_neural` | master switch for the neural stage |
 | `enable_clipboard_rag` | opt-in, RAM-only clipboard vocabulary (needs `wl-clipboard`) |
 | `history_db_path` | history database, `:memory:` to keep it in RAM, `null` = `$XDG_DATA_HOME/kotoha/history.db` |
@@ -183,23 +190,16 @@ A leading `~` is expanded against `$HOME`. Environment variables override the
 file, which is convenient for one-off runs:
 
 ```sh
-KOTOHA_MODEL_PATH=~/models/kotoha-ultra-310m-v1-s3-Q8_0.gguf fcitx5 -rd
+KOTOHA_MODEL_PATH=~/models/kotoha-standard.gguf fcitx5 -rd
 ```
 
 Available overrides: `KOTOHA_CONFIG_PATH`, `KOTOHA_DICT_PATH`,
 `KOTOHA_MODEL_PATH`, `KOTOHA_NGL`, `KOTOHA_THREADS`, `KOTOHA_HISTORY_DB`,
 `KOTOHA_CLIPBOARD_RAG`, `KOTOHA_COMPOSITION_STYLE`.
 
-With `prompt_format` set to `auto`, detection uses the checkpoint filename:
-`kotoha-ultra-*` and `zenz-kotoha*` select `KotohaZenz`, which carries app and
-clipboard vocabulary through the `\uEE03app=...;rag=...` private-use metadata
-channel; `kotoha-*` and `lfm2*` select `KotohaV1`; anything else selects
-`ZenzV3`. The explicit values `kotoha_zenz`, `kotoha_v1`, and `zenz_v3` override
-this detection when a checkpoint uses an unconventional filename.
-
-The recommended checkpoint is `kotoha-ultra-310m-v1-s3-Q8_0.gguf`.
-`kotoha-ultra-310m-v1-Q4_K_M.gguf` is the compact alternative when storage or
-memory pressure matters more than the last increment of conversion quality.
+Set `enable_neural` to `true` before using the model path override.
+The engine identifies Lite and Standard from the GGUF metadata. Only legacy
+llama.cpp models use `prompt_format`.
 
 The addon loads the GGUF once at startup. After startup, inference runs
 asynchronously on a background thread while the lattice supplies the immediate
@@ -233,7 +233,8 @@ fcitx5 -rd && fcitx5-remote -o
 
 ## 9. Privacy and data locations
 
-Kotoha is local-only: no network calls, no telemetry, no cloud model.
+Conversion runs locally. The optional AI model name dictionary can fetch a
+public catalog from OpenRouter when you enable catalog updates.
 
 - Composition state lives in RAM and dies with the Fcitx5 process.
 - History is a SQLite file at `$XDG_DATA_HOME/kotoha/history.db`

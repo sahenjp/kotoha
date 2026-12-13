@@ -66,7 +66,7 @@ Kotoha needs a compiled `mozc.kdict`. Compile one with `kotoha-cli.exe` or copy 
 %LOCALAPPDATA%\kotoha\mozc.kdict
 ```
 
-The dictionary path can also be changed in `%APPDATA%\kotoha\config.json` with `kotoha-settings.exe` or `kotoha-cli.exe config set dict_path <path>`. For neural verification, set `model_path` to a readable GGUF checkpoint and keep `enable_neural` set to `true`. Set `model_path` to `null` or `enable_neural` to `false` for the lightweight lattice-only configuration. Scriptable configuration examples:
+The dictionary path can also be changed in `%APPDATA%\kotoha\config.json` with `kotoha-settings.exe` or `kotoha-cli.exe config set dict_path <path>`. For a `-WithNeural` build, set `model_path` to the full path of `kotoha-lite.gguf` (lightweight CPU model) or `kotoha-standard.gguf` (higher accuracy) and set `enable_neural` to `true`. Set `model_path` to `null` or `enable_neural` to `false` for the lightweight lattice-only configuration. Scriptable configuration examples:
 
 ```powershell
 .\kotoha-cli.exe config show

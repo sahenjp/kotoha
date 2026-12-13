@@ -4,16 +4,12 @@ Kotoha is installed, but Fcitx5 does not know about it yet:
 
   1. Restart Fcitx5 so it loads /usr/lib/fcitx5/kotoha.so:
        fcitx5 -rd
-  2. Add "Kotoha" in `fcitx5-configtool` (Input Method tab), or add it to
-     ~/.config/fcitx5/profile by hand (see /usr/share/doc/kotoha/INSTALL.md
-     from the source tree, or packaging/INSTALL.md in the checkout).
-  3. Optional neural verification: copy /usr/share/kotoha/config.json.example to
-     ~/.config/kotoha/config.json and point `model_path` at a GGUF checkpoint
-     such as kotoha-lfm2-350m-Q4_K_M.gguf. Without it Kotoha runs the
-     Rust-Mozc lattice only.
+  2. Add "Kotoha" in the Input Method tab of fcitx5-configtool.
+  3. Optional: enable local AI conversion in kotoha-settings, choose
+     kotoha-lite.gguf (lightweight CPU model) or kotoha-standard.gguf
+     (higher accuracy), and restart Fcitx5.
 
-Data stays local: no network access, no telemetry, and password fields are
-never inspected or recorded.
+Conversion runs locally. Clipboard vocabulary is off by default.
 EOF
     if [[ ! -f /usr/share/kotoha/mozc.kdict ]]; then
         cat <<'EOF'

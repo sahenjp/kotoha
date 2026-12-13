@@ -42,7 +42,7 @@ use kotoha_dict::{CompiledDict, DictError};
 use kotoha_neural::guard::{sanitize_with_context, should_bypass_neural};
 #[cfg(feature = "neural")]
 use kotoha_neural::{
-    LlamaEngine, LlamaEngineConfig, PromptFormat, PromptInput, SpeculativeConverter,
+    AnyNeuralEngine, LlamaEngineConfig, PromptFormat, PromptInput, SpeculativeConverter,
 };
 
 #[cfg(not(feature = "neural"))]
@@ -56,7 +56,16 @@ enum PromptFormat {
 
 #[cfg(not(feature = "neural"))]
 #[derive(Debug)]
-struct LlamaEngine;
+struct WorkerEngine;
+
+#[cfg(feature = "neural")]
+struct WorkerEngine(AnyNeuralEngine);
+
+// SAFETY: The native handle owns its model, backend and scratch buffers. GGML
+// computes synchronously and the error string is copied on the calling thread.
+// The mutex serializes all access, including across frontend worker threads.
+#[cfg(feature = "neural")]
+unsafe impl Send for WorkerEngine {}
 use serde::{Deserialize, Serialize};
 
 use config::{
@@ -79,7 +88,7 @@ static LOGGED_CONTEXT_FAILURE: AtomicBool = AtomicBool::new(false);
 pub struct KotohaEngine {
     dict: Arc<CompiledDict>,
     history_path: Option<PathBuf>,
-    neural: Option<Arc<Mutex<LlamaEngine>>>,
+    neural: Option<Arc<Mutex<WorkerEngine>>>,
     prompt_format: PromptFormat,
     config: KotohaConfig,
     watch_config: bool,
@@ -88,7 +97,7 @@ pub struct KotohaEngine {
 pub struct KotohaSession {
     dict: Arc<CompiledDict>,
     #[cfg_attr(not(feature = "neural"), allow(dead_code))]
-    neural: Option<Arc<Mutex<LlamaEngine>>>,
+    neural: Option<Arc<Mutex<WorkerEngine>>>,
     context: Option<ContextManager>,
     persistent_history_path: Option<PathBuf>,
     live: LiveSession,
@@ -223,7 +232,7 @@ impl KotohaEngine {
     fn open(
         path: &Path,
         history_path: Option<PathBuf>,
-        neural: Option<Arc<Mutex<LlamaEngine>>>,
+        neural: Option<Arc<Mutex<WorkerEngine>>>,
     ) -> Result<Self, DictError> {
         Ok(Self {
             dict: Arc::new(CompiledDict::open(path)?),
@@ -240,7 +249,7 @@ impl KotohaEngine {
     fn from_config(
         path: &Path,
         config: &KotohaConfig,
-        neural: Option<Arc<Mutex<LlamaEngine>>>,
+        neural: Option<Arc<Mutex<WorkerEngine>>>,
     ) -> Result<Self, DictError> {
         let mut engine = Self::open(path, config.history_path(env_lookup), neural)?;
         engine.prompt_format =
@@ -613,10 +622,10 @@ impl KotohaSession {
             .map(|(_, surface)| surface.clone())
     }
 
-    /// Runs the speculative verifier on an explicit conversion when a model is
+    /// Runs neural conversion on an explicit conversion when a model is
     /// loaded and the focus is not sensitive. This is the synchronous path used
     /// by [`kotoha_session_convert`]; the Fcitx5 addon uses the async split
-    /// instead so a keystroke never waits for llama.cpp.
+    /// instead so a keystroke never waits for inference.
     #[cfg(feature = "neural")]
     fn apply_neural(&mut self, snapshot: &ContextSnapshot) {
         let Some(neural) = self.neural.clone() else {
@@ -648,28 +657,30 @@ impl KotohaSession {
                 return;
             }
         };
-        let mut converter = SpeculativeConverter::new(&mut guard, &lexicon, self.prompt_format)
-            .with_max_rounds(NEURAL_MAX_ROUNDS)
-            .with_max_context_chars(self.config.neural_max_context_chars);
-        if lexicon.has_runtime_entries_for(&view.reading) {
-            converter = converter.without_conversion_cache();
-        }
         let rag = if self.prompt_format == PromptFormat::KotohaZenz {
             NeuralRequest::format_rag(snapshot, self.prompt_format)
         } else {
             String::new()
         };
-        let app_domain = if self.prompt_format == PromptFormat::KotohaV1 {
+        let app_domain = if self.prompt_format == PromptFormat::KotohaV1
+            && matches!(&guard.0, AnyNeuralEngine::Llama(_))
+        {
             // Preserve the synchronous KotohaV1 prompt's default domain.
             ""
         } else {
             neural_app_domain(self.prompt_format, snapshot.app_domain)
         };
         let input = PromptInput::new(&view.reading, left_context).with_metadata(app_domain, &rag);
-        match converter.convert_with_metadata(input, self.prompt_format, &ConvertOptions::default())
-        {
-            Ok(conversion) => {
-                if !self.adopt_neural_surface(view.revision, conversion.surface) {
+        match infer_surface(
+            &mut guard.0,
+            &lexicon,
+            input,
+            self.prompt_format,
+            self.config.neural_max_context_chars,
+        ) {
+            Ok(surface) if surface.is_empty() => {}
+            Ok(surface) => {
+                if !self.adopt_neural_surface(view.revision, surface) {
                     warn_once(|| "neural draft was stale; keeping the lattice result".to_owned());
                 }
             }
@@ -1587,10 +1598,45 @@ fn looks_like_gguf(path: &Path) -> bool {
     }
 }
 
+#[cfg(feature = "neural")]
+fn infer_surface(
+    engine: &mut AnyNeuralEngine,
+    lexicon: &ContextLexicon<'_>,
+    input: PromptInput<'_>,
+    format: PromptFormat,
+    max_context_chars: usize,
+) -> kotoha_neural::Result<String> {
+    match engine {
+        AnyNeuralEngine::Kotoha(native) => {
+            let dag = Lattice::extract_dag(lexicon, input.reading, ConvertOptions::default());
+            let pruned = dag.prune(180, 12_000, &[]);
+            let context = truncate_tail(input.context, max_context_chars);
+            let conversion = native.convert(&pruned, &context, input.app_domain, 1)?;
+            Ok(conversion
+                .candidates
+                .into_iter()
+                .next()
+                .map(|c| c.surface)
+                .unwrap_or_default())
+        }
+        AnyNeuralEngine::Llama(llama) => {
+            let mut converter = SpeculativeConverter::new(llama, lexicon, format)
+                .with_max_rounds(NEURAL_MAX_ROUNDS)
+                .with_max_context_chars(max_context_chars);
+            if lexicon.has_runtime_entries_for(input.reading) {
+                converter = converter.without_conversion_cache();
+            }
+            converter
+                .convert_with_metadata(input, format, &ConvertOptions::default())
+                .map(|conversion| conversion.surface)
+        }
+    }
+}
+
 /// Loads the optional neural rescorer. Any failure is logged and degrades to
 /// pure Rust-Mozc conversion.
 #[cfg(feature = "neural")]
-fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<LlamaEngine>>> {
+fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<WorkerEngine>>> {
     if !config.enable_neural {
         return None;
     }
@@ -1612,8 +1658,8 @@ fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<LlamaEngine>>> {
     let mut engine_config = LlamaEngineConfig::new(path.clone());
     engine_config.n_gpu_layers = config.ngl;
     engine_config.n_threads = config.threads.max(1);
-    match LlamaEngine::new(engine_config) {
-        Ok(engine) => Some(Arc::new(Mutex::new(engine))),
+    match AnyNeuralEngine::open(engine_config) {
+        Ok(engine) => Some(Arc::new(Mutex::new(WorkerEngine(engine)))),
         Err(error) => {
             warn(format_args!(
                 "failed to load {} ({error}); continuing without the neural rescorer",
@@ -1625,7 +1671,7 @@ fn load_neural(config: &KotohaConfig) -> Option<Arc<Mutex<LlamaEngine>>> {
 }
 
 #[cfg(not(feature = "neural"))]
-fn load_neural(_config: &KotohaConfig) -> Option<Arc<Mutex<LlamaEngine>>> {
+fn load_neural(_config: &KotohaConfig) -> Option<Arc<Mutex<WorkerEngine>>> {
     None
 }
 
@@ -2276,7 +2322,7 @@ pub unsafe extern "C" fn kotoha_session_convert(session: *mut KotohaSession) -> 
 
 /// Same as [`kotoha_session_convert`] without the blocking verifier. The
 /// frontend pairs it with `kotoha_session_prepare_neural()` and
-/// `kotoha_engine_infer_neural()` so the UI thread never waits for llama.cpp.
+/// `kotoha_engine_infer_neural()` so the UI thread never waits for inference.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kotoha_session_convert_fast(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| session_view_response(session, |session| convert_session(session, false)))
@@ -2536,7 +2582,7 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
     })
 }
 
-/// Runs the speculative verifier for one prepared request and returns
+/// Runs neural conversion for one prepared request and returns
 /// `{"revision":u64,"surface":"..."}` (or NULL when nothing was produced).
 ///
 /// **Thread-safe**: it borrows the engine only, never a `KotohaSession`, so the
@@ -2593,23 +2639,19 @@ pub unsafe extern "C" fn kotoha_engine_infer_neural(
             Ok(guard) => guard,
             Err(_) => return ptr::null_mut(),
         };
-        let mut converter = SpeculativeConverter::new(&mut guard, &lexicon, engine.prompt_format)
-            .with_max_rounds(NEURAL_MAX_ROUNDS)
-            .with_max_context_chars(request.neural_max_context_chars);
-        if lexicon.has_runtime_entries_for(&request.reading) {
-            converter = converter.without_conversion_cache();
-        }
         let input = PromptInput::new(&request.reading, &request.context)
             .with_metadata(&request.app_domain, &request.rag);
-        match converter.convert_with_metadata(
+        match infer_surface(
+            &mut guard.0,
+            &lexicon,
             input,
             engine.prompt_format,
-            &ConvertOptions::default(),
+            request.neural_max_context_chars,
         ) {
-            Ok(conversion) if conversion.surface.is_empty() => ptr::null_mut(),
-            Ok(conversion) => string_or_null(serde_json::to_string(&NeuralResult {
+            Ok(surface) if surface.is_empty() => ptr::null_mut(),
+            Ok(surface) => string_or_null(serde_json::to_string(&NeuralResult {
                 revision: request.revision,
-                surface: &conversion.surface,
+                surface: &surface,
             })),
             Err(error) => {
                 warn(format_args!(

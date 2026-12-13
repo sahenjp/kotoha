@@ -169,13 +169,12 @@ impl<L: kotoha_core::Lexicon> kotoha_core::Lexicon for SandboxLexicon<'_, L> {
                     .copied()
                     .or_else(|| {
                         let hira = kata_to_hira(slice);
-                        boosts
-                            .get(&(hira, entry.surface.to_owned()))
-                            .copied()
+                        boosts.get(&(hira, entry.surface.to_owned())).copied()
                     });
                 match delta {
                     Some(delta) => i16::try_from(
-                        (i32::from(entry.cost) + delta).clamp(i32::from(i16::MIN), i32::from(i16::MAX)),
+                        (i32::from(entry.cost) + delta)
+                            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)),
                     )
                     .unwrap_or(entry.cost),
                     None => entry.cost,
@@ -238,11 +237,7 @@ fn sandbox_result_from_view(
             .into_iter()
             .map(|segment| (segment.reading, segment.surface))
             .collect(),
-        candidates: view
-            .candidates
-            .into_iter()
-            .take(max_candidates)
-            .collect(),
+        candidates: view.candidates.into_iter().take(max_candidates).collect(),
         latency_us,
     }
 }
@@ -376,11 +371,17 @@ pub fn resolve_history_path(config: &KotohaConfig) -> Option<PathBuf> {
 }
 
 pub fn resolve_ai_models_cache_path() -> PathBuf {
-    ai_models_cache_path(env_lookup)
-        .unwrap_or_else(|| std::env::temp_dir().join("kotoha").join("latest_models.json"))
+    ai_models_cache_path(env_lookup).unwrap_or_else(|| {
+        std::env::temp_dir()
+            .join("kotoha")
+            .join("latest_models.json")
+    })
 }
 
-pub fn load_user_dict_for(config: &KotohaConfig, config_path: &Path) -> (UserDict, Option<PathBuf>, Option<String>) {
+pub fn load_user_dict_for(
+    config: &KotohaConfig,
+    config_path: &Path,
+) -> (UserDict, Option<PathBuf>, Option<String>) {
     let Some(path) = resolve_user_dict_path(config, config_path) else {
         return (UserDict::default(), None, None);
     };
@@ -674,7 +675,15 @@ pub fn open_configured_dict(config: &KotohaConfig) -> Option<(PathBuf, CompiledD
 }
 
 pub fn discovered_models() -> Vec<PathBuf> {
-    discover_files_with_ext(&model_search_roots(), "gguf", 3, 24)
+    let mut models = discover_files_with_ext(&model_search_roots(), "gguf", 3, 24);
+    models.sort_by_key(
+        |path| match path.file_name().and_then(|name| name.to_str()) {
+            Some("kotoha-lite.gguf") => 0,
+            Some("kotoha-standard.gguf") => 1,
+            _ => 2,
+        },
+    );
+    models
 }
 
 pub fn discovered_dicts() -> Vec<PathBuf> {
@@ -839,6 +848,15 @@ mod tests {
 
         let nau = evaluate_sandbox_with_context("nau", &config, None, &mut context);
         assert!(nau.display_text.starts_with("なう("));
+
+        let default_alias = evaluate_sandbox_with_context("doyakonga", &config, None, &mut context);
+        assert_ne!(default_alias.display_text, "水瀬いのり");
+        assert!(!default_alias.candidates.iter().any(|c| c == "水瀬いのり"));
+
+        config.enable_seiyuu_aliases = true;
+        config.enable_slang_conversions = true;
+        config.enable_ai_model_aliases = true;
+        context.configure_model_aliases(config.enable_ai_model_aliases, None, false);
 
         let sol = evaluate_sandbox_with_context("sol", &config, None, &mut context);
         assert_eq!(sol.display_text, "ChatGPT 6.2 Sol");
