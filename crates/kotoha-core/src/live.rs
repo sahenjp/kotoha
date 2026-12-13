@@ -87,9 +87,7 @@ fn push_input_run(
         return;
     }
     let can_merge = input.last().is_some_and(|last| {
-        last.ascii == ascii
-            && last.literal == literal
-            && matches!((&last.raw, &raw), (Some(_), Some(_)) | (None, None))
+        last.ascii == ascii && last.literal == literal && last.raw.is_none() && raw.is_none()
     });
     if can_merge {
         let last = input.last_mut().expect("checked above");
@@ -206,44 +204,23 @@ fn select_natural_single_kana(choices: &mut [Choice], whole_reading: &str) {
     }
 }
 
-fn push_reading_input(
-    input: &mut Vec<InputRun>,
-    composition: &Composition,
-    start: usize,
-    end: usize,
-) {
-    let text = &composition.reading[start..end];
-    let raw = composition.raw_for(start..end);
-    push_input_run(input, text, false, true, raw);
-}
-
 fn input_for_reading_range(composition: &Composition, start: usize, end: usize) -> Vec<InputRun> {
     if start >= end {
         return Vec::new();
     }
 
     let mut input = Vec::new();
-    let mut cursor = start;
-    for range in &composition.english_ranges {
-        if range.end <= start {
-            continue;
-        }
-        if range.start >= end {
-            break;
-        }
-        let english_start = range.start.max(start);
-        let english_end = range.end.min(end);
-        if english_start > cursor {
-            push_reading_input(&mut input, composition, cursor, english_start);
-        }
-        if english_end > english_start {
-            let text = &composition.reading[english_start..english_end];
+    for (piece, raw) in composition.input_units(start..end) {
+        let text = &composition.reading[piece.clone()];
+        let english = composition
+            .english_ranges
+            .iter()
+            .any(|range| piece.start < range.end && range.start < piece.end);
+        if english {
             push_input_run(&mut input, text, true, true, Some(text.to_owned()));
+        } else {
+            push_input_run(&mut input, text, false, true, raw);
         }
-        cursor = cursor.max(english_end);
-    }
-    if cursor < end {
-        push_reading_input(&mut input, composition, cursor, end);
     }
     input
 }
@@ -252,6 +229,12 @@ fn extend_input_runs(input: &mut Vec<InputRun>, runs: Vec<InputRun>) {
     for run in runs {
         push_input_run(input, &run.text, run.ascii, run.literal, run.raw);
     }
+}
+
+fn ascii_text_is_preserved(text: &str, options: RomajiOptions) -> bool {
+    let mut composition = Composition::default();
+    composition.push_ascii_with_options(text, true, false, options);
+    composition.reading == text && composition.pending_romaji.is_empty()
 }
 
 fn compose_runs(input: &[InputRun], flush: bool, options: RomajiOptions) -> Composition {
@@ -274,10 +257,7 @@ fn compose_runs(input: &[InputRun], flush: bool, options: RomajiOptions) -> Comp
                 );
             }
         } else {
-            if let Some(raw) = &run.raw {
-                composition.raw_ascii.push_str(raw);
-            }
-            composition.push_kana(&run.text);
+            composition.push_kana_with_raw(&run.text, run.raw.as_deref());
         }
     }
     composition
@@ -598,7 +578,19 @@ impl LiveSession {
 
     fn push(&mut self, text: &str, ascii: bool, lexicon: &dyn Lexicon) -> SessionView {
         if !text.is_empty() {
-            if let Some(last) = self
+            let recompose_literal = ascii
+                && self.input.last().is_some_and(|last| {
+                    last.ascii && last.literal && {
+                        let mut retyped = last.text.clone();
+                        retyped.push_str(text);
+                        ascii_text_is_preserved(&retyped, self.options.romaji)
+                    }
+                });
+            if recompose_literal && let Some(last) = self.input.last_mut() {
+                last.literal = false;
+                last.raw = None;
+                last.text.push_str(text);
+            } else if let Some(last) = self
                 .input
                 .last_mut()
                 .filter(|last| last.ascii == ascii && !last.literal)
@@ -645,12 +637,50 @@ impl LiveSession {
                 .char_indices()
                 .next_back()
                 .map_or(0, |(index, _)| index);
-            self.rebuild_input_for_reading_prefix(new_len);
+            if !self.rewrite_backspace_as_raw_edit(new_len) {
+                self.rebuild_input_for_reading_prefix(new_len);
+            }
         } else {
             return self.view();
         }
         self.edit_input(lexicon, !self.composition.pending_romaji.is_empty());
         self.view()
+    }
+
+    fn rewrite_backspace_as_raw_edit(&mut self, new_len: usize) -> bool {
+        if self.composition.english_ranges.is_empty() {
+            return false;
+        }
+        let old_len = self.composition.reading.len();
+        let deleted = &self.composition.reading[new_len..old_len];
+        let raw_len = if deleted.is_ascii() {
+            deleted.len()
+        } else {
+            match self.composition.raw_for(new_len..old_len) {
+                Some(raw) => raw.len(),
+                None => return false,
+            }
+        };
+        let mut input = self.input.clone();
+        let Some(last) = input.last_mut() else {
+            return false;
+        };
+        if !last.ascii || last.literal || last.text.len() < raw_len {
+            return false;
+        }
+        last.text.truncate(last.text.len() - raw_len);
+        if last.text.is_empty() {
+            input.pop();
+        }
+        let recomposed = compose_runs(&input, false, self.options.romaji);
+        if recomposed.reading == self.composition.reading[..new_len]
+            && recomposed.pending_romaji.is_empty()
+        {
+            self.input = input;
+            true
+        } else {
+            false
+        }
     }
 
     fn rebuild_input_for_reading_prefix(&mut self, new_len: usize) {

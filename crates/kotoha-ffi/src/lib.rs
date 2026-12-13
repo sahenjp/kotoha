@@ -2685,6 +2685,10 @@ mod tests {
             InputEntry::new("きょう", "教", 1, 1, 300),
             InputEntry::new("は", "は", 2, 2, 0),
             InputEntry::new("へんかん", "変換", 1, 1, 0),
+            InputEntry::new("きた", "来た", 1, 1, 0),
+            InputEntry::new("で", "で", 2, 2, 0),
+            InputEntry::new("を", "を", 2, 2, 0),
+            InputEntry::new("つかう", "使う", 1, 1, 0),
             InputEntry::new("あめ", "雨", 3, 3, 0),
             InputEntry::new("あめ", "飴", 3, 3, 100),
             InputEntry::new("いちがつついたち", "１月１日", 1, 1, 400),
@@ -2755,12 +2759,17 @@ mod tests {
         serde_json::from_str(string.to_str().expect("utf8 json")).expect("valid json")
     }
 
+    unsafe fn type_text_steps(session: *mut KotohaSession, text: &str) -> Vec<Value> {
+        text.bytes()
+            .map(|byte| unsafe { take_json(kotoha_session_key_ascii(session, byte)) })
+            .collect()
+    }
+
     unsafe fn type_text(session: *mut KotohaSession, text: &str) -> Value {
-        let mut view = Value::Null;
-        for byte in text.bytes() {
-            view = unsafe { take_json(kotoha_session_key_ascii(session, byte)) };
-        }
-        view
+        unsafe { type_text_steps(session, text) }
+            .into_iter()
+            .last()
+            .unwrap_or(Value::Null)
     }
 
     fn candidate_position(view: &Value, surface: &str) -> Option<usize> {
@@ -2878,6 +2887,154 @@ mod tests {
             kotoha_engine_free(engine);
         }
         let _ = fs::remove_file(path);
+    }
+
+    unsafe fn backspaces(session: *mut KotohaSession, count: usize) -> Value {
+        let mut view = Value::Null;
+        for _ in 0..count {
+            view = unsafe { take_json(kotoha_session_backspace(session)) };
+        }
+        view
+    }
+
+    #[test]
+    fn mixed_ascii_intermediate_preedits_match_segments_in_both_styles() {
+        for style in [CompositionStyle::Live, CompositionStyle::Mozc] {
+            let path = fixture_path();
+            let engine = engine_for_style(&path, None, style);
+            for (input, reading) in [
+                ("IMEwotsukau", "IMEをつかう"),
+                ("GitHubdePR", "GitHubでPR"),
+                ("APInoURL", "APIのURL"),
+                ("APInoU", "APIのU"),
+                ("APINoURL", "APINoURL"),
+                ("GitHubdePR2", "GitHubでPR2"),
+                ("APInoURL2", "APIのURL2"),
+                ("API2.0!?", "API2.0！？"),
+            ] {
+                let session = session_for(engine);
+                let steps = unsafe { type_text_steps(session, input) };
+                for (index, step) in steps.iter().enumerate() {
+                    assert_eq!(
+                        step["display_text"],
+                        preedit_text(step),
+                        "{style:?} {input} step {}",
+                        index + 1
+                    );
+                }
+                let typed = steps.last().expect("nonempty input");
+                assert_eq!(typed["raw_ascii"], input, "{style:?} {input}");
+                assert_eq!(typed["reading"], reading, "{style:?} {input}");
+                assert_eq!(
+                    typed["display_text"],
+                    preedit_text(typed),
+                    "{style:?} {input}"
+                );
+                unsafe { kotoha_session_free(session) };
+            }
+            unsafe { kotoha_engine_free(engine) };
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn ascii_backspace_retype_survives_convert_escape_and_commit_in_both_styles() {
+        for style in [CompositionStyle::Live, CompositionStyle::Mozc] {
+            let path = fixture_path();
+            let engine = engine_for_style(&path, None, style);
+            let session = session_for(engine);
+
+            for (typed, retyped) in [("API", "I"), ("IME", "E"), ("API-", "-")] {
+                unsafe { type_text(session, typed) };
+                unsafe { backspaces(session, 1) };
+                let view = unsafe { type_text(session, retyped) };
+                assert_eq!(view["raw_ascii"], typed, "{style:?} {typed}");
+                assert_eq!(view["reading"], typed, "{style:?} {typed}");
+                let commit = unsafe { take_json(kotoha_session_commit(session)) };
+                assert_eq!(commit["text"], typed, "{style:?} {typed}");
+            }
+
+            let typed = unsafe { type_text(session, "API2.0!?") };
+            assert_eq!(typed["raw_ascii"], "API2.0!?");
+            let erased = unsafe { backspaces(session, 2) };
+            assert_eq!(erased["raw_ascii"], "API2.0", "{style:?}");
+            let retyped = unsafe { type_text(session, "!?") };
+            assert_eq!(retyped["raw_ascii"], "API2.0!?", "{style:?}");
+            assert_eq!(retyped["reading"], "API2.0！？", "{style:?}");
+            let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+            assert_eq!(converted["raw_ascii"], "API2.0!?", "{style:?}");
+            unsafe { take_json(kotoha_session_escape(session)) };
+            let reconverted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+            assert_eq!(reconverted["raw_ascii"], "API2.0!?", "{style:?}");
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(commit["text"], "API2.0！？", "{style:?}");
+
+            unsafe { type_text(session, "API-123") };
+            let erased = unsafe { backspaces(session, 2) };
+            assert_eq!(erased["raw_ascii"], "API-1", "{style:?}");
+            let retyped = unsafe { type_text(session, "23") };
+            assert_eq!(retyped["raw_ascii"], "API-123", "{style:?}");
+            assert_eq!(retyped["reading"], "API-123", "{style:?}");
+            unsafe { take_json(kotoha_session_convert_fast(session)) };
+            unsafe { take_json(kotoha_session_escape(session)) };
+            unsafe { take_json(kotoha_session_convert_fast(session)) };
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(commit["text"], "API-123", "{style:?}");
+
+            let typed = unsafe { type_text(session, "APInoURL") };
+            assert_eq!(typed["reading"], "APIのURL", "{style:?}");
+            unsafe { backspaces(session, 3) };
+            let retyped = unsafe { type_text(session, "URL") };
+            assert_eq!(retyped["raw_ascii"], "APInoURL", "{style:?}");
+            assert_eq!(retyped["reading"], "APIのURL", "{style:?}");
+            assert_eq!(retyped["display_text"], preedit_text(&retyped), "{style:?}");
+            unsafe { take_json(kotoha_session_convert_fast(session)) };
+            unsafe { take_json(kotoha_session_escape(session)) };
+            let escaped = current_view(session);
+            assert_eq!(escaped["raw_ascii"], "APInoURL", "{style:?}");
+            assert_eq!(escaped["reading"], "APIのURL", "{style:?}");
+            unsafe { take_json(kotoha_session_convert_fast(session)) };
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(commit["text"], "APIのURL", "{style:?}");
+
+            let typed = unsafe { type_text(session, "GitHubdePR") };
+            assert_eq!(typed["reading"], "GitHubでPR", "{style:?}");
+            unsafe { backspaces(session, 2) };
+            let retyped = unsafe { type_text(session, "PR") };
+            assert_eq!(retyped["raw_ascii"], "GitHubdePR", "{style:?}");
+            assert_eq!(retyped["reading"], "GitHubでPR", "{style:?}");
+            assert_eq!(retyped["display_text"], preedit_text(&retyped), "{style:?}");
+            unsafe { take_json(kotoha_session_convert_fast(session)) };
+            unsafe { take_json(kotoha_session_escape(session)) };
+            let escaped = current_view(session);
+            assert_eq!(escaped["raw_ascii"], "GitHubdePR", "{style:?}");
+            assert_eq!(escaped["reading"], "GitHubでPR", "{style:?}");
+            unsafe { take_json(kotoha_session_convert_fast(session)) };
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(commit["text"], "GitHubでPR", "{style:?}");
+
+            let typed = unsafe { type_text(session, "IMEwotsukau") };
+            assert_eq!(typed["reading"], "IMEをつかう", "{style:?}");
+            let erased = unsafe { backspaces(session, 2) };
+            assert_eq!(erased["raw_ascii"], "IMEwotsu", "{style:?}");
+            let retyped = unsafe { type_text(session, "kau") };
+            assert_eq!(retyped["raw_ascii"], "IMEwotsukau", "{style:?}");
+            assert_eq!(retyped["reading"], "IMEをつかう", "{style:?}");
+            unsafe { take_json(kotoha_session_convert_fast(session)) };
+            unsafe { take_json(kotoha_session_escape(session)) };
+            let escaped = current_view(session);
+            assert_eq!(escaped["raw_ascii"], "IMEwotsukau", "{style:?}");
+            assert_eq!(escaped["reading"], "IMEをつかう", "{style:?}");
+            unsafe { take_json(kotoha_session_convert_fast(session)) };
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(commit["text"], "IMEを使う", "{style:?}");
+
+            unsafe {
+                kotoha_session_free(session);
+                kotoha_engine_free(engine);
+            }
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[test]
@@ -3132,6 +3289,89 @@ mod tests {
         unsafe {
             kotoha_session_free(session);
             kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn numeric_and_kana_backspace_retype_survive_convert_escape_and_commit() {
+        for style in [CompositionStyle::Live, CompositionStyle::Mozc] {
+            let path = fixture_path();
+            let engine = engine_for_style(&path, None, style);
+            let session = session_for(engine);
+
+            for (typed, erased_reading, erased_raw, retyped, committed) in [
+                ("3.14", "3.", "3.", "14", "3.14"),
+                ("1,000", "1,0", "1,0", "00", "1,000"),
+                ("kita!?", "きた", "kita", "!?", "来た！？"),
+            ] {
+                let initial = unsafe { type_text(session, typed) };
+                assert_eq!(initial["raw_ascii"], typed, "{style:?} {typed}");
+                let erased = unsafe { backspaces(session, 2) };
+                assert_eq!(erased["reading"], erased_reading, "{style:?} {typed}");
+                assert_eq!(erased["raw_ascii"], erased_raw, "{style:?} {typed}");
+                let view = unsafe { type_text(session, retyped) };
+                assert_eq!(view["raw_ascii"], typed, "{style:?} {typed}");
+                unsafe { take_json(kotoha_session_convert_fast(session)) };
+                unsafe { take_json(kotoha_session_escape(session)) };
+                let escaped = current_view(session);
+                assert_eq!(escaped["raw_ascii"], typed, "{style:?} {typed}");
+                unsafe { take_json(kotoha_session_convert_fast(session)) };
+                let commit = unsafe { take_json(kotoha_session_commit(session)) };
+                assert_eq!(commit["text"], committed, "{style:?} {typed}");
+            }
+
+            unsafe {
+                kotoha_session_free(session);
+                kotoha_engine_free(engine);
+            }
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn kita_live_and_mozc_commit_semantics_are_stable() {
+        let path = fixture_path();
+        for style in [CompositionStyle::Live, CompositionStyle::Mozc] {
+            let engine = engine_for_style(&path, None, style);
+            let session = session_for(engine);
+            let typed = unsafe { type_text(session, "kita") };
+            assert_eq!(typed["mode"], "LiveComposing");
+            assert_eq!(typed["reading"], "きた");
+            assert_eq!(typed["display_text"], preedit_text(&typed));
+            assert_eq!(
+                typed["display_text"],
+                if style == CompositionStyle::Live {
+                    "来た"
+                } else {
+                    "きた"
+                },
+                "{style:?}"
+            );
+            let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+            assert_eq!(converted["mode"], "Selecting");
+            assert_eq!(converted["display_text"], "来た", "{style:?}");
+            assert_eq!(converted["display_text"], preedit_text(&converted));
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(commit["text"], "来た", "{style:?}");
+            assert_eq!(commit["reading"], "きた", "{style:?}");
+            unsafe { kotoha_session_free(session) };
+
+            let session = session_for(engine);
+            unsafe { type_text(session, "kita") };
+            let commit = unsafe { take_json(kotoha_session_commit(session)) };
+            assert_eq!(
+                commit["text"],
+                if style == CompositionStyle::Live {
+                    "来た"
+                } else {
+                    "きた"
+                },
+                "{style:?}"
+            );
+            assert_eq!(commit["reading"], "きた", "{style:?}");
+            unsafe { kotoha_session_free(session) };
+            unsafe { kotoha_engine_free(engine) };
         }
         let _ = fs::remove_file(path);
     }

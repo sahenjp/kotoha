@@ -484,3 +484,64 @@ fn resolving_n_keeps_the_previous_preview_while_the_next_key_is_pending() {
     assert_eq!(live.push_ascii('k', &lexicon).display_text, "今日んk");
     assert_eq!(live.push_ascii('a', &lexicon).display_text, "きょうんか");
 }
+
+fn type_ascii(live: &mut LiveSession, lexicon: &MemoryLexicon, text: &str) {
+    for ch in text.chars() {
+        live.push_ascii(ch, lexicon);
+    }
+}
+
+#[test]
+fn ascii_backspace_retype_restores_the_original_english_token() {
+    let lexicon = MemoryLexicon::new();
+    for (typed, retyped, expected) in [
+        ("API", "I", "API"),
+        ("IME", "E", "IME"),
+        ("API-", "-", "API-"),
+        ("rust", "t", "rust"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, typed);
+        assert_eq!(live.view().reading, expected, "initial {typed}");
+        let erased = live.backspace(&lexicon);
+        assert_eq!(erased.reading, typed[..typed.len() - 1], "erased {typed}");
+        for ch in retyped.chars() {
+            live.push_ascii(ch, &lexicon);
+        }
+        assert_eq!(live.view().reading, expected, "retyped {typed}");
+        assert_eq!(live.commit().text, expected, "committed {typed}");
+    }
+}
+
+#[test]
+fn mixed_ascii_words_and_japanese_followers_keep_latin_acronyms() {
+    let lexicon = MemoryLexicon::new();
+    for (typed, expected) in [
+        ("IMEwotsukau", "IMEをつかう"),
+        ("GitHubdePR", "GitHubでPR"),
+        ("APInoURL", "APIのURL"),
+        ("APInoU", "APIのU"),
+        ("APINoURL", "APINoURL"),
+        ("GitHubdePR2", "GitHubでPR2"),
+        ("APInoURL2", "APIのURL2"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, typed);
+        assert_eq!(live.view().reading, expected, "{typed}");
+        assert_eq!(live.commit().text, expected, "{typed}");
+    }
+}
+
+#[test]
+fn english_backspace_retype_keeps_the_whole_suffix_through_conversion() {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "IMEwotsukau");
+    assert_eq!(live.view().reading, "IMEをつかう");
+    live.backspace(&lexicon);
+    live.backspace(&lexicon);
+    type_ascii(&mut live, &lexicon, "kau");
+    assert_eq!(live.view().reading, "IMEをつかう");
+    assert_eq!(live.convert(&lexicon).reading, "IMEをつかう");
+    assert_eq!(live.commit().text, "IMEをつかう");
+}

@@ -258,6 +258,12 @@ impl EnglishDetector {
                         end += 1;
                     }
                     spans.push(begin..end);
+                    if len < word.len()
+                        && let Some(japanese_len) = japanese_ascii_tail_split(&word[len..])
+                    {
+                        let tail_begin = begin + len + japanese_len;
+                        spans.push(tail_begin..begin + word.len());
+                    }
                 }
             }
         }
@@ -286,7 +292,7 @@ fn mixed_word_prefix_len(word: &str) -> Option<usize> {
     let acronym = word.bytes().take_while(u8::is_ascii_uppercase).count();
     if acronym >= 2
         && starts_complete_japanese_follower(&word[acronym..])
-        && is_valid_romaji(&word[acronym..])
+        && valid_mixed_japanese_suffix(&word[acronym..])
     {
         return Some(acronym);
     }
@@ -296,7 +302,9 @@ fn mixed_word_prefix_len(word: &str) -> Option<usize> {
 fn structured_prefix_len(word: &str) -> Option<usize> {
     (2..word.len()).rev().find(|&cut| {
         let (prefix, suffix) = word.split_at(cut);
-        is_structured_prefix(prefix) && starts_japanese_follower(suffix) && is_valid_romaji(suffix)
+        is_structured_prefix(prefix)
+            && starts_japanese_follower(suffix)
+            && valid_mixed_japanese_suffix(suffix)
     })
 }
 
@@ -336,11 +344,39 @@ fn known_prefix_len(word: &str) -> Option<usize> {
             let suffix = lower.strip_prefix(prefix)?;
             (!suffix.is_empty()
                 && starts_japanese_follower(suffix)
-                && is_valid_romaji(suffix)
+                && valid_mixed_japanese_suffix(suffix)
                 && unambiguous_consonant_boundary(prefix, suffix))
             .then_some(prefix.len())
         })
         .max()
+}
+
+fn japanese_ascii_tail_split(suffix: &str) -> Option<usize> {
+    let bytes = suffix.as_bytes();
+    let digit_len = bytes
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let uppercase_len = bytes[..bytes.len() - digit_len]
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_uppercase())
+        .count();
+    let tail_len = digit_len + uppercase_len;
+    if uppercase_len == 0 || tail_len == suffix.len() {
+        return None;
+    }
+    let split = suffix.len() - tail_len;
+    let japanese = &suffix[..split];
+    (japanese.bytes().all(|byte| byte.is_ascii_lowercase())
+        && starts_complete_japanese_follower(japanese)
+        && is_valid_romaji(japanese))
+    .then_some(split)
+}
+
+fn valid_mixed_japanese_suffix(suffix: &str) -> bool {
+    is_valid_romaji(suffix) || japanese_ascii_tail_split(suffix).is_some()
 }
 
 fn starts_japanese_follower(suffix: &str) -> bool {
@@ -489,6 +525,7 @@ fn is_address_or_path(token: &str) -> bool {
 struct Piece {
     reading: Range<usize>,
     raw: Option<Range<usize>>,
+    raw_visible: bool,
 }
 
 #[derive(Debug, Default)]
@@ -540,12 +577,45 @@ impl Composition {
         self.emit(text, None);
     }
 
+    pub(crate) fn push_kana_with_raw(&mut self, text: &str, raw: Option<&str>) {
+        let range = raw.map(|raw| {
+            let start = self.raw_ascii.len();
+            self.raw_ascii.push_str(raw);
+            start..self.raw_ascii.len()
+        });
+        self.emit_with_visibility(text, range, false);
+    }
+
+    pub(crate) fn input_units(&self, range: Range<usize>) -> Vec<(Range<usize>, Option<String>)> {
+        self.pieces
+            .iter()
+            .filter_map(|piece| {
+                let start = piece.reading.start.max(range.start);
+                let end = piece.reading.end.min(range.end);
+                if start >= end {
+                    return None;
+                }
+                let raw = if start == piece.reading.start && end == piece.reading.end {
+                    piece.raw.clone().map(|raw| self.raw_ascii[raw].to_owned())
+                } else {
+                    None
+                };
+                Some((start..end, raw))
+            })
+            .collect()
+    }
+
     fn emit(&mut self, text: &str, raw: Option<Range<usize>>) {
+        self.emit_with_visibility(text, raw, true);
+    }
+
+    fn emit_with_visibility(&mut self, text: &str, raw: Option<Range<usize>>, raw_visible: bool) {
         let start = self.reading.len();
         self.reading.push_str(text);
         self.pieces.push(Piece {
             reading: start..self.reading.len(),
             raw,
+            raw_visible,
         });
     }
 
@@ -561,7 +631,10 @@ impl Composition {
             if piece.reading.start >= range.end {
                 break;
             }
-            if piece.reading.start != position || piece.reading.end > range.end {
+            if piece.reading.start != position
+                || piece.reading.end > range.end
+                || !piece.raw_visible
+            {
                 return None;
             }
             result.push_str(&self.raw_ascii[piece.raw.clone()?]);
