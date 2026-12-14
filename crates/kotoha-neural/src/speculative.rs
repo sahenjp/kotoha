@@ -245,10 +245,11 @@ impl<'a> SpeculativeConverter<'a> {
         else {
             return lattice_surface.to_owned();
         };
-        if let Some(draft) = draft
-            && is_unfaithful_surface(self.lexicon, input.reading, options, draft, &surface)
-        {
-            return LatticeRescorer::new(self.engine, self.lexicon, format)
+        let Some(draft) = draft else { return surface };
+        match surface_fidelity(self.lexicon, input.reading, options, draft, &surface) {
+            Fidelity::Accept => surface,
+            Fidelity::KeepDraft => lattice_surface.to_owned(),
+            Fidelity::Rescore => LatticeRescorer::new(self.engine, self.lexicon, format)
                 .rescore_with_metadata(input, format, 12, options)
                 .ok()
                 .and_then(|result| {
@@ -261,9 +262,8 @@ impl<'a> SpeculativeConverter<'a> {
                         )
                     })
                 })
-                .unwrap_or_else(|| lattice_surface.to_owned());
+                .unwrap_or_else(|| lattice_surface.to_owned()),
         }
-        surface
     }
 
     fn prepare_prompt<'input>(
@@ -506,7 +506,10 @@ impl<'a> SpeculativeConverter<'a> {
             };
             if scored.contains(&surface)
                 || draft.is_some_and(|draft| {
-                    is_unfaithful_surface(self.lexicon, input.reading, options, draft, &surface)
+                    !matches!(
+                        surface_fidelity(self.lexicon, input.reading, options, draft, &surface),
+                        Fidelity::Accept
+                    )
                 })
             {
                 continue;
@@ -938,15 +941,53 @@ fn align_date_width(surface: String) -> String {
     result
 }
 
-fn is_unfaithful_surface(
+// Treat a new number inside a known word as a segmentation error only
+// when the same reading still produces that word elsewhere in the sentence.
+fn splits_repeated_word(reading: &str, draft: &LatticePath, path: &LatticePath) -> bool {
+    for number in &path.nodes {
+        if !number
+            .surface
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+        {
+            continue;
+        }
+        let Some(word) = draft
+            .nodes
+            .iter()
+            .find(|word| !word.is_unknown && word.start < number.start && number.end <= word.end)
+        else {
+            continue;
+        };
+        let kana = &reading[word.start..word.end];
+        if kana.chars().all(is_kana)
+            && path.nodes.iter().any(|other| {
+                other.start != word.start
+                    && other.surface == word.surface
+                    && &reading[other.start..other.end] == kana
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+enum Fidelity {
+    Accept,
+    Rescore,
+    KeepDraft,
+}
+
+fn surface_fidelity(
     lexicon: &dyn Lexicon,
     reading: &str,
     options: &ConvertOptions<'_>,
     draft: &LatticePath,
     surface: &str,
-) -> bool {
+) -> Fidelity {
     if surface == draft.surface || surface.bytes().any(|byte| byte.is_ascii_alphabetic()) {
-        return false;
+        return Fidelity::Accept;
     }
     let paths = Lattice::new().convert_nbest(
         lexicon,
@@ -958,7 +999,10 @@ fn is_unfaithful_surface(
         },
     );
     let reading_chars = reading.chars().count();
-    if let Some(path) = paths.first().filter(|path| path.surface == surface) {
+    let unfaithful = if let Some(path) = paths.first().filter(|path| path.surface == surface) {
+        if splits_repeated_word(reading, draft, path) {
+            return Fidelity::KeepDraft;
+        }
         let max_allowed_delta = 4_800 + 250 * reading_chars.saturating_sub(10) as i64;
         !path.nodes.iter().any(|node| node.is_unknown)
             && path.total_cost > draft.total_cost + max_allowed_delta
@@ -966,6 +1010,11 @@ fn is_unfaithful_surface(
         let surface_chars = surface.chars().count();
         (surface.chars().all(is_kana) && surface_chars != reading_chars)
             || surface_chars * 10 < draft.surface.chars().count() * 8
+    };
+    if unfaithful {
+        Fidelity::Rescore
+    } else {
+        Fidelity::Accept
     }
 }
 
@@ -1342,6 +1391,28 @@ mod tests {
     }
 
     #[test]
+    fn numeric_split_requires_a_repeated_word_with_the_same_reading() {
+        let mut lexicon = MemoryLexicon::new();
+        lexicon.insert("こうさん", "降参", 1, 1, 10);
+        lexicon.insert("こう", "高", 1, 1, 50);
+        lexicon.insert("さん", "3", 1, 1, 50);
+        lexicon.insert("と", "と", 1, 1, 10);
+        let options = ConvertOptions::default();
+        let check = |reading: &str, surface: &str| {
+            let draft = Lattice::new()
+                .convert_nbest(&lexicon, reading, 1, options.clone())
+                .pop()
+                .unwrap();
+            surface_fidelity(&lexicon, reading, &options, &draft, surface)
+        };
+        assert!(matches!(
+            check("こうさんとこうさん", "高3と降参"),
+            Fidelity::KeepDraft
+        ));
+        assert!(matches!(check("こうさん", "高3"), Fidelity::Accept));
+    }
+
+    #[test]
     fn reading_fidelity_rejects_truncation_and_costly_splits() {
         let mut lexicon = MemoryLexicon::new();
         let options = ConvertOptions::default();
@@ -1354,19 +1425,13 @@ mod tests {
             .convert_nbest(&lexicon, reading, 1, options.clone())
             .pop()
             .unwrap();
-        assert!(!is_unfaithful_surface(
-            &lexicon,
-            reading,
-            &options,
-            &draft,
-            "箸を使う"
+        assert!(matches!(
+            surface_fidelity(&lexicon, reading, &options, &draft, "箸を使う"),
+            Fidelity::Accept
         ));
-        assert!(is_unfaithful_surface(
-            &lexicon,
-            reading,
-            &options,
-            &draft,
-            "は紙を使う"
+        assert!(matches!(
+            surface_fidelity(&lexicon, reading, &options, &draft, "は紙を使う"),
+            Fidelity::Rescore
         ));
 
         for (reading, draft_surface, truncated) in [
@@ -1386,8 +1451,9 @@ mod tests {
                 .convert_nbest(&lexicon, reading, 1, options.clone())
                 .pop()
                 .unwrap();
-            assert!(is_unfaithful_surface(
-                &lexicon, reading, &options, &draft, truncated
+            assert!(matches!(
+                surface_fidelity(&lexicon, reading, &options, &draft, truncated),
+                Fidelity::Rescore
             ));
         }
     }
