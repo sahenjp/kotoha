@@ -22,6 +22,7 @@ else
     if [[ -w $prefix ]]; then elevate=(); fi
     shopt -s nullglob
     paths=("$prefix"/bin/kotoha-{cli,settings} "$prefix/share/applications/kotoha-settings.desktop"
+        "$prefix/share/icons/hicolor/scalable/apps/fcitx-kotoha.svg"
         "$prefix/share/kotoha/mozc.kdict" "$prefix"/share/fcitx5/{addon,inputmethod}/kotoha.conf)
     for lib in "$prefix"/lib "$prefix"/lib64 "$prefix"/lib/*-linux-*; do
         [[ -d $lib ]] && paths+=("$lib/fcitx5/kotoha.so" "$lib/libkotoha_ffi.so")

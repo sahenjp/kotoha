@@ -37,11 +37,14 @@ install(TARGETS kotoha LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/fcitx5")
 install(FILES "${KOTOHA_FFI_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 install(FILES data/kotoha-addon.conf DESTINATION share/fcitx5/addon RENAME kotoha.conf)
 install(FILES data/kotoha.conf DESTINATION share/fcitx5/inputmethod)
+install(FILES icons/fcitx-kotoha.svg DESTINATION share/icons/hicolor/scalable/apps)
 
 install(DIRECTORY theme/kotoha-dark DESTINATION share/fcitx5/themes
         FILES_MATCHING PATTERN "theme.conf" PATTERN "*.svg")
 
 if(BUILD_TESTING)
+    add_test(NAME tray_icon COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/tray_icon.cmake")
+
     add_executable(test_candidate_page tests/test_candidate_page.cpp)
     target_include_directories(test_candidate_page PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_candidate_page PRIVATE Fcitx5::Core)

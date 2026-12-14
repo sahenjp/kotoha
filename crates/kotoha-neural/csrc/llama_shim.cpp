@@ -20,6 +20,7 @@ struct KotohaLlama {
     std::vector<uint8_t> snap_state;
     uint64_t prompt_snapshot_hits = 0;
     bool hybrid_partial_rm_unsupported = false;
+    int32_t min_score_rows = 1;
     uint32_t n_ctx = 0;
     uint32_t n_batch = 0;
     uint32_t max_outputs = 0;
@@ -341,6 +342,11 @@ KotohaLlama *kotoha_llama_open(
         return nullptr;
     }
     engine->model = model;
+    if (!llama_model_is_hybrid(model) && !llama_model_is_recurrent(model)) {
+        // Short cached batches can change rounding on CPU and Vulkan. Nine
+        // rows also exceed Vulkan’s eight-row matrix-vector limit.
+        engine->min_score_rows = 9;
+    }
     engine->ctx = ctx;
     engine->vocab = llama_model_get_vocab(model);
     engine->n_ctx = llama_n_ctx(ctx);
@@ -553,7 +559,11 @@ static int32_t score_candidate_impl(
         const int32_t first_prediction_pos = n_prompt - 1;
         const int32_t final_prediction_pos = n_prompt + n_cand - 1;
         DecodedPrefix prefix;
-        const int rc = decode_cached_suffix(ctx, target, first_prediction_pos, prefix);
+        // Include preceding prompt rows in both the cached decode and the
+        // output projection. Only the original prediction rows contribute.
+        const int32_t first_output = std::min(first_prediction_pos,
+            std::max(0, n_prompt + n_cand - ctx->min_score_rows));
+        const int rc = decode_cached_suffix(ctx, target, first_output, prefix);
         if (rc != 0) {
             return rc;
         }

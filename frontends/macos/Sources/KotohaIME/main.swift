@@ -122,6 +122,8 @@ class KotohaInputController: IMKInputController {
             guard composing else { return false }
             commitComposition(client)
             return true
+        case 49 where selecting && shift:
+            return update(kotoha_session_prev_candidate(session), client)
         case 49 where composing:
             return update(kotoha_session_convert_fast(session), client)
         case 48 where composing:

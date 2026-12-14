@@ -719,6 +719,36 @@ impl KotohaSession {
             .map_or(&view.display_text, String::as_str)
     }
 
+    /// Whether the lattice already spells an uncontextualized short kana
+    /// reading as one dictionary word, so a neural surface must not replace it.
+    ///
+    /// Without left context the model has nothing to disambiguate with, and its
+    /// surface can only lose the word: はし → は市 segments 橋 out of the popup,
+    /// きょう → 鏡 replaces 今日 while the dictionary ranks 鏡 far below it. The
+    /// dictionary's own alternatives stay selectable; explicit context, history
+    /// boosts and user choices still reach the model, and a surface that extends
+    /// the word (今日 → 今日は) keeps it.
+    fn keeps_exact_dictionary_word(&self, reading: &str, surface: &str, context: &str) -> bool {
+        if !context.trim().is_empty()
+            || !is_hiragana_reading(reading)
+            || reading.chars().count() > MAX_EXACT_KANA_WORD_CHARS
+        {
+            return false;
+        }
+        let Some(top) = self.whole_candidates.first() else {
+            return false;
+        };
+        surface != top
+            && !surface.starts_with(top.as_str())
+            && top != &kata_to_hira(reading)
+            && top != &hira_to_kata(reading)
+            && self
+                .dict
+                .exact_lookup(reading)
+                .iter()
+                .any(|entry| entry.surface == top)
+    }
+
     /// Adopts a neural surface. Exact-reading surfaces that can be aligned are
     /// installed as native bunsetsu segments; unalignable surfaces keep the
     /// whole-sentence neural presentation fallback.
@@ -745,6 +775,11 @@ impl KotohaSession {
         else {
             return false;
         };
+        if view.mode == SessionMode::Selecting
+            && self.keeps_exact_dictionary_word(&view.reading, &surface, context)
+        {
+            return false;
+        }
         let aligned =
             if view.mode == SessionMode::Selecting && self.selected_prediction_reading.is_none() {
                 let default_snapshot;
@@ -952,7 +987,11 @@ impl KotohaSession {
     /// Builds the live popup as `(surface, complete reading)` pairs.
     /// Candidate 0 mirrors the visible live surface. The rest includes dictionary
     /// alternatives, prefix completions, and context predictions.
-    fn build_live_suggestions(&self, view: &SessionView) -> Vec<(String, String)> {
+    fn build_live_suggestions(
+        &self,
+        view: &SessionView,
+        trusted: &mut Vec<String>,
+    ) -> Vec<(String, String)> {
         if view.mode != SessionMode::LiveComposing || view.reading.is_empty() {
             return Vec::new();
         }
@@ -982,6 +1021,7 @@ impl KotohaSession {
             let mut predictive = Vec::new();
             if let Some(context) = self.context.as_ref() {
                 for prediction in context.predict_prefix(&reading, 4) {
+                    trusted.push(prediction.surface.clone());
                     predictive.push((prediction.surface, prediction.reading));
                 }
             }
@@ -1089,6 +1129,20 @@ impl KotohaSession {
     }
 
     fn record_commit(&mut self, reading: &str, text: &str, was_corrected: bool) {
+        self.record_commit_with_left_context(reading, text, was_corrected, true);
+    }
+
+    fn record_segment_commit(&mut self, reading: &str, text: &str, was_corrected: bool) {
+        self.record_commit_with_left_context(reading, text, was_corrected, false);
+    }
+
+    fn record_commit_with_left_context(
+        &mut self,
+        reading: &str,
+        text: &str,
+        was_corrected: bool,
+        update_left_context: bool,
+    ) {
         if self.is_sensitive() {
             return;
         }
@@ -1126,7 +1180,9 @@ impl KotohaSession {
         } else {
             self.previous_transition_surface = None;
         }
-        self.append_previous_committed_surface(surface);
+        if update_left_context {
+            self.append_previous_committed_surface(surface);
+        }
     }
 
     fn decorated_view(&self) -> SessionView {
@@ -1137,7 +1193,8 @@ impl KotohaSession {
     // appended to the focused segment's candidates during selection.
     fn candidate_view(&self) -> (SessionView, Vec<(String, String)>) {
         let mut view = self.live.view();
-        let mut predictions = self.build_live_suggestions(&view);
+        let mut trusted = Vec::new();
+        let mut predictions = self.build_live_suggestions(&view, &mut trusted);
         let source_cursor = view.cursor_char;
         let cursor_at_end = source_cursor >= view.display_text.chars().count();
         if let Some(presentation) = self.active_presentation(view.revision) {
@@ -1175,8 +1232,61 @@ impl KotohaSession {
             apply_script_override(&mut view, script);
             retarget_cursor_after_rewrite(&mut view, cursor_at_end, rewritten_cursor);
         }
-        view.tab_completion = None;
         view.candidates.truncate(self.config.max_candidates);
+        // Only offer a continuation of the complete reading. Selecting a live
+        // candidate discards pending romaji, so Tab must leave those keys alone.
+        view.tab_completion = if view.mode == SessionMode::LiveComposing
+            && self.config.enable_tab_completion
+            && !self.is_sensitive()
+            && self.script_override.is_none()
+            && cursor_at_end
+            && view.pending_romaji.is_empty()
+            && !view.reading.is_empty()
+        {
+            let visible = predictions.iter().zip(&view.candidates).filter_map(
+                |((surface, reading), candidate)| {
+                    (surface == candidate
+                        && surface != &view.display_text
+                        && reading.len() > view.reading.len()
+                        && reading.starts_with(&view.reading))
+                    .then_some((surface, reading))
+                },
+            );
+            // In Mozc mode the preedit is kana. The first popup entry carries
+            // its conversion, which can itself be a prefix (e.g. 東京 → 東京駅).
+            let converted = view
+                .candidates
+                .first()
+                .filter(|_| self.composition_style == CompositionStyle::Mozc);
+            visible
+                .filter_map(|(surface, reading)| {
+                    let rank = if surface.starts_with(&view.display_text) {
+                        0
+                    } else if converted
+                        .is_some_and(|base| !base.is_empty() && surface.starts_with(base))
+                    {
+                        1
+                    } else if trusted.contains(surface) {
+                        2
+                    } else if view.display_text == view.reading
+                        && view.reading.chars().count() >= 3
+                        && reading[view.reading.len()..].chars().count() == 1
+                        && surface.chars().count() >= 2
+                        && surface.chars().all(|ch| ('一'..='鿿').contains(&ch))
+                        && self.dict.exact_lookup(&view.reading).is_empty()
+                    {
+                        // An incomplete kana stem with no exact dictionary entry.
+                        3
+                    } else {
+                        return None;
+                    };
+                    Some((rank, surface))
+                })
+                .min_by_key(|(rank, _)| *rank)
+                .map(|(_, surface)| surface.clone())
+        } else {
+            None
+        };
         if view.mode == SessionMode::Selecting
             && self.script_override.is_none()
             && view.candidates.len() < self.config.max_candidates
@@ -1671,6 +1781,17 @@ fn looks_like_gguf(path: &Path) -> bool {
 
 fn valid_neural_reading(reading: &str) -> bool {
     !reading.is_empty() && reading.chars().nth(MAX_NATIVE_NEURAL_CHARS).is_none()
+}
+
+/// Shortest kana readings are almost always a single dictionary word, so there
+/// is nothing for a context-free neural surface to add to them.
+const MAX_EXACT_KANA_WORD_CHARS: usize = 4;
+
+fn is_hiragana_reading(reading: &str) -> bool {
+    !reading.is_empty()
+        && reading
+            .chars()
+            .all(|ch| ('\u{3041}'..='\u{3096}').contains(&ch))
 }
 
 #[cfg(feature = "neural")]
@@ -2355,7 +2476,7 @@ pub unsafe extern "C" fn kotoha_session_delete(session: *mut KotohaSession) -> *
     })
 }
 
-/// Starts selection from the live candidate list or advances its current choice.
+/// Selects the advertised completion or advances an existing selection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kotoha_session_tab_complete(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| cycle_session_candidate(session, true))
@@ -2378,7 +2499,16 @@ fn advance_candidate(session: &mut KotohaSession, forward: bool) -> bool {
     let index = match view.mode {
         _ if count == 0 => return false,
         SessionMode::Direct => return false,
-        SessionMode::LiveComposing if forward => 0,
+        SessionMode::LiveComposing if forward => {
+            let Some(index) = view
+                .candidates
+                .iter()
+                .position(|candidate| view.tab_completion.as_ref() == Some(candidate))
+            else {
+                return false;
+            };
+            index
+        }
         SessionMode::LiveComposing => count - 1,
         SessionMode::Selecting => {
             let current = candidate_index(&view);
@@ -2668,7 +2798,7 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
                             .get(index)
                             .filter(|(reading, _)| reading == &segment.reading)
                             .is_some_and(|(_, initial)| initial != &segment.surface);
-                        session.record_commit(
+                        session.record_segment_commit(
                             &segment.reading,
                             &segment.surface,
                             segment_corrected,
@@ -2925,7 +3055,10 @@ mod tests {
     }
 
     fn fixture_path() -> PathBuf {
-        let entries = fixture_entries();
+        fixture_with_entries(fixture_entries())
+    }
+
+    fn fixture_with_entries(entries: Vec<InputEntry>) -> PathBuf {
         let pos_size = 4;
         let connection = vec![0; pos_size * pos_size];
         let boundary = vec![0; pos_size];
@@ -2978,6 +3111,17 @@ mod tests {
         let empty = CString::new("").unwrap();
         unsafe {
             kotoha_session_set_context(session, program.as_ptr(), empty.as_ptr(), false);
+        }
+    }
+
+    /// Left context hands disambiguation to the model, so tests that preview a
+    /// short reading keep going through the neural presentation path instead of
+    /// the uncontextualized dictionary-word guard.
+    fn set_left_context(session: *mut KotohaSession, left: &str) {
+        let program = CString::new("editor").unwrap();
+        let left = CString::new(left).unwrap();
+        unsafe {
+            kotoha_session_set_context(session, program.as_ptr(), left.as_ptr(), false);
         }
     }
 
@@ -3635,6 +3779,7 @@ mod tests {
             [("今日", 1, "京"), ("今日は", 1, "今日"), ("京", 2, "教")]
         {
             let session = unsafe { neural_session(engine) };
+            set_left_context(session, "あめが");
             unsafe { type_text(session, "kyou") };
             let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
             assert_eq!(converted["candidates"][0], "今日");
@@ -4231,6 +4376,7 @@ mod tests {
 
         // Accepting the first neural surface is not a user correction.
         let session = unsafe { neural_session(engine) };
+        set_left_context(session, "あめが");
         unsafe { type_text(session, "kyou") };
         unsafe { take_json(kotoha_session_convert_fast(session)) };
         let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
@@ -4246,6 +4392,7 @@ mod tests {
 
         // Switching away from that first presented candidate is a correction.
         let session = unsafe { neural_session(engine) };
+        set_left_context(session, "あめが");
         unsafe { type_text(session, "kyou") };
         unsafe { take_json(kotoha_session_convert_fast(session)) };
         let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
@@ -4689,6 +4836,39 @@ mod tests {
         );
 
         unsafe {
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn multi_segment_converted_commit_enters_fallback_context_once() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        set_app(session, "editor");
+
+        unsafe {
+            type_text(session, "kyouhaame");
+            let converted = take_json(kotoha_session_convert_fast(session));
+            assert_eq!(converted["display_text"], "今日は雨");
+            assert!(
+                converted["segments"].as_array().expect("segments").len() > 1,
+                "this regression needs a multi-segment commit: {converted}"
+            );
+            let commit = take_json(kotoha_session_commit(session));
+            assert_eq!(commit["text"], "今日は雨");
+            assert_eq!(
+                (*session).previous_committed_surface.as_deref(),
+                Some("今日は雨"),
+                "per-segment learning must not append the same commit again"
+            );
+
+            type_text(session, "ame");
+            take_json(kotoha_session_convert_fast(session));
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            assert_eq!(request["context"], "今日は雨");
             kotoha_session_free(session);
             kotoha_engine_free(engine);
         }
@@ -5282,6 +5462,7 @@ mod tests {
         let mut down_view = None;
         for advance in [kotoha_session_next_candidate, kotoha_session_convert_fast] {
             let session = unsafe { neural_session(engine) };
+            set_left_context(session, "あめが");
             unsafe { type_text(session, "kyou") };
             unsafe { take_json(kotoha_session_convert_fast(session)) };
             let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
@@ -5344,6 +5525,128 @@ mod tests {
     }
 
     #[test]
+    fn tab_prioritizes_visible_extensions_and_rejects_dictionary_rewrites() {
+        let mut entries = fixture_entries();
+        for (reading, surface, cost) in [
+            ("きょうはじめ", "今日始め", 10),
+            ("きょうはね", "今日はね", 100),
+            ("きたな", "汚", 10),
+            ("あしたかたかみ", "足高たかみ", 10),
+            ("きょうも", "今日も", 0),
+            ("きょうもと", "京本", 10),
+            ("とうきょう", "東京", 0),
+            ("とうきょうえき", "東京駅", 10),
+        ] {
+            entries.push(InputEntry::new(reading, surface, 1, 1, cost));
+        }
+        let path = fixture_with_entries(entries);
+        for style in [CompositionStyle::Live, CompositionStyle::Mozc] {
+            let engine = engine_for_style(&path, None, style);
+            let session = session_for(engine);
+            unsafe {
+                for (keys, expected) in [
+                    ("kyouha", "今日はね"),
+                    ("toukyou", "東京駅"),
+                    ("otsukare", "お疲れ様です"),
+                    ("henka", "変換"),
+                ] {
+                    let view = type_text(session, keys);
+                    assert_eq!(view["tab_completion"], expected, "{view}");
+                    assert_eq!(
+                        take_json(kotoha_session_tab_complete(session))["display_text"],
+                        expected
+                    );
+                    take_json(kotoha_session_reset(session));
+                }
+                for (keys, rejected) in
+                    [("kita", "汚"), ("ashita", "足高たかみ"), ("kyoumo", "京本")]
+                {
+                    let view = type_text(session, keys);
+                    assert!(candidate_position(&view, rejected).is_some(), "{view}");
+                    assert!(view["tab_completion"].is_null(), "{view}");
+                    assert!(kotoha_session_tab_complete(session).is_null());
+                    take_json(kotoha_session_reset(session));
+                }
+                let mut config = (*session).config.clone();
+                config.max_candidates = 2;
+                (*session).apply_runtime_config(config);
+                let capped = type_text(session, "kyouha");
+                assert!(candidate_position(&capped, "今日はね").is_none());
+                assert!(capped["tab_completion"].is_null(), "{capped}");
+                kotoha_session_free(session);
+                kotoha_engine_free(engine);
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tab_dictionary_completion_requires_a_safe_focus_and_trailing_cursor() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        unsafe {
+            let typed = type_text(session, "henka");
+            assert_eq!(typed["tab_completion"], "変換");
+            let moved = take_json(kotoha_session_move_cursor(session, -1));
+            assert!(moved["tab_completion"].is_null());
+            assert!(kotoha_session_tab_complete(session).is_null());
+            take_json(kotoha_session_move_cursor(session, 1));
+            kotoha_session_set_context(
+                session,
+                c"editor".as_ptr(),
+                c"token: sk-proj-abcdefghijklmnopqrstuvwxyz".as_ptr(),
+                false,
+            );
+            assert!(current_view(session)["tab_completion"].is_null());
+            assert!(kotoha_session_tab_complete(session).is_null());
+            assert_eq!(current_view(session)["raw_ascii"], "henka");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tab_selects_the_visible_completion_and_escape_restores_the_prefix() {
+        let path = fixture_path();
+        for style in [CompositionStyle::Mozc, CompositionStyle::Live] {
+            let engine = engine_for_style(&path, None, style);
+            let session = session_for(engine);
+            unsafe {
+                let live = type_text(session, "ohayou");
+                assert_eq!(live["tab_completion"], "おはようございます");
+                let selected = take_json(kotoha_session_tab_complete(session));
+                assert_eq!(selected["mode"], "Selecting");
+                assert_eq!(selected["display_text"], live["tab_completion"]);
+                assert!(selected["tab_completion"].is_null());
+                let restored = take_json(kotoha_session_escape(session));
+                assert_eq!(restored["raw_ascii"], "ohayou");
+                assert_eq!(restored["reading"], "おはよう");
+                assert_eq!(restored["tab_completion"], live["tab_completion"]);
+                take_json(kotoha_session_tab_complete(session));
+                let committed = take_json(kotoha_session_commit(session));
+                assert_eq!(committed["text"], live["tab_completion"]);
+                assert_eq!(committed["reading"], "おはようございます");
+
+                let pending = type_text(session, "ohayouk");
+                assert!(pending["tab_completion"].is_null());
+                assert!(kotoha_session_tab_complete(session).is_null());
+                assert_eq!(current_view(session)["raw_ascii"], "ohayouk");
+                take_json(kotoha_session_backspace(session));
+                let mut config = (*session).config.clone();
+                config.enable_tab_completion = false;
+                (*session).apply_runtime_config(config);
+                assert!(current_view(session)["tab_completion"].is_null());
+                assert!(kotoha_session_tab_complete(session).is_null());
+                kotoha_session_free(session);
+                kotoha_engine_free(engine);
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn tab_cycles_the_visible_candidates_without_editing_the_reading() {
         let path = fixture_path();
         let engine = engine_for_style(&path, None, CompositionStyle::Mozc);
@@ -5360,6 +5663,7 @@ mod tests {
             let live = type_text(session, "kyou");
             let choices = live["candidates"].as_array().unwrap();
             assert!(choices.len() > 1);
+            take_json(kotoha_session_prev_candidate(session));
             for (index, choice) in choices.iter().enumerate().cycle().take(2 * choices.len()) {
                 let view = take_json(kotoha_session_tab_complete(session));
                 assert_eq!(view["mode"], "Selecting");
@@ -5782,6 +6086,190 @@ mod tests {
         let _ = fs::remove_file(&history);
         let _ = fs::remove_file(history.with_extension("sqlite-wal"));
         let _ = fs::remove_file(history.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn uncontextualized_short_reading_keeps_the_dictionary_word_over_segmentation() {
+        let mut entries = fixture_entries();
+        for (reading, surface, cost) in [
+            ("はし", "橋", 0),
+            ("はし", "箸", 100),
+            ("は", "は", 0),
+            ("し", "市", 0),
+        ] {
+            entries.push(InputEntry::new(reading, surface, 1, 1, cost));
+        }
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            type_text(session, "hashi");
+            let converted = take_json(kotoha_session_convert_fast(session));
+            assert_eq!(converted["display_text"], "橋");
+            assert_eq!(converted["candidates"][0], "橋");
+
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            let id = request["revision"].as_u64().unwrap();
+            let surface = CString::new("は市").unwrap();
+            assert!(
+                kotoha_session_apply_neural(session, id, surface.as_ptr()).is_null(),
+                "はし stays one dictionary word instead of becoming は + 市"
+            );
+            let kept = current_view(session);
+            assert_eq!(kept["display_text"], "橋");
+            assert_eq!(focused_candidate(&kept), "橋");
+            assert_eq!(kept["segments"].as_array().expect("segments").len(), 1);
+            assert!(
+                candidate_position(&kept, "箸").is_some(),
+                "the other dictionary words stay selectable: {kept}"
+            );
+            let commit = take_json(kotoha_session_commit(session));
+            assert_eq!(commit["text"], "橋");
+            assert_eq!(commit["was_corrected"], false);
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn uncontextualized_short_reading_keeps_the_dictionary_word_over_a_rival_spelling() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            type_text(session, "kyou");
+            let converted = take_json(kotoha_session_convert_fast(session));
+            assert_eq!(converted["display_text"], "今日");
+
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            let id = request["revision"].as_u64().unwrap();
+            let rival = CString::new("京").unwrap();
+            assert!(kotoha_session_apply_neural(session, id, rival.as_ptr()).is_null());
+
+            let kept = current_view(session);
+            assert_eq!(kept["display_text"], "今日");
+            let index = candidate_position(&kept, "京").expect("京 stays selectable");
+            let selected = take_json(kotoha_session_select_candidate(session, index));
+            assert_eq!(
+                selected["display_text"], "京",
+                "choosing the rival spelling by hand still works"
+            );
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn short_reading_neural_surface_still_applies_with_explicit_context() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        set_left_context(session, "あめが");
+        unsafe {
+            type_text(session, "kyou");
+            take_json(kotoha_session_convert_fast(session));
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            assert_eq!(request["context"], "あめが");
+            let id = request["revision"].as_u64().unwrap();
+            let surface = CString::new("京").unwrap();
+            let applied = take_json(kotoha_session_apply_neural(session, id, surface.as_ptr()));
+            assert_eq!(
+                applied["display_text"], "京",
+                "context is what the model is for, even on a short reading"
+            );
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn short_reading_neural_surface_may_extend_the_dictionary_word() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            type_text(session, "kyou");
+            take_json(kotoha_session_convert_fast(session));
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            let id = request["revision"].as_u64().unwrap();
+            let surface = CString::new("今日は").unwrap();
+            let applied = take_json(kotoha_session_apply_neural(session, id, surface.as_ptr()));
+            assert_eq!(
+                applied["display_text"], "今日は",
+                "an extension keeps 今日, so it is not a lost word"
+            );
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn learned_short_word_survives_the_next_neural_conversion() {
+        let dict = fixture_path();
+        let history = temp_path("short-word-history", "db");
+        let engine = engine_for(&dict, Some(history.clone()));
+        let session = unsafe { neural_session(engine) };
+        set_app(session, "editor");
+        unsafe {
+            type_text(session, "kyou");
+            let converted = take_json(kotoha_session_convert_fast(session));
+            let index = candidate_position(&converted, "京").expect("京 is a candidate");
+            take_json(kotoha_session_select_candidate(session, index));
+            let commit = take_json(kotoha_session_commit(session));
+            assert_eq!(commit["text"], "京");
+            kotoha_session_free(session);
+
+            let session = neural_session(engine);
+            set_app(session, "editor");
+            type_text(session, "kyou");
+            let reconverted = take_json(kotoha_session_convert_fast(session));
+            assert_eq!(
+                reconverted["display_text"], "京",
+                "the learned choice stays the dictionary top"
+            );
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            let id = request["revision"].as_u64().unwrap();
+            let rival = CString::new("今日").unwrap();
+            assert!(kotoha_session_apply_neural(session, id, rival.as_ptr()).is_null());
+            assert_eq!(current_view(session)["display_text"], "京");
+            let commit = take_json(kotoha_session_commit(session));
+            assert_eq!(commit["text"], "京");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(dict);
+        let _ = fs::remove_file(&history);
+        let _ = fs::remove_file(history.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(history.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn live_preedit_of_a_dictionary_word_still_shows_the_neural_surface() {
+        let mut entries = fixture_entries();
+        entries.push(InputEntry::new("きょうは", "今日は", 1, 1, 0));
+        let path = fixture_with_entries(entries);
+        let engine = engine_for_style(&path, None, CompositionStyle::Live);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            let typed = type_text(session, "kyouha");
+            assert_eq!(typed["mode"], "LiveComposing");
+            assert_eq!(typed["display_text"], "今日は");
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            let id = request["revision"].as_u64().unwrap();
+            let surface = CString::new("京は").unwrap();
+            let previewed = take_json(kotoha_session_apply_neural(session, id, surface.as_ptr()));
+            assert_eq!(
+                previewed["display_text"], "京は",
+                "the live preedit keeps its preview; only Space picks the dictionary word"
+            );
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
     }
 
     #[test]

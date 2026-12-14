@@ -68,7 +68,9 @@ int main(int argc, char **argv) {
     const std::string configFile = (std::filesystem::current_path() / "test_ffi_bridge.config.json").string();
     {
         std::ofstream out(configFile);
-        out << R"({"auto_fetch_ai_models": false})";
+        // Disabling downloads still allows system model discovery. The config
+        // is a regular file, so a model beneath it cannot exist.
+        out << R"({"auto_fetch_ai_models": false, "model_path": "test_ffi_bridge.config.json/missing.gguf"})";
     }
     setenv("KOTOHA_CONFIG_PATH", configFile.c_str(), 1);
 
@@ -162,9 +164,13 @@ int main(int argc, char **argv) {
 
     view = viewFrom(kotoha_session_reset(session));
     view = typeAscii(session, "kyou");
+    if (view.tabCompletion.empty()) {
+        FfiString unused(kotoha_session_tab_complete(session), &kotoha_string_free);
+        ok &= !unused || fail("Tab without a hint must pass through");
+    }
     const auto tabCandidates = view.candidates;
     ok &= tabCandidates.size() >= 2 || fail("Tab test requires at least two candidates");
-    ok &= view.tabCompletion.empty() || fail("Tab completion hint is still present");
+    view = viewFrom(kotoha_session_prev_candidate(session));
     for (size_t i = 0; i < 2 * tabCandidates.size(); ++i) {
         view = viewFrom(kotoha_session_tab_complete(session));
         ok &= view.showsCandidatePopup() && view.candidates == tabCandidates &&
@@ -219,6 +225,17 @@ int main(int argc, char **argv) {
     view = viewFrom(kotoha_session_reset(liveSession));
     ok &= view.mode == "Direct" && !view.showsCandidatePopup() ||
           fail("reset left the candidate popup open");
+    view = typeAscii(liveSession, "ohayou");
+    ok &= view.tabCompletion == "おはようございます" || fail("missing Tab hint");
+    view = viewFrom(kotoha_session_tab_complete(liveSession));
+    ok &= view.mode == "Selecting" && view.displayText == "おはようございます" &&
+              view.tabCompletion.empty() || fail("Tab did not adopt the hint");
+    view = viewFrom(kotoha_session_escape(liveSession));
+    ok &= view.mode == "LiveComposing" && view.reading == "おはよう" ||
+          fail("Escape lost the typed prefix");
+    view = viewFrom(kotoha_session_tab_complete(liveSession));
+    ok &= commitText(kotoha_session_commit(liveSession)) == "おはようございます" ||
+          fail("Tab completion did not commit");
     view = typeAscii(liveSession, "yoroshi");
     const auto livePrediction = std::find(view.candidates.begin(), view.candidates.end(),
                                           "よろしくお願いします");
@@ -238,6 +255,15 @@ int main(int argc, char **argv) {
     kotoha_session_free(liveSession);
     kotoha_engine_free(liveEngine);
     setenv("KOTOHA_COMPOSITION_STYLE", "mozc", 1);
+
+    // The cycling test committed きょう. Start with fresh in-memory history
+    // so that the dictionary ranking below is independent of that choice.
+    kotoha_session_free(session);
+    session = kotoha_session_new(engine);
+    if (!session) {
+        kotoha_engine_free(engine);
+        return fail("could not reset session history") ? 0 : 1;
+    }
 
     // Async neural split: the fixture engine has no model, so the split must
     // report that instead of handing a request to a worker.
@@ -302,6 +328,7 @@ int main(int argc, char **argv) {
                 std::ofstream out(configPath.get());
                 out << R"({
                     "auto_fetch_ai_models": false,
+                    "model_path": "test_ffi_bridge.config.json/missing.gguf",
                     "auto_commit_on_candidate_pick": false,
                     "auto_commit_on_sentence_end": false,
                     "auto_commit_on_focus_out": false,

@@ -651,10 +651,18 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
     const bool preeditChanged = syncPreedit(panel, preedit, useClientPreedit);
     const bool candidatesChanged = syncCandidateList(panel, this, view);
 
+    fcitx::Text hint;
+    if (!view.tabCompletion.empty()) {
+        hint.append("Tab  " + view.tabCompletion);
+    }
+    const bool hintChanged = !sameText(panel.auxDown(), hint);
+    if (hintChanged) {
+        panel.setAuxDown(hint);
+    }
     if (preeditChanged) {
         ic->updatePreedit();
     }
-    if (preeditChanged || candidatesChanged) {
+    if (preeditChanged || candidatesChanged || hintChanged) {
         ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     }
 }
@@ -872,9 +880,14 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     // convert first so reverse navigation can wrap from the first candidate.
     auto cycleCandidate = [&](bool reverse) {
         const bool selecting = state->selecting();
-        FfiString json(reverse ? kotoha_session_prev_candidate(session)
-                               : kotoha_session_tab_complete(session),
-                       &kotoha_string_free);
+        FfiString json(nullptr, &kotoha_string_free);
+        if (reverse) {
+            json.reset(kotoha_session_prev_candidate(session));
+        } else if (selecting) {
+            json.reset(kotoha_session_next_candidate(session));
+        } else if (state->lastCandidateCount() > 0) {
+            json.reset(kotoha_session_select_candidate(session, 0));
+        }
         if (!json && !selecting && state->lastCandidateCount() == 0) {
             json.reset(kotoha_session_convert_fast(session));
             if (reverse && json) {
@@ -1076,6 +1089,16 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         if (finishView(this, state, keyEvent, ic, std::move(json)) &&
             !wasSelecting && state->selecting()) {
             dispatchNeural(ic);
+        }
+        return;
+    }
+
+    // Plain Tab must reach the application when there is no continuation.
+    // An explicit prediction choice must not trigger a neural replacement.
+    if (composing && sym == FcitxKey_Tab && !shift && !blockingModifier(key)) {
+        FfiString json(kotoha_session_tab_complete(session), &kotoha_string_free);
+        if (json) {
+            finishView(this, state, keyEvent, ic, std::move(json));
         }
         return;
     }

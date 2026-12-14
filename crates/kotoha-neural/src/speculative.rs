@@ -169,6 +169,39 @@ impl<'a> SpeculativeConverter<'a> {
                 draft.as_ref(),
                 &conversion.surface,
             );
+            // Check a disputed clause in one teacher-forced pass. Never generate
+            // an alternative continuation or discard explicit user context.
+            if !self.search_alternatives
+                && !conversion.exhausted_rounds
+                && let Some((reading, candidate)) =
+                    disputed_clause(input, lattice_surface, &conversion.surface, options)
+                && self
+                    .lattice_draft(reading, None, options)
+                    .is_some_and(|p| p.surface == candidate)
+            {
+                let prompt = self
+                    .engine
+                    .tokenize_prompt(PromptInput::new(reading, ""), format)?;
+                let tokens = self.engine.tokenize_with_options(candidate, false, true)?;
+                if !tokens.is_empty() && prompt.len() + tokens.len() < ZENZ_SAFE_WINDOW_TOKENS {
+                    let stops = self.engine.stop_tokens_for_prompt(format)?;
+                    let check = self.engine.verify_draft(&prompt, &tokens, &stops)?;
+                    conversion.verify_calls += 1;
+                    conversion.total_evaluated_tokens += check.evaluated_tokens.max(0) as usize;
+                    conversion.max_cached_prefix_tokens = conversion
+                        .max_cached_prefix_tokens
+                        .max(check.cached_prefix_tokens.max(0) as usize);
+                    if check.matched_all && check.eos_after_draft {
+                        conversion.surface = lattice_surface.to_owned();
+                    }
+                }
+            }
+            conversion.surface = restore_generated_spelling(
+                input.reading,
+                lattice_surface,
+                conversion.surface,
+                options,
+            );
             conversion
         };
         if cacheable {
@@ -775,6 +808,136 @@ fn ambiguous_positions<'a>(
     eligible.into_iter().take(MAX_ALTERNATIVE_BRANCHES)
 }
 
+fn disputed_clause<'a>(
+    input: PromptInput<'a>,
+    draft: &'a str,
+    surface: &str,
+    options: &ConvertOptions<'_>,
+) -> Option<(&'a str, &'a str)> {
+    if draft == surface
+        || !input.context.is_empty()
+        || !matches!(input.app_domain, "" | "generic")
+        || !input.rag.is_empty()
+        || options.prefix_constraint.is_some()
+        || !options.forced_boundaries.is_empty()
+        || !options.dynamic_entries.is_empty()
+        || options.history_boosts.is_some_and(|b| !b.is_empty())
+    {
+        return None;
+    }
+    // Only a literal list marker or short, unchanged kana introduction may
+    // be removed. Require exact agreement everywhere after the clause.
+    let prefix = if input.reading.starts_with('・') {
+        "・"
+    } else {
+        let (intro, _) = input.reading.split_once('、')?;
+        if intro.chars().count() > 4 || !intro.chars().all(is_kana) {
+            return None;
+        }
+        &input.reading[..intro.len() + '、'.len_utf8()]
+    };
+    fn split(text: &str) -> (&str, &str) {
+        text.split_at(text.find(['、', '。']).unwrap_or(text.len()))
+    }
+    let (reading, tail) = split(input.reading.strip_prefix(prefix)?);
+    let (candidate, suffix) = split(draft.strip_prefix(prefix)?);
+    let (current, rest) = split(surface.strip_prefix(prefix)?);
+    if suffix != rest
+        || tail.chars().next() != suffix.chars().next()
+        || !(6..=24).contains(&reading.chars().count())
+        || !reading.chars().all(is_kana)
+        || candidate.is_empty()
+        || current.is_empty()
+        || candidate.chars().count().abs_diff(current.chars().count()) > 1
+    {
+        return None;
+    }
+    Some((reading, candidate))
+}
+
+// Keep explicit Latin input and digits intact. Only restore a code when the
+// draft agrees on its position, spelling and entire alphanumeric token.
+fn restore_generated_spelling(
+    reading: &str,
+    draft: &str,
+    mut surface: String,
+    options: &ConvertOptions<'_>,
+) -> String {
+    if options.prefix_constraint.is_some()
+        || !options.forced_boundaries.is_empty()
+        || !options.dynamic_entries.is_empty()
+        || options.history_boosts.is_some_and(|b| !b.is_empty())
+        || reading.chars().any(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ')
+        })
+    {
+        return surface;
+    }
+    for (start, _) in draft.match_indices(|c: char| c.is_ascii_uppercase()) {
+        if draft[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let code = draft[start..]
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap();
+        let letters = code.bytes().take_while(u8::is_ascii_uppercase).count();
+        if letters < 2
+            || letters == code.len()
+            || !code[letters..].bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let end = start + code.len();
+        if surface.starts_with(&draft[..start])
+            && let Some(token) = surface.get(start..end)
+            && token.eq_ignore_ascii_case(code)
+            && !surface[end..].starts_with(|c: char| c.is_ascii_alphanumeric())
+        {
+            surface[start..end].make_ascii_uppercase();
+        }
+    }
+    align_date_width(surface)
+}
+
+fn align_date_width(surface: String) -> String {
+    if !surface.contains('月') || !surface.contains(|c| ('０'..='９').contains(&c)) {
+        return surface;
+    }
+    // Match contiguous [year]month/day fields. Leave unrelated numbers alone.
+    let digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+    let mut result = String::new();
+    let mut copied = 0;
+    for (month, _) in surface.match_indices('月') {
+        let before = &surface[..month];
+        let after = &surface[month + '月'.len_utf8()..];
+        let prefix = before.trim_end_matches(digit);
+        let suffix = after.trim_start_matches(digit);
+        if prefix == before || suffix == after || !suffix.starts_with('日') {
+            continue;
+        }
+        let start = prefix
+            .strip_suffix('年')
+            .map(|s| s.trim_end_matches(digit).len())
+            .unwrap_or(prefix.len());
+        let end = surface.len() - suffix.len();
+        let date = &surface[start..end];
+        let wide = date
+            .chars()
+            .find(|&c| digit(c))
+            .is_some_and(|c| !c.is_ascii());
+        result.push_str(&surface[copied..start]);
+        result.extend(date.chars().map(|c| match c {
+            '0'..='9' if wide => char::from_u32(c as u32 + 0xfee0).unwrap(),
+            '０'..='９' if !wide => char::from_u32(c as u32 - 0xfee0).unwrap(),
+            _ => c,
+        }));
+        copied = end;
+    }
+    result.push_str(&surface[copied..]);
+    result
+}
+
 fn is_unfaithful_surface(
     lexicon: &dyn Lexicon,
     reading: &str,
@@ -998,6 +1161,164 @@ fn byte_index_after_chars(text: &str, chars: usize) -> usize {
 mod tests {
     use super::*;
     use kotoha_core::{DynamicEntry, HistoryBoosts, MemoryLexicon};
+
+    #[test]
+    fn isolates_only_the_disputed_clause_after_literal_punctuation() {
+        let options = ConvertOptions::default();
+        let input = PromptInput::new("では、ぎいんのふたいほとっけん", "");
+        assert_eq!(
+            disputed_clause(
+                input,
+                "では、議員の不逮捕特権",
+                "では、議院の不逮捕特権",
+                &options
+            ),
+            Some(("ぎいんのふたいほとっけん", "議員の不逮捕特権"))
+        );
+        for (app_domain, allowed) in [("generic", true), ("chat", false)] {
+            assert_eq!(
+                disputed_clause(
+                    PromptInput {
+                        app_domain,
+                        ..input
+                    },
+                    "では、議員の不逮捕特権",
+                    "では、議院の不逮捕特権",
+                    &options,
+                )
+                .is_some(),
+                allowed
+            );
+        }
+        let input = PromptInput::new("・ぶんせきしひょうか、かだいをさがす。", "");
+        let draft = "・分析し評価、課題を探す。";
+        assert_eq!(
+            disputed_clause(input, draft, "・分析指標化、課題を探す。", &options),
+            Some(("ぶんせきしひょうか", "分析し評価"))
+        );
+        for surface in [
+            draft,
+            "・分析指標化、課題を捜す。",
+            "分析指標化、課題を探す。",
+        ] {
+            assert_eq!(disputed_clause(input, draft, surface, &options), None);
+        }
+    }
+
+    #[test]
+    fn clause_check_preserves_context_constraints_and_history() {
+        let check = |context: &str, options: &ConvertOptions<'_>| {
+            disputed_clause(
+                PromptInput::new("では、ぎいんのふたいほとっけん", context),
+                "では、議員の不逮捕特権",
+                "では、議院の不逮捕特権",
+                options,
+            )
+            .is_some()
+        };
+        let boosts = HistoryBoosts::from([(("ぎいん".to_owned(), "議院".to_owned()), -500)]);
+        assert!(!check("国会", &ConvertOptions::default()));
+        assert!(!check(
+            "",
+            &ConvertOptions {
+                history_boosts: Some(&boosts),
+                ..Default::default()
+            }
+        ));
+        assert!(!check(
+            "",
+            &ConvertOptions {
+                prefix_constraint: Some("では、議院"),
+                ..Default::default()
+            }
+        ));
+        assert!(!check(
+            "",
+            &ConvertOptions {
+                forced_boundaries: &[3],
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn aligns_generated_date_fields_without_changing_other_numbers() {
+        assert_eq!(
+            restore_generated_spelling(
+                "にがつみっかとしがついつか",
+                "",
+                "２月3日と4月５日".into(),
+                &ConvertOptions::default()
+            ),
+            "２月３日と4月5日"
+        );
+        assert_eq!(
+            restore_generated_spelling(
+                "らいねん",
+                "",
+                "翌年2月３日、４人".into(),
+                &ConvertOptions::default()
+            ),
+            "翌年2月3日、４人"
+        );
+        assert_eq!(
+            restore_generated_spelling(
+                "ことし",
+                "",
+                "２０２５年4月1日、5時".into(),
+                &ConvertOptions::default()
+            ),
+            "２０２５年４月１日、5時"
+        );
+        assert_eq!(
+            restore_generated_spelling(
+                "２がつ3にち",
+                "",
+                "２月3日".into(),
+                &ConvertOptions::default()
+            ),
+            "２月3日"
+        );
+    }
+
+    #[test]
+    fn restores_only_matching_generated_alphanumeric_codes() {
+        let constrained = ConvertOptions {
+            prefix_constraint: Some("Usb"),
+            ..Default::default()
+        };
+        assert_eq!(
+            restore_generated_spelling("ゆーえすびーすりー", "USB3", "Usb3".into(), &constrained),
+            "Usb3"
+        );
+        assert_eq!(
+            restore_generated_spelling(
+                "きかくゆーえすびーすりーをつかおう",
+                "規格USB3を使う",
+                "規格Usb3を使おう".into(),
+                &ConvertOptions::default()
+            ),
+            "規格USB3を使おう"
+        );
+        for (reading, draft, candidate) in [
+            ("Usb3", "USB3", "Usb3"),
+            ("かな", "USB3", "Usb32"),
+            ("かな", "USB3", "Usb3a"),
+            ("かな", "USB3", "Usb4"),
+            ("かな", "iOS3", "Ios3"),
+            ("かな", "別のUSB3", "他のUsb3"),
+        ] {
+            assert_eq!(
+                restore_generated_spelling(
+                    reading,
+                    draft,
+                    candidate.into(),
+                    &ConvertOptions::default()
+                ),
+                candidate
+            );
+        }
+    }
 
     #[test]
     fn alternative_search_prioritizes_near_ties_with_a_strict_branch_limit() {

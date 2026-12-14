@@ -1519,6 +1519,7 @@ fn hyphenated_ascii_tokens_stay_literal() {
         ("rust-lang", "rust-lang"),
         ("kotoha-core", "kotoha-core"),
         ("api-cli", "api-cli"),
+        ("api-git", "api-git"),
         // A trailing chōonpu never turns an ASCII compound into kana.
         ("api-", "api-"),
         ("git-flow-", "git-flow-"),
@@ -1609,5 +1610,61 @@ fn hyphen_and_digraph_changes_keep_the_mixed_detection_regressions() {
         type_ascii(&mut live, &lexicon, input);
         assert_eq!(live.view().reading, expected, "{input}");
         assert_eq!(live.commit().text, expected, "{input}");
+    }
+}
+
+#[test]
+fn japanese_sentences_do_not_switch_to_english_mid_word() {
+    for (raw, expected, start) in [
+        ("kisotekinabubunwo", "きそてきなぶぶんを", "kisoteki"),
+        ("anime", "あにめ", "ani"),
+        ("jibunwo", "じぶんを", "jibu"),
+        ("nikaimedesu", "にかいめです", "nikai"),
+        ("isura-muz/yudaya", "いすらーむ・ゆだや", "isura-muz/"),
+        ("z/z/z/sukoshi", "・・・すこし", "z/"),
+        (
+            "taipuz/o-namentoz/banana",
+            "たいぷ・おーなめんと・ばなな",
+            "taipuz/",
+        ),
+        ("oshareganigate", "おしゃれがにがて", "osha"),
+        (
+            "bungakushouwotorimashita",
+            "ぶんがくしょうをとりました",
+            "bunga",
+        ),
+        ("ime-jiwokaeru", "いめーじをかえる", "ime-ji"),
+        (
+            "ongakuz/eigawotanoshimu",
+            "おんがく・えいがをたのしむ",
+            "ongakuz/",
+        ),
+    ] {
+        for end in start.len()..=raw.len() {
+            let prefix = &raw[..end];
+            assert!(spans_of(prefix).is_empty(), "{prefix}");
+        }
+        assert_eq!(romaji_to_hiragana(raw), expected, "{raw}");
+        assert_mixed_typing(raw, expected, None);
+    }
+    for (raw, expected) in [
+        ("sagasundazz/z/z/!", "さがすんだっ・・・！"),
+        ("[eiga]z/[anime]?", "「えいが」・「あにめ」？"),
+        (
+            "ime-jifi-rudo]wosentakusuru.",
+            "いめーじふぃーるど」をせんたくする。",
+        ),
+    ] {
+        assert!(spans_of(raw).is_empty(), "{raw}");
+        assert_eq!(romaji_to_hiragana(raw), expected, "{raw}");
+    }
+    for path in [
+        "https://example.org/ongakuz/eiga",
+        "./ongakuz/eiga",
+        "ongakuz/eiga.txt",
+        "ongakuz/eiga/data",
+        "https://example.org/z/z/eiga",
+    ] {
+        assert_eq!(romaji_to_hiragana(path), path);
     }
 }

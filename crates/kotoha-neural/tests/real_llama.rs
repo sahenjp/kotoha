@@ -343,6 +343,18 @@ fn real_llama_lcp_suffix_scoring_preserves_relative_differences() {
             "no-EOS prefix plus EOS-inclusive suffix must reconstruct full score {label}: full={full} reconstructed={reconstructed}"
         );
     }
+
+    // Exercise batch stabilization with LatticeRescorer's warm KV cache.
+    for (full, candidate) in [(full_a, &cand_a), (full_b, &cand_b)] {
+        let cached = shared_logprob
+            + engine
+                .score_candidate(&extended_prompt, &candidate[shared.len()..])
+                .expect("score suffix with warm cache");
+        assert!(
+            (cached - full).abs() < 2e-4,
+            "cached LCP score: full={full} cached={cached}"
+        );
+    }
 }
 
 #[test]

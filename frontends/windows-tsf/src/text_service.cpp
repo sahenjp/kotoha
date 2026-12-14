@@ -1439,9 +1439,14 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
     // Live suggestions start at the first or last entry. With no suggestions,
     // convert first so reverse navigation can wrap from the first candidate.
     auto cycleCandidate = [&](bool reverse) {
-        FfiString json(reverse ? kotoha_session_prev_candidate(session)
-                               : kotoha_session_tab_complete(session),
-                       &kotoha_string_free);
+        FfiString json(nullptr, &kotoha_string_free);
+        if (reverse) {
+            json.reset(kotoha_session_prev_candidate(session));
+        } else if (selecting) {
+            json.reset(kotoha_session_next_candidate(session));
+        } else if (hasSessionCandidates_) {
+            json.reset(kotoha_session_select_candidate(session, 0));
+        }
         if (!json && !selecting && !hasSessionCandidates_) {
             json.reset(kotoha_session_convert_fast(session));
             if (reverse && json) {
@@ -1600,6 +1605,18 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
         const bool updated =
             finish(FfiString(kotoha_session_convert_fast(session), &kotoha_string_free));
         if (updated && !selecting && mode_ == "Selecting") {
+            dispatchNeural();
+        }
+        return updated;
+    }
+
+    if (composing && !selecting && !blocked && wParam == VK_TAB && !shift) {
+        FfiString prediction(kotoha_session_tab_complete(session), &kotoha_string_free);
+        if (!prediction) {
+            return false;
+        }
+        const bool updated = finish(std::move(prediction));
+        if (updated && mode_ == "Selecting") {
             dispatchNeural();
         }
         return updated;

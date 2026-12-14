@@ -435,7 +435,7 @@ impl EnglishDetector {
             ch.is_ascii_graphic() && !matches!(ch, ',' | '<' | '>' | '"')
         }) {
             // Avoid treating a partial name as a path with a Japanese suffix.
-            if is_romaji_name(token.trim_end_matches(['.', ';', '!'])) {
+            if is_romaji_name(token.trim_end_matches(['.', ';', '!', '?'])) {
                 continue;
             }
             // A hyphen never separates romaji from romaji: `ime-ji` is いめーじ
@@ -511,6 +511,16 @@ impl EnglishDetector {
                 Head::Span(skip, len) if cursor == 0 || skip != 0 => Some((skip, len)),
                 // The rest of the word is Japanese romaji, e.g. `korehaAnata`.
                 Head::Stop => break,
+                // Once the head is Japanese, don't reinterpret syllables inside
+                // a kana word as tech names. Keep scanning after ASCII heads
+                // so a particle can still connect two English words.
+                Head::Japanese
+                    if cursor == 0
+                        && !word.bytes().any(|b| b.is_ascii_uppercase())
+                        && is_kana_reading(word, true) =>
+                {
+                    break;
+                }
                 _ => japanese_then_english(rest, cursor == 0),
             };
             let Some((skip, len)) = split else {
@@ -560,13 +570,19 @@ fn hyphenated_word(token: &str) -> Option<bool> {
     let mut parts = 0;
     let mut tail = "";
     let mut romaji = true;
-    for part in trimmed.split('-') {
+    let mut segments = trimmed.split('-').peekable();
+    while let Some(part) = segments.next() {
         if part.is_empty() {
             return None;
         }
         parts += 1;
         tail = part;
-        romaji &= is_kana_reading(part);
+        // Once the last part has produced kana, a pending consonant must
+        // not turn the whole word back into ASCII (ime-ji -> ime-jiw).
+        romaji &= is_kana_reading(
+            part,
+            parts > 1 && segments.peek().is_none() && !TECH_WORDS.contains(&part),
+        );
     }
     if parts < 2 {
         return None;
@@ -575,12 +591,12 @@ fn hyphenated_word(token: &str) -> Option<bool> {
     if romaji {
         return Some(!english_tail);
     }
-    (!is_kana_reading(tail) || english_tail).then_some(false)
+    (!is_kana_reading(tail, false) || english_tail).then_some(false)
 }
 
 /// Tests that `text` turns into kana on its own, leaving no literal ASCII, so
 /// `ime` and `ru` read as Japanese while `git` (`ぎt`) and `flow` do not.
-fn is_kana_reading(text: &str) -> bool {
+fn is_kana_reading(text: &str, allow_pending: bool) -> bool {
     if text.is_empty()
         || !text
             .bytes()
@@ -588,11 +604,16 @@ fn is_kana_reading(text: &str) -> bool {
     {
         return false;
     }
+    composes_without_literals(text, allow_pending)
+}
+
+fn composes_without_literals(text: &str, allow_pending: bool) -> bool {
     let mut literal = false;
-    romanize_with_options(text, true, RomajiOptions::default(), |_, kana| {
-        literal |= kana.is_ascii();
-    });
-    !literal
+    let pending =
+        romanize_with_options(text, !allow_pending, RomajiOptions::default(), |_, kana| {
+            literal |= kana.is_ascii();
+        });
+    !literal && pending.len() < text.len()
 }
 
 fn mixed_word_prefix_len(word: &str, require_complete_follower: bool) -> Option<usize> {
@@ -1050,6 +1071,12 @@ fn unambiguous_consonant_boundary(prefix: &str, suffix: &str) -> bool {
 }
 
 fn mixed_address_prefix_len(address: &str) -> Option<usize> {
+    // A complete path component such as /eiga is not /ei + the particle ga.
+    if let Some((_, name)) = address.rsplit_once('/')
+        && complete_romaji_segment(name)
+    {
+        return None;
+    }
     (1..address.len()).rev().find(|&cut| {
         let (prefix, suffix) = address.split_at(cut);
         is_address_or_path(prefix)
@@ -1147,6 +1174,20 @@ fn complete_romaji_segment(segment: &str) -> bool {
 }
 
 fn is_romaji_name(token: &str) -> bool {
+    // Validate the whole reading so doubled consonants, long vowels and
+    // quotes can cross a z/ shortcut. Reject ordinary slashes and extensions
+    // before composing, since the composer also accepts path punctuation.
+    if token.contains("z/") || (token.contains('-') && token.contains(['[', ']'])) {
+        if token.split("z/").any(|part| {
+            TECH_WORDS.contains(&part)
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || matches!(b, b'-' | b'[' | b']' | b'\''))
+        }) {
+            return false;
+        }
+        return composes_without_literals(token, true);
+    }
     token.contains('/') && token.split('/').all(complete_romaji_segment)
 }
 
