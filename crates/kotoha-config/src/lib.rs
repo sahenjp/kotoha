@@ -258,11 +258,11 @@ impl Default for KotohaConfig {
             auto_commit_on_candidate_pick: true,
             auto_commit_on_sentence_end: true,
             auto_commit_on_focus_out: true,
-            enable_predictions: true,
-            enable_embedding_prediction: true,
-            enable_tab_completion: true,
+            enable_predictions: false,
+            enable_embedding_prediction: false,
+            enable_tab_completion: false,
             enable_typo_correction: true,
-            enable_datetime_candidates: true,
+            enable_datetime_candidates: false,
             enable_kototok_segmentation: true,
             max_candidates: 9,
             enable_neural: true,
@@ -276,7 +276,7 @@ impl Default for KotohaConfig {
             enable_seiyuu_aliases: false,
             enable_slang_conversions: false,
             enable_otaku_correction: false,
-            enable_convenience_conversions: true,
+            enable_convenience_conversions: false,
             enable_ai_model_aliases: false,
             auto_fetch_ai_models: false,
             enable_history: true,
@@ -1467,18 +1467,17 @@ mod tests {
     #[test]
     fn new_dictionary_and_prediction_settings_roundtrip() {
         let mut config = KotohaConfig::from_json("{}").unwrap();
-        for key in [
-            "enable_embedding_prediction",
-            "enable_tab_completion",
-            "enable_typo_correction",
-            "enable_auto_learning",
-            "enable_convenience_conversions",
-        ] {
+        for key in ["enable_typo_correction", "enable_auto_learning"] {
             assert_eq!(config.get_field(key).as_deref(), Some("true"));
             config.set_field(key, "false").unwrap();
             assert_eq!(config.get_field(key).as_deref(), Some("false"));
         }
         for key in [
+            "enable_predictions",
+            "enable_embedding_prediction",
+            "enable_tab_completion",
+            "enable_datetime_candidates",
+            "enable_convenience_conversions",
             "enable_seiyuu_aliases",
             "enable_slang_conversions",
             "enable_otaku_correction",

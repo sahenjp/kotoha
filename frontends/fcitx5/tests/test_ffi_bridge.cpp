@@ -145,6 +145,35 @@ int main(int argc, char **argv) {
            view.candidates.empty() && view.segments.empty() && view.pendingRomaji.empty()) ||
           fail("reset retained conversion state");
 
+    // Quiet defaults: dictionary alternatives remain visible, but sentence
+    // fragments and Tab continuation stay out of the popup unless opted in.
+    view = typeAscii(session, "yoroshi");
+    ok &= std::find(view.candidates.begin(), view.candidates.end(),
+                    "よろしくお願いします") == view.candidates.end() ||
+          fail("default popup contains an intrusive sentence completion");
+    ok &= view.tabCompletion.empty() || fail("default popup contains a Tab continuation");
+    {
+        FfiString inert(kotoha_session_tab_complete(session), &kotoha_string_free);
+        ok &= !inert || fail("default Tab completion was not inert");
+    }
+    view = viewFrom(kotoha_session_reset(session));
+
+    // Explicit opt-in keeps the legacy completion behavior available.
+    {
+        std::ofstream out(configFile);
+        out << R"({
+            "auto_fetch_ai_models": false,
+            "model_path": "test_ffi_bridge.config.json/missing.gguf",
+            "enable_predictions": true,
+            "enable_embedding_prediction": true,
+            "enable_tab_completion": true,
+            "enable_datetime_candidates": true,
+            "enable_convenience_conversions": true
+        })";
+    }
+    view = viewFrom(kotoha_session_reload_config(session));
+    ok &= view.valid || fail("explicit interaction opt-in did not reload");
+
     // Mozc live prediction: picking a sentence completion adopts the complete
     // surface rather than the typed prefix.
     view = typeAscii(session, "yoroshi");
@@ -231,8 +260,17 @@ int main(int argc, char **argv) {
     ok &= view.mode == "Selecting" && view.displayText == "おはようございます" &&
               view.tabCompletion.empty() || fail("Tab did not adopt the hint");
     view = viewFrom(kotoha_session_escape(liveSession));
-    ok &= view.mode == "LiveComposing" && view.reading == "おはよう" ||
-          fail("Escape lost the typed prefix");
+    ok &= view.mode == "LiveComposing" && view.reading == "おはよう" &&
+              view.displayText == "おはよう" ||
+          fail("Escape did not restore the typed reading");
+    {
+        FfiString rejected(kotoha_session_tab_complete(liveSession), &kotoha_string_free);
+        ok &= !rejected || fail("Escape re-offered the rejected completion");
+    }
+    view = viewFrom(kotoha_session_backspace(liveSession));
+    view = typeAscii(liveSession, "u");
+    ok &= view.tabCompletion == "おはようございます" ||
+          fail("editing did not restore the explicit Tab hint");
     view = viewFrom(kotoha_session_tab_complete(liveSession));
     ok &= commitText(kotoha_session_commit(liveSession)) == "おはようございます" ||
           fail("Tab completion did not commit");
@@ -240,7 +278,7 @@ int main(int argc, char **argv) {
     const auto livePrediction = std::find(view.candidates.begin(), view.candidates.end(),
                                           "よろしくお願いします");
     ok &= livePrediction != view.candidates.end() ||
-          fail("default live predictive sentence completion is missing");
+          fail("opt-in live predictive sentence completion is missing");
     if (livePrediction != view.candidates.end()) {
         const size_t predictionIndex =
             static_cast<size_t>(livePrediction - view.candidates.begin());

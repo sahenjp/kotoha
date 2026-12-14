@@ -93,6 +93,9 @@ const PREVIOUS_COMMITTED_CONTEXT_CHARS: usize = 48;
 /// Live suggestion slots kept for the exact surface, the raw ASCII, and its
 /// acronym spelling before any appended spelling may take one.
 const RESERVED_LEADING_CANDIDATES: usize = 3;
+/// Debounce before a short literal reading is promoted to its contextual
+/// conversion. The value follows Mozkey's default and keeps particles stable.
+const LIVE_CONVERSION_DELAY: Duration = Duration::from_millis(228);
 /// Minimum spacing between opt-in clipboard reads; the addon calls
 /// `set_context` on every key event and clipboard helpers must not run per keystroke.
 const CLIPBOARD_INGEST_INTERVAL: Duration = Duration::from_secs(2);
@@ -148,6 +151,9 @@ pub struct KotohaSession {
     next_request_id: u64,
     /// (Request ID, live revision at dispatch).
     pending_request: Option<(u64, u64)>,
+    /// Last text-altering live input used by the debounced conversion pass.
+    live_input_started: Option<(u64, Instant)>,
+    live_conversion_delay: Duration,
 }
 
 /// The request a frontend hands to `kotoha_engine_infer_neural()`. It carries
@@ -335,6 +341,8 @@ impl KotohaSession {
             last_snapshot: None,
             next_request_id: 1,
             pending_request: None,
+            live_input_started: None,
+            live_conversion_delay: LIVE_CONVERSION_DELAY,
         }
     }
 
@@ -439,13 +447,14 @@ impl KotohaSession {
         self.selected_prediction_reading = None;
         self.pending_request = None;
         self.selected_context_prediction = None;
+        self.live_input_started = None;
     }
 
     /// Escape from selection returns to the live preedit instead of discarding
     /// what the user typed. kotoha-core keeps the input runs private, so the
     /// raw keystrokes are replayed into a fresh session, which re-derives the
     /// live segments without an active selection.
-    fn revert_selection(&mut self) {
+    fn revert_selection(&mut self, restore_reading: bool) {
         let options = self.live.options();
         let raw = std::mem::take(&mut self.live).view().raw_ascii;
         if raw.is_empty() {
@@ -477,6 +486,69 @@ impl KotohaSession {
         self.selected_context_prediction = None;
         self.pending_request = None;
         self.whole_candidates = self.compute_whole_candidates(&self.live.view().reading);
+        if restore_reading {
+            let view = self.live.view();
+            if !view.reading.is_empty() {
+                self.script_override = Some(ScriptOverride {
+                    revision: view.revision,
+                    kind: 0,
+                    scope: ScriptScope::Whole,
+                });
+            }
+        }
+    }
+
+    fn note_live_input(&mut self) {
+        let view = self.live.view();
+        self.live_input_started =
+            (view.mode == SessionMode::LiveComposing).then_some((view.revision, Instant::now()));
+    }
+
+    /// Promote a short literal reading to the lattice's contextual conversion
+    /// only after input has been quiet for the debounce interval. The lattice
+    /// result is a presentation of this exact reading, not a prediction, and
+    /// it never includes text from the invisible context.
+    fn maybe_apply_delayed_live_conversion(&mut self) {
+        let Some((edited_revision, started)) = self.live_input_started else {
+            return;
+        };
+        if started.elapsed() < self.live_conversion_delay {
+            return;
+        }
+        let view = self.live.view();
+        if view.revision != edited_revision
+            || view.mode != SessionMode::LiveComposing
+            || self.composition_style != CompositionStyle::Live
+            || self.is_passthrough_focus()
+            || !view.pending_romaji.is_empty()
+            || self
+                .script_override
+                .is_some_and(|script| script.revision == view.revision)
+            || self.active_presentation(view.revision).is_some()
+        {
+            return;
+        }
+        let kana_chars = view.reading.chars().count();
+        if !(2..=3).contains(&kana_chars) || !is_hiragana_reading(&view.reading) {
+            return;
+        }
+        let visible = active_display_text(&view);
+        let Some(surface) = self
+            .cached_neural_surface(&view.reading)
+            .or_else(|| self.whole_candidates.first().cloned())
+        else {
+            return;
+        };
+        if surface == visible || surface == view.reading {
+            return;
+        }
+        self.neural_presentation = Some(NeuralPresentation {
+            revision: view.revision,
+            neural_surface: surface.clone(),
+            surface,
+            selected: 0,
+            live_suggestions: None,
+        });
     }
 
     fn drop_pending_romaji(&mut self) {
@@ -1027,7 +1099,9 @@ impl KotohaSession {
         }
         let reading = view.reading.clone();
         let short_literal = short_live_kana_reading(&view.reading);
-        let exact = if self.selected_prediction_reading.is_some() || short_literal {
+        let exact = if let Some(presentation) = self.active_presentation(view.revision) {
+            presentation.surface.clone()
+        } else if self.selected_prediction_reading.is_some() || short_literal {
             active_display_text(view)
         } else {
             self.cached_neural_surface(&reading)
@@ -1223,13 +1297,13 @@ impl KotohaSession {
         }
     }
 
-    fn decorated_view(&self) -> SessionView {
+    fn decorated_view(&mut self) -> SessionView {
         self.candidate_view().0
     }
 
     // Carries the readings for live suggestions and for context predictions
     // appended to the focused segment's candidates during selection.
-    fn candidate_view(&self) -> (SessionView, Vec<(String, String)>) {
+    fn candidate_view(&mut self) -> (SessionView, Vec<(String, String)>) {
         let mut view = self.live.view();
         let mut trusted = Vec::new();
         let mut predictions = self.build_live_suggestions(&view, &mut trusted);
@@ -2189,10 +2263,11 @@ struct RuntimePrefsPayload {
     max_candidates: usize,
 }
 
-fn view_json(session: &KotohaSession, passthrough: bool) -> serde_json::Result<String> {
+fn view_json(session: &mut KotohaSession, passthrough: bool) -> serde_json::Result<String> {
     let view = if passthrough {
         LiveSession::new().view()
     } else {
+        session.maybe_apply_delayed_live_conversion();
         session.decorated_view()
     };
     let config = &session.config;
@@ -2462,6 +2537,7 @@ pub unsafe extern "C" fn kotoha_session_key_ascii(
                 session.apply_edit(&reading, |live, lexicon| {
                     live.push_ascii(character, lexicon);
                 });
+                session.note_live_input();
             }
         })
     })
@@ -2477,6 +2553,7 @@ pub unsafe extern "C" fn kotoha_session_backspace(session: *mut KotohaSession) -
             session.apply_edit(&reading, |live, lexicon| {
                 live.backspace(lexicon);
             });
+            session.note_live_input();
         })
     })
 }
@@ -2536,6 +2613,7 @@ pub unsafe extern "C" fn kotoha_session_delete(session: *mut KotohaSession) -> *
             apply_cursor_edit(session, |live, lexicon| {
                 live.delete_forward(lexicon);
             });
+            session.note_live_input();
         })
     })
 }
@@ -2658,7 +2736,7 @@ fn convert_session(session: &mut KotohaSession, neural: bool) {
     if live.mode == SessionMode::LiveComposing
         && session.active_presentation(live.revision).is_some()
     {
-        session.revert_selection();
+        session.revert_selection(false);
     }
     let entering_selection = session.live.view().mode != SessionMode::Selecting;
     let reading = session.predicted_reading("");
@@ -2694,9 +2772,25 @@ pub unsafe extern "C" fn kotoha_session_convert_fast(session: *mut KotohaSession
 pub unsafe extern "C" fn kotoha_session_escape(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            if session.live.view().mode == SessionMode::Selecting {
+            let live = session.live.view();
+            if live.mode == SessionMode::Selecting {
                 session.cached_neural = None;
-                session.revert_selection();
+                session.revert_selection(true);
+            } else if live.mode == SessionMode::LiveComposing
+                && session.active_presentation(live.revision).is_some()
+            {
+                // A live conversion is only a preview until Space. Escape reveals
+                // the typed reading rather than deleting the composition.
+                session.neural_presentation = None;
+                session.live_input_started = None;
+                session.pending_request = None;
+                if !live.reading.is_empty() {
+                    session.script_override = Some(ScriptOverride {
+                        revision: live.revision,
+                        kind: 0,
+                        scope: ScriptScope::Whole,
+                    });
+                }
             } else {
                 session.reset_live();
             }
@@ -2937,14 +3031,31 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
         if view.mode == SessionMode::Direct || !valid_neural_reading(&view.reading) {
             return ptr::null_mut();
         }
+        let short_live_composing =
+            view.mode == SessionMode::LiveComposing && short_live_kana_reading(&view.reading);
         if view.mode == SessionMode::LiveComposing
-            && (short_live_kana_reading(&view.reading)
-                || view.reading.chars().count() < 2
-                || !view.pending_romaji.is_empty())
+            && (view.reading.chars().count() < 2 || !view.pending_romaji.is_empty())
         {
             return ptr::null_mut();
         }
-        if session.cached_neural_surface(&view.reading).is_some() {
+        if short_live_composing {
+            let quiet = session
+                .live_input_started
+                .is_some_and(|(revision, started)| {
+                    revision == view.revision && started.elapsed() >= session.live_conversion_delay
+                });
+            if !quiet
+                || !is_hiragana_reading(&view.reading)
+                || session.composition_style != CompositionStyle::Live
+            {
+                return ptr::null_mut();
+            }
+        }
+        if session
+            .script_override
+            .is_some_and(|script| script.revision == view.revision)
+            || session.cached_neural_surface(&view.reading).is_some()
+        {
             return ptr::null_mut();
         }
         let snapshot = session
@@ -2952,6 +3063,9 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
             .as_deref()
             .filter(|_| !session.is_sensitive());
         let context = snapshot.map_or("", |snapshot| session.effective_left_context(snapshot));
+        if short_live_composing && context.trim().is_empty() {
+            return ptr::null_mut();
+        }
         if should_bypass_neural(&view.reading, context, session.lattice_draft(&view)) {
             return ptr::null_mut();
         }
@@ -3206,6 +3320,18 @@ mod tests {
         }
     }
 
+    /// Opt in to legacy interruptive UI features for tests that specifically
+    /// exercise them. Production defaults keep them off.
+    unsafe fn enable_interruptive_features(session: *mut KotohaSession) {
+        let mut config = unsafe { &*session }.config.clone();
+        config.enable_predictions = true;
+        config.enable_embedding_prediction = true;
+        config.enable_tab_completion = true;
+        config.enable_datetime_candidates = true;
+        config.enable_convenience_conversions = true;
+        unsafe { &mut *session }.apply_runtime_config(config);
+    }
+
     unsafe fn take_json(ptr: *mut c_char) -> Value {
         assert!(!ptr.is_null());
         let string = unsafe { CString::from_raw(ptr) };
@@ -3243,7 +3369,7 @@ mod tests {
 
     /// The current view without going through an operation that edits it.
     fn current_view(session: *mut KotohaSession) -> Value {
-        let session = unsafe { &*session };
+        let session = unsafe { &mut *session };
         serde_json::from_str(&view_json(session, false).expect("view json")).expect("view value")
     }
 
@@ -3755,6 +3881,7 @@ mod tests {
         let path = fixture_path();
         let engine = engine_for(&path, None);
         let session = session_for(engine);
+        unsafe { enable_interruptive_features(session) };
         let typed = unsafe { type_text(session, "kyou") };
         assert_eq!(typed["candidates"][0], "きょう");
         assert_eq!(typed["candidates"][1], "今日");
@@ -4009,6 +4136,209 @@ mod tests {
             assert_eq!(commit["reading"], "きた", "{style:?}");
             unsafe { kotoha_session_free(session) };
             unsafe { kotoha_engine_free(engine) };
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn quiet_defaults_do_not_offer_intrusive_predictions_or_replacements() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        unsafe {
+            let predictive = type_text(session, "yoroshi");
+            assert!(predictive["tab_completion"].is_null(), "{predictive}");
+            assert!(
+                candidate_position(&predictive, "よろしくお願いします").is_none(),
+                "{predictive}"
+            );
+            assert!(kotoha_session_tab_complete(session).is_null());
+            take_json(kotoha_session_reset(session));
+
+            let today = type_text(session, "kyou");
+            assert!(today["tab_completion"].is_null(), "{today}");
+            for candidate in today["candidates"].as_array().unwrap() {
+                let candidate = candidate.as_str().unwrap();
+                assert!(!candidate.contains('/'), "date replacement: {candidate}");
+                assert!(!candidate.ends_with('年'), "date replacement: {candidate}");
+            }
+            assert!(kotoha_session_tab_complete(session).is_null());
+            take_json(kotoha_session_reset(session));
+
+            let now = type_text(session, "nau");
+            assert!(
+                now["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|candidate| !candidate.as_str().unwrap().starts_with("なう(")),
+                "{now}"
+            );
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn interaction_defaults_are_off_when_absent_and_explicitly_configurable() {
+        let absent = KotohaConfig::from_json("{}").unwrap();
+        assert!(!absent.enable_predictions);
+        assert!(!absent.enable_embedding_prediction);
+        assert!(!absent.enable_tab_completion);
+        assert!(!absent.enable_datetime_candidates);
+        assert!(!absent.enable_convenience_conversions);
+
+        let explicit = KotohaConfig::from_json(
+            r#"{
+                "enable_predictions": true,
+                "enable_embedding_prediction": true,
+                "enable_tab_completion": true,
+                "enable_datetime_candidates": true,
+                "enable_convenience_conversions": true
+            }"#,
+        )
+        .unwrap();
+        assert!(explicit.enable_predictions);
+        assert!(explicit.enable_embedding_prediction);
+        assert!(explicit.enable_tab_completion);
+        assert!(explicit.enable_datetime_candidates);
+        assert!(explicit.enable_convenience_conversions);
+    }
+
+    #[test]
+    fn delayed_live_conversion_is_visible_before_it_can_commit() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        unsafe {
+            (*session).live_conversion_delay = Duration::from_millis(10);
+
+            // Enter before any repaint commits exactly the visible reading.
+            let immediate = type_text(session, "kau");
+            assert_eq!(immediate["display_text"], "かう");
+            assert_eq!(take_json(kotoha_session_commit(session))["text"], "かう");
+
+            // Even after the debounce has elapsed, Enter alone does not commit
+            // a conversion the frontend has not yet painted.
+            type_text(session, "kau");
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(take_json(kotoha_session_commit(session))["text"], "かう");
+
+            // The timer-driven repaint promotes the exact contextual conversion
+            // and keeps dictionary alternatives available for Space.
+            type_text(session, "kau");
+            std::thread::sleep(Duration::from_millis(25));
+            let settled = take_json(kotoha_session_reload_config(session));
+            assert_eq!(settled["display_text"], "買う", "{settled}");
+            assert_eq!(settled["candidates"][0], "買う", "{settled}");
+            assert!(candidate_position(&settled, "かう").is_some(), "{settled}");
+            assert_eq!(take_json(kotoha_session_commit(session))["text"], "買う");
+
+            // Escape peels the preview back to the typed reading instead of
+            // deleting the composition.
+            type_text(session, "kau");
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(
+                take_json(kotoha_session_reload_config(session))["display_text"],
+                "買う"
+            );
+            let restored = take_json(kotoha_session_escape(session));
+            assert_eq!(restored["display_text"], "かう", "{restored}");
+            assert_eq!(restored["reading"], "かう");
+            assert_eq!(take_json(kotoha_session_commit(session))["text"], "かう");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn settled_short_live_conversion_dispatches_neural_only_with_context() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            (*session).live_conversion_delay = Duration::from_millis(10);
+
+            type_text(session, "kau");
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(
+                take_json(kotoha_session_reload_config(session))["display_text"],
+                "買う"
+            );
+            assert!(
+                kotoha_session_prepare_neural(session).is_null(),
+                "a context-free short word keeps the exact lattice conversion"
+            );
+            take_json(kotoha_session_reset(session));
+
+            set_left_context(session, "手紙を");
+            type_text(session, "kau");
+            assert!(
+                kotoha_session_prepare_neural(session).is_null(),
+                "the debounce has not elapsed yet"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(
+                take_json(kotoha_session_reload_config(session))["display_text"],
+                "買う"
+            );
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            assert_eq!(request["reading"], "かう");
+            assert_eq!(request["context"], "手紙を");
+            let id = request["revision"].as_u64().unwrap();
+            let surface = CString::new("飼う").unwrap();
+            let applied = take_json(kotoha_session_apply_neural(session, id, surface.as_ptr()));
+            assert_eq!(applied["display_text"], "飼う", "{applied}");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn mozc_style_short_reading_never_dispatches_live_neural_after_the_debounce() {
+        let path = fixture_path();
+        let engine = engine_for_style(&path, None, CompositionStyle::Mozc);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            (*session).live_conversion_delay = Duration::from_millis(10);
+            set_left_context(session, "絵を");
+            let typed = type_text(session, "kau");
+            assert_eq!(typed["display_text"], "かう");
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(
+                take_json(kotoha_session_reload_config(session))["display_text"],
+                "かう"
+            );
+            assert!(kotoha_session_prepare_neural(session).is_null());
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn explicit_script_conversion_blocks_late_live_neural_replacement() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            (*session).live_conversion_delay = Duration::from_millis(10);
+            set_left_context(session, "絵を");
+            type_text(session, "kau");
+            let scripted = take_json(kotoha_session_convert_script(session, 1));
+            assert_eq!(scripted["display_text"], "カウ", "{scripted}");
+            std::thread::sleep(Duration::from_millis(25));
+            assert_eq!(
+                take_json(kotoha_session_reload_config(session))["display_text"],
+                "カウ"
+            );
+            assert!(kotoha_session_prepare_neural(session).is_null());
+            assert_eq!(take_json(kotoha_session_commit(session))["text"], "カウ");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
         }
         let _ = fs::remove_file(path);
     }
@@ -4269,6 +4599,7 @@ mod tests {
         let history = temp_path("prediction", "db");
         let engine = engine_for_style(&dict, Some(history.clone()), CompositionStyle::Mozc);
         let session = session_for(engine);
+        unsafe { enable_interruptive_features(session) };
 
         let live = unsafe { type_text(session, "yoroshi") };
         assert_eq!(live["mode"], "LiveComposing");
@@ -4323,6 +4654,7 @@ mod tests {
         let history = temp_path("live-prediction", "db");
         let engine = engine_for_style(&dict, Some(history.clone()), CompositionStyle::Live);
         let session = session_for(engine);
+        unsafe { enable_interruptive_features(session) };
 
         let live = unsafe { type_text(session, "yoroshi") };
         assert_eq!(live["mode"], "LiveComposing");
@@ -4435,6 +4767,7 @@ mod tests {
         let path = fixture_path();
         let engine = engine_for_style(&path, None, CompositionStyle::Live);
         let session = session_for(engine);
+        unsafe { enable_interruptive_features(session) };
         let typed = unsafe { type_text(session, "kyouha") };
         assert_eq!(typed["display_text"], "今日は");
 
@@ -5418,7 +5751,7 @@ mod tests {
         let engine = engine_for(&path, None);
         let session = session_for(engine);
         let assert_legacy_view = |passthrough| {
-            let session = unsafe { &*session };
+            let session = unsafe { &mut *session };
             let view = if passthrough {
                 LiveSession::new().view()
             } else {
@@ -5731,6 +6064,29 @@ mod tests {
     }
 
     #[test]
+    fn valid_manual_candidate_choice_discards_the_pending_neural_result() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            type_text(session, "kyou");
+            take_json(kotoha_session_convert_fast(session));
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            let id = request["revision"].as_u64().unwrap();
+            let selected = take_json(kotoha_session_select_candidate(session, 1));
+            assert_eq!(preedit_text(&selected), "京");
+            let stale = CString::new("鏡").unwrap();
+            assert!(kotoha_session_apply_neural(session, id, stale.as_ptr()).is_null());
+            assert_eq!(current_view(session)["display_text"], "京");
+            assert!(kotoha_session_prepare_neural(session).is_null());
+            assert_eq!(take_json(kotoha_session_commit(session))["text"], "京");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn space_cycles_neural_presentation_exactly_like_down() {
         let path = fixture_path();
         let engine = engine_for(&path, None);
@@ -5784,6 +6140,7 @@ mod tests {
                 .is_empty()
         );
         unsafe { take_json(kotoha_session_reset(session)) };
+        unsafe { enable_interruptive_features(session) };
 
         let predictive = unsafe { type_text(session, "yoroshi") };
         assert_eq!(predictive["mode"], "LiveComposing");
@@ -5819,6 +6176,7 @@ mod tests {
             let engine = engine_for_style(&path, None, style);
             let session = session_for(engine);
             unsafe {
+                enable_interruptive_features(session);
                 for (keys, expected) in [
                     ("kyouha", "今日はね"),
                     ("toukyou", "東京駅"),
@@ -5861,6 +6219,7 @@ mod tests {
         let engine = engine_for(&path, None);
         let session = session_for(engine);
         unsafe {
+            enable_interruptive_features(session);
             let typed = type_text(session, "henka");
             assert_eq!(typed["tab_completion"], "変換");
             let moved = take_json(kotoha_session_move_cursor(session, -1));
@@ -5889,6 +6248,7 @@ mod tests {
             let engine = engine_for_style(&path, None, style);
             let session = session_for(engine);
             unsafe {
+                enable_interruptive_features(session);
                 let live = type_text(session, "ohayou");
                 assert_eq!(live["tab_completion"], "おはようございます");
                 let selected = take_json(kotoha_session_tab_complete(session));
@@ -5898,7 +6258,11 @@ mod tests {
                 let restored = take_json(kotoha_session_escape(session));
                 assert_eq!(restored["raw_ascii"], "ohayou");
                 assert_eq!(restored["reading"], "おはよう");
-                assert_eq!(restored["tab_completion"], live["tab_completion"]);
+                assert_eq!(restored["display_text"], restored["reading"]);
+                assert!(restored["tab_completion"].is_null());
+                take_json(kotoha_session_backspace(session));
+                let retyped = type_text(session, "u");
+                assert_eq!(retyped["tab_completion"], live["tab_completion"]);
                 take_json(kotoha_session_tab_complete(session));
                 let committed = take_json(kotoha_session_commit(session));
                 assert_eq!(committed["text"], live["tab_completion"]);
@@ -6033,6 +6397,7 @@ mod tests {
         let engine = engine_for(&path, Some(history_path.clone()));
         let session = session_for(engine);
         unsafe {
+            enable_interruptive_features(session);
             let mut config = (*session).config.clone();
             config.enable_predictions = false;
             (*session).apply_runtime_config(config);

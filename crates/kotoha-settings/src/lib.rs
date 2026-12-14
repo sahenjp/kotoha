@@ -851,7 +851,7 @@ mod tests {
 
         let nau = evaluate_sandbox_with_context("nau", &config, None, &mut context);
         assert_eq!(nau.display_text, "なう");
-        assert!(nau.candidates.iter().any(|c| c.starts_with("なう(")));
+        assert!(!nau.candidates.iter().any(|c| c.starts_with("なう(")));
 
         let default_alias = evaluate_sandbox_with_context("doyakonga", &config, None, &mut context);
         assert_ne!(default_alias.display_text, "水瀬いのり");
@@ -860,6 +860,8 @@ mod tests {
         config.enable_seiyuu_aliases = true;
         config.enable_slang_conversions = true;
         config.enable_ai_model_aliases = true;
+        config.enable_convenience_conversions = true;
+        config.enable_datetime_candidates = true;
         context.configure_model_aliases(config.enable_ai_model_aliases, None, false);
 
         let sol = evaluate_sandbox_with_context("sol", &config, None, &mut context);
@@ -877,6 +879,12 @@ mod tests {
 
         let louise = evaluate_sandbox_with_context("ruizukopipe", &config, None, &mut context);
         assert!(louise.display_text.contains("ルイズ"));
+
+        let nau_on = evaluate_sandbox_with_context("nau", &config, None, &mut context);
+        assert!(nau_on.candidates.iter().any(|c| c.starts_with("なう(")));
+
+        let kyou_date = evaluate_sandbox_with_context("kyou", &config, None, &mut context);
+        assert!(kyou_date.candidates.iter().any(|c| c.contains('/')));
 
         let calc = evaluate_sandbox_with_context("=12*34", &config, None, &mut context);
         assert_eq!(calc.display_text, "408");

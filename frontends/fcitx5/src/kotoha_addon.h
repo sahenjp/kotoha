@@ -21,6 +21,7 @@ extern "C" {
 #include "kotoha.h"
 }
 
+#include "live_conversion_scheduler.h"
 #include "neural_completion.h"
 
 namespace fcitx {
@@ -117,6 +118,11 @@ public:
     /// Applies a worker result on the main thread; superseded, consumed, and
     /// stale revisions are ignored.
     void applyNeural(fcitx::InputContext *ic, kotoha::NeuralCompletionPtr completion);
+    /// Repaints a composition after the live-conversion debounce when the
+    /// generation still belongs to the text the user last typed.
+    void fireDelayedLiveConversion(fcitx::InputContext *ic, uint64_t generation);
+    /// Arms the debounce after a UI-visible composition mutation.
+    void scheduleDelayedLiveConversion(fcitx::InputContext *ic, KotohaState *state);
 
 private:
     void clearUI(fcitx::InputContext *ic);
@@ -133,6 +139,7 @@ private:
     fcitx::Instance *instance_ = nullptr;
     std::shared_ptr<kotoha::AddonLifetime> lifetime_;
     std::unique_ptr<kotoha::KotohaEngine> engine_;
+    kotoha::DelayedCallbackScheduler liveConversionScheduler_;
     fcitx::FactoryFor<KotohaState> stateFactory_;
 };
 

@@ -9,8 +9,10 @@
   "auto_commit_on_candidate_pick": true,
   "auto_commit_on_sentence_end": true,
   "auto_commit_on_focus_out": true,
-  "enable_predictions": true,
-  "enable_datetime_candidates": true,
+  "enable_predictions": false,
+  "enable_embedding_prediction": false,
+  "enable_tab_completion": false,
+  "enable_datetime_candidates": false,
   "enable_kototok_segmentation": true,
   "max_candidates": 9,
   "enable_neural": true,
@@ -22,6 +24,7 @@
   "dict_path": null,
   "enable_history": true,
   "history_db_path": null,
+  "enable_convenience_conversions": false,
   "enable_clipboard_rag": false,
   "ui_theme": "light"
 }

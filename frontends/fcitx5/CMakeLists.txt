@@ -60,6 +60,11 @@ if(BUILD_TESTING)
     target_link_libraries(test_neural_completion PRIVATE Threads::Threads)
     add_test(NAME neural_completion COMMAND test_neural_completion)
 
+    add_executable(test_live_conversion_scheduler tests/test_live_conversion_scheduler.cpp)
+    target_include_directories(test_live_conversion_scheduler PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_live_conversion_scheduler PRIVATE Threads::Threads)
+    add_test(NAME live_conversion_scheduler COMMAND test_live_conversion_scheduler)
+
     add_executable(test_neural_worker tests/test_neural_worker.cpp)
     target_include_directories(test_neural_worker PRIVATE "${KOTOHA_FFI_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(test_neural_worker PRIVATE kotoha_ffi Threads::Threads)

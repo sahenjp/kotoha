@@ -76,6 +76,10 @@ public:
     kotoha::NeuralCompletionResolver &neuralResolver() { return neuralResolver_; }
     void invalidateNeuralCompletion() { neuralResolver_.invalidate(); }
 
+    /// Main-thread-only generation for debounced live conversion callbacks.
+    uint64_t armLiveConversion() { return ++liveConversionGeneration_; }
+    uint64_t liveConversionGeneration() const { return liveConversionGeneration_; }
+
     /// The missing-dictionary notice is shown once per focus.
     bool notified() const { return notified_; }
     void markNotified() { notified_ = true; }
@@ -93,12 +97,17 @@ private:
     bool autoCommitOnSentenceEnd_ = true;
     bool autoCommitOnFocusOut_ = true;
     bool shiftSpaceFullwidth_ = true;
+    uint64_t liveConversionGeneration_ = 0;
     kotoha::NeuralCompletionResolver neuralResolver_;
 };
 
 namespace {
 
 constexpr auto kNeuralCommitWait = std::chrono::milliseconds(15);
+// Matches LIVE_CONVERSION_DELAY in kotoha-ffi. The FFI remains authoritative:
+// stale revisions, pending keys, particles, mixed input, and explicit script
+// choices are all rechecked there when this timer fires.
+constexpr auto kLiveConversionDelay = std::chrono::milliseconds(228);
 
 std::string defaultDictionaryPath() {
     FfiString path(kotoha_default_dict_path(), &kotoha_string_free);
@@ -122,6 +131,31 @@ size_t utf8Step(unsigned char lead) {
         return 4;
     }
     return 1;
+}
+
+/// The FFI accepts contextual verification for quiet short readings only when
+/// they are pure hiragana. Mirroring that shape here avoids replacing an
+/// already-running long-composition neural job with a duplicate at the timer.
+bool isShortPureHiragana(const std::string &text) {
+    size_t count = 0;
+    for (size_t byte = 0; byte < text.size(); byte += 3) {
+        if (byte + 2 >= text.size()) {
+            return false;
+        }
+        const auto lead = static_cast<unsigned char>(text[byte]);
+        const auto second = static_cast<unsigned char>(text[byte + 1]);
+        const auto third = static_cast<unsigned char>(text[byte + 2]);
+        if (lead != 0xE3 || (second & 0xC0) != 0x80 || (third & 0xC0) != 0x80) {
+            return false;
+        }
+        const uint32_t codepoint =
+            ((lead & 0x0F) << 12) | ((second & 0x3F) << 6) | (third & 0x3F);
+        if (codepoint < 0x3041 || codepoint > 0x3096) {
+            return false;
+        }
+        ++count;
+    }
+    return count >= 2 && count <= 3;
 }
 
 size_t utf8ByteOffsetForChars(const std::string &text, int charOffset) {
@@ -553,6 +587,9 @@ bool finishView(KotohaAddon *addon, KotohaState *state, fcitx::KeyEvent &keyEven
         return true;
     }
     keyEvent.filterAndAccept();
+    if (view.mode == "LiveComposing") {
+        addon->scheduleDelayedLiveConversion(ic, state);
+    }
     return true;
 }
 
@@ -586,6 +623,7 @@ KotohaAddon::KotohaAddon(fcitx::Instance *instance)
 KotohaAddon::~KotohaAddon() {
     // Invalidate scheduled worker results before the callbacks can outlive us.
     lifetime_->addon.store(nullptr, std::memory_order_release);
+    liveConversionScheduler_.stop();
     engine_->stop();
 }
 
@@ -690,6 +728,59 @@ void KotohaAddon::noteUnusableEngine(fcitx::InputContext *ic) {
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     // Not filtered: the application keeps receiving keys, the IME only explains
     // why it is doing nothing.
+}
+
+void KotohaAddon::scheduleDelayedLiveConversion(fcitx::InputContext *ic, KotohaState *state) {
+    if (!ic || !state || !state->session() || state->mode() != "LiveComposing") {
+        return;
+    }
+    const uint64_t generation = state->armLiveConversion();
+    auto focus = ic->watch();
+    liveConversionScheduler_.schedule(kLiveConversionDelay,
+                                      [this, focus = std::move(focus), generation] {
+        instance_->eventDispatcher().schedule(
+            [lifetime = lifetime_, focus = std::move(focus), generation] {
+                auto *context = focus.get();
+                auto *addon = lifetime->addon.load(std::memory_order_acquire);
+                if (!context || !addon) {
+                    return;
+                }
+                addon->fireDelayedLiveConversion(context, generation);
+            });
+    });
+}
+
+void KotohaAddon::fireDelayedLiveConversion(fcitx::InputContext *ic, uint64_t generation) {
+    if (!ic || !ic->hasFocus() || instance_->inputMethod(ic) != "kotoha" ||
+        ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive)) {
+        return;
+    }
+    auto *state = ic->propertyFor(&stateFactory_);
+    if (!state || !state->session() || state->mode() != "LiveComposing" ||
+        state->liveConversionGeneration() != generation) {
+        return;
+    }
+    FfiString json(kotoha_session_reload_config(state->session()), &kotoha_string_free);
+    if (!json) {
+        return;
+    }
+    const auto view = kotoha::parseSessionView(json.get());
+    if (!view.valid) {
+        return;
+    }
+    state->setMode(view.mode);
+    // Only short exact words can change at this deferred point. Longer live
+    // compositions were already painted and already have their neural job, so
+    // repainting them here would be pure flicker.
+    if (!isShortPureHiragana(view.reading)) {
+        return;
+    }
+    if (state->lastDisplayText() != view.displayText) {
+        updateUI(ic, view);
+    }
+    // Context-aware verification becomes eligible only after this visible
+    // conversion point; immediate typing never dispatches short readings.
+    dispatchNeural(ic);
 }
 
 void KotohaAddon::dispatchNeural(fcitx::InputContext *ic) {
@@ -1189,9 +1280,11 @@ void KotohaAddon::reset(const fcitx::InputMethodEntry &entry, fcitx::InputContex
         return;
     }
     if (auto *state = ic->propertyFor(&stateFactory_); state && state->session()) {
-        refreshRuntimePrefs(state);
-        const bool committed = kotoha_session_is_composing(state->session()) &&
-                               state->autoCommitOnFocusOut() &&
+        const bool composing = kotoha_session_is_composing(state->session());
+        if (!composing) {
+            refreshRuntimePrefs(state);
+        }
+        const bool committed = composing && state->autoCommitOnFocusOut() &&
                                commitSession(ic, state, kotoha::NeuralCommitPolicy::ReadyOnly);
         // A focus-out commit clears the panel but still retains the old field's context.
         state->invalidateNeuralCompletion();

@@ -125,7 +125,7 @@ fn convert_context_uses_configured_dictionaries() {
         String::from_utf8(output.stdout).unwrap()
     };
     for (reading, surface) in [
-        ("=12*34", "408"),
+        ("=12*34", "=12*34"),
         ("どやこんが", "どやこんが"),
         ("じゃくしゃだんせい", "じゃくしゃだんせい"),
         ("おし", "おし"),
@@ -134,7 +134,7 @@ fn convert_context_uses_configured_dictionaries() {
     ] {
         assert_eq!(convert(reading).trim_end(), surface);
     }
-    assert!(convert("なう").starts_with("なう("));
+    assert_eq!(convert("なう").trim_end(), "なう");
 
     fs::write(
         &config,
@@ -144,10 +144,14 @@ fn convert_context_uses_configured_dictionaries() {
             "enable_slang_conversions": true,
             "enable_otaku_correction": true,
             "enable_ai_model_aliases": true,
+            "enable_convenience_conversions": true,
+            "enable_datetime_candidates": true,
         })
         .to_string(),
     )
     .unwrap();
+    assert_eq!(convert("=12*34").trim_end(), "408");
+    assert!(convert("なう").starts_with("なう("));
     for (reading, surface) in [
         ("どやこんが", "水瀬いのり"),
         ("じゃくしゃだんせい", "弱者男性"),
