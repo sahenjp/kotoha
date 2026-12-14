@@ -2,7 +2,8 @@
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'kotoha'),
     [string]$ModelPath,
-    [switch]$NoModel
+    [switch]$NoModel,
+    [switch]$Lite
 )
 
 Set-StrictMode -Version Latest
@@ -51,7 +52,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'mozc.kdict') -PathType 
     Get-ReleaseFile 'mozc.kdict'
 }
 if (-not $NoModel -and -not $ModelPath -and @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.gguf' -File).Count -eq 0) {
-    Get-ReleaseFile 'kotoha-ultra-310m-v1-s3-Q8_0.gguf'
+    if ($Lite) { Get-ReleaseFile 'kotoha-lite.gguf' }
+    else { Get-ReleaseFile 'kotoha-standard.gguf' }
 }
 
 $configDir = Join-Path $env:APPDATA 'kotoha'

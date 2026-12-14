@@ -4,10 +4,13 @@ set -euo pipefail
 usage() {
     cat <<'HELP'
 Usage: install.sh [--prefix PATH] [--no-neural] [--dict PATH] [--skip-build]
-                  [--model PATH] [--no-model] [--arch-pkg] [--dry-run] [--help]
+                  [--model PATH] [--no-model] [--lite] [--no-gpu]
+                  [--arch-pkg] [--dry-run] [--help]
 Install Kotoha for Fcitx5. Source builds default to /usr/local. On Arch a
 local package is preferred (/usr). --no-neural selects a source build.
 --skip-build reuses target/release and target/fcitx5-install.
+--lite or --no-gpu selects kotoha-lite.gguf instead of kotoha-standard.gguf
+for automatic downloads only.
 Run as your desktop user. sudo is used for system files when needed.
 HELP
 }
@@ -17,6 +20,7 @@ prefix=/usr/local
 explicit=false arch=false dry=false skip=false no_neural=false no_model=false
 dict=
 model=
+release_model=kotoha-standard.gguf
 while (($#)); do
     case $1 in
         --help) usage; exit ;;
@@ -26,6 +30,7 @@ while (($#)); do
             shift ;;
         --no-neural) no_neural=true ;;
         --no-model) no_model=true ;;
+        --lite|--no-gpu) release_model=kotoha-lite.gguf ;;
         --skip-build) skip=true ;;
         --arch-pkg) arch=true ;;
         --dry-run) dry=true ;;
@@ -135,10 +140,11 @@ fi
 dest_dir="$prefix/share/kotoha"
 if ((EUID != 0)); then dest_dir="${XDG_DATA_HOME:-$HOME/.local/share}/kotoha"; fi
 if ((${#models[@]} == 0)) && [[ -z $model ]] && ! "$no_model" && ! "$no_neural" && [[ -z $(find "$dest_dir" -maxdepth 1 -name '*.gguf' -type f -print -quit 2>/dev/null) ]]; then
-    model_dest="$dest_dir/kotoha-ultra-310m-v1-s3-Q8_0.gguf"
+    model_dest="$dest_dir/$release_model"
+    model_url="https://github.com/sahenjp/kotoha/releases/latest/download/$release_model"
     if "$dry"; then
-        run curl -fL --retry 3 -o "$model_dest.part" "https://github.com/sahenjp/kotoha/releases/latest/download/kotoha-ultra-310m-v1-s3-Q8_0.gguf"
-    elif mkdir -p "$dest_dir" && command -v curl >/dev/null && curl -fL --retry 3 -o "$model_dest.part" "https://github.com/sahenjp/kotoha/releases/latest/download/kotoha-ultra-310m-v1-s3-Q8_0.gguf"; then
+        run curl -fL --retry 3 -o "$model_dest.part" "$model_url"
+    elif mkdir -p "$dest_dir" && command -v curl >/dev/null && curl -fL --retry 3 -o "$model_dest.part" "$model_url"; then
         mv "$model_dest.part" "$model_dest"
     else
         rm -f "$model_dest.part"

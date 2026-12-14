@@ -1,10 +1,20 @@
 #!/bin/bash
 set -euo pipefail
+usage() {
+    cat <<'HELP'
+Usage: install.sh [--dict PATH] [--model PATH] [--no-model] [--lite] [--help]
+Install Kotoha for macOS.
+--lite selects kotoha-lite.gguf instead of kotoha-standard.gguf for automatic downloads only.
+HELP
+}
 model=
+release_model=kotoha-standard.gguf
 dict=
 no_model=false
 while (($#)); do
     case $1 in
+        --help) usage; exit ;;
+        --lite) release_model=kotoha-lite.gguf ;;
         --no-model) no_model=true ;;
         --dict) [[ $# -ge 2 && -f $2 ]] || { echo '--dict requires a file' >&2; exit 1; }; dict=$2; shift ;;
         --model) [[ $# -ge 2 ]] || { echo '--model requires a path' >&2; exit 1; }; model=$2; shift ;;
@@ -67,8 +77,8 @@ for model_file in "${models[@]}"; do
 done
 existing_models=("$data"/*.gguf)
 if [[ -z $model ]] && ! "$no_model" && [[ ! -f ${existing_models[0]} ]]; then
-    model_dest="$data/kotoha-ultra-310m-v1-s3-Q8_0.gguf"
-    if curl -fL --retry 3 -o "$model_dest.part" "https://github.com/sahenjp/kotoha/releases/latest/download/kotoha-ultra-310m-v1-s3-Q8_0.gguf"; then
+    model_dest="$data/$release_model"
+    if curl -fL --retry 3 -o "$model_dest.part" "https://github.com/sahenjp/kotoha/releases/latest/download/$release_model"; then
         mv "$model_dest.part" "$model_dest"
     else
         rm -f "$model_dest.part"
