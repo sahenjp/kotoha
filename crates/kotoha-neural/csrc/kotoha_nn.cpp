@@ -106,6 +106,7 @@ struct KotohaNN {
     Tensor span_start, span_end, span_len, span_norm, surf, lid, rid, node_proj, unary_v, trans_u, trans_v;
     float cost_scale, conn_scale;
     vector<float> unary_scale, fusion;
+    vector<float> node_cost_col;
 
     Tensor tensor(const string &name, int64_t width, int64_t rows = 0) {
         auto t = ggml_get_tensor(weights.get(), name.c_str());
@@ -222,6 +223,19 @@ struct KotohaNN {
                 ggml_backend_tensor_set(t, chunk.data(), offset, n);
                 offset += n;
             }
+        }
+        node_cost_col.resize(z);
+        if (node_proj->type == GGML_TYPE_F32) {
+            auto projection = read_floats(node_proj);
+            for (int64_t i = 0; i < z; ++i)
+                node_cost_col[i] = projection[i * node_proj->ne[0] + 3 * s];
+        } else if (node_proj->type == GGML_TYPE_F16) {
+            vector<ggml_fp16_t> projection(ggml_nelements(node_proj));
+            ggml_backend_tensor_get(node_proj, projection.data(), 0, ggml_nbytes(node_proj));
+            for (int64_t i = 0; i < z; ++i)
+                node_cost_col[i] = ggml_fp16_to_fp32(projection[i * node_proj->ne[0] + 3 * s]);
+        } else {
+            require(false, "unsupported Q8_0 node_proj");
         }
         cost_scale = read_floats(cost)[0];
         conn_scale = read_floats(conn)[0];
@@ -351,6 +365,7 @@ vector<double> potentials(KotohaNN &m, const KotohaDag &dag, Ids ids) {
     Ids start, end, length, h1, h2, left, right;
     vector<float> scalar;
     size_t n = dag.n - 2;
+    vector<float> word_costs(n);
     for (size_t i = 1; i <= n; ++i) {
         const auto &node = dag.nodes[i];
         require(node.start < node.end && node.end <= boundaries.size() && node.lid >= 0 && node.rid >= 0,
@@ -364,7 +379,8 @@ vector<double> potentials(KotohaNN &m, const KotohaDag &dag, Ids ids) {
         h2.push_back(hash[1]);
         left.push_back(node.lid % cfg.pos_buckets);
         right.push_back(node.rid % cfg.pos_buckets);
-        scalar.insert(scalar.end(), {node.word_cost, node.is_unknown ? 1.0f : 0.0f,
+        word_costs[i - 1] = node.word_cost;
+        scalar.insert(scalar.end(), {0.0f, node.is_unknown ? 1.0f : 0.0f,
                                      float(node.end - node.start) / 16.0f, node.is_ascii ? 1.0f : 0.0f});
     }
     Graph g(m, m.lite);
@@ -378,7 +394,11 @@ vector<double> potentials(KotohaNN &m, const KotohaDag &dag, Ids ids) {
     auto surf = ggml_add(c, rows(m.surf, h1), rows(m.surf, h2));
     auto lid = rows(m.lid, left), rid = rows(m.rid, right);
     auto features = concat(concat(surf, lid), concat(rid, g.floats(scalar, 4)));
-    auto node = ggml_silu(c, ggml_mul_mat(c, m.node_proj, features));
+    // F16 matmul can narrow its inputs. Add the unbounded word cost in F32 before SiLU.
+    auto mm_base = ggml_mul_mat(c, m.node_proj, features);
+    auto cost_col = ggml_repeat(c, g.floats(m.node_cost_col, cfg.span_dim), mm_base);
+    auto node_in = ggml_add(c, mm_base, ggml_mul(c, cost_col, g.floats(word_costs, 1)));
+    auto node = ggml_silu(c, node_in);
     auto dot = ggml_scale(c, ggml_sum_rows(c, ggml_mul(c, z, node)), 1.f / std::sqrt(float(cfg.span_dim)));
     auto nonlinear = ggml_sum_rows(c, ggml_mul(c, ggml_silu(c, ggml_add(c, z, node)), m.unary_v));
     auto unary = ggml_add(c, dot, ggml_scale(c, nonlinear, m.unary_scale[0]));
@@ -388,7 +408,7 @@ vector<double> potentials(KotohaNN &m, const KotohaDag &dag, Ids ids) {
     g.run({unary, u, v});
     auto scores = read_floats(unary), us = read_floats(u), vs = read_floats(v);
     for (size_t i = 0; i < n; ++i)
-        scores[i] -= scalar[4 * i] * m.cost_scale * m.unary_scale[1];
+        scores[i] -= word_costs[i] * m.cost_scale * m.unary_scale[1];
     vector<double> arcs(dag.m);
     const auto rank = cfg.trans_rank;
     for (size_t i = 0; i < dag.m; ++i) {

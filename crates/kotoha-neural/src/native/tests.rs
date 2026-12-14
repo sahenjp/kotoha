@@ -79,10 +79,15 @@ impl Weights {
 }
 
 fn fixture(arch: &str) -> Fixture {
-    fixture_with_scalars(arch, [0.; 4])
+    fixture_with_projection(arch, Projection::F32([0.; 4]))
 }
 
-fn fixture_with_scalars(arch: &str, scalar_weights: [f32; 4]) -> Fixture {
+enum Projection {
+    F32([f32; 4]),
+    F16Cost,
+}
+
+fn fixture_with_projection(arch: &str, weights: Projection) -> Fixture {
     let mut w = Weights::default();
     let trunk = json!({"vocab_size":VOCAB,"d_model":32,"d_ff":32,"n_heads":2,"n_layers":1,"rope_theta":10000.0,"norm_eps":1e-5});
     let mut config = trunk.clone();
@@ -90,7 +95,11 @@ fn fixture_with_scalars(arch: &str, scalar_weights: [f32; 4]) -> Fixture {
     w.trunk("lite");
     for name in ["span_start", "span_end"] {
         // Isolate the constant span length embedding for the scalar reference.
-        let value = if scalar_weights == [0.; 4] { 1. } else { 0. };
+        let value = if matches!(weights, Projection::F32(w) if w == [0.; 4]) {
+            1.
+        } else {
+            0.
+        };
         w.add(&format!("lite.{name}.weight"), &[32, 32], 8, value);
     }
     for name in ["lid_emb", "rid_emb", "span_len_emb"] {
@@ -99,12 +108,24 @@ fn fixture_with_scalars(arch: &str, scalar_weights: [f32; 4]) -> Fixture {
     w.add("lite.surf_emb.weight", &[32, 7], 8, 1.);
     w.add("lite.span_norm.weight", &[32], 0, 1.);
     let projection = w.data.len();
-    w.add("lite.node_proj.weight", &[100, 32], 0, 0.);
-    for (i, weight) in scalar_weights.iter().enumerate() {
-        let offset = projection + (96 + i) * 4;
-        w.data[offset..offset + 4].copy_from_slice(&weight.to_le_bytes());
+    match weights {
+        Projection::F32(scalar_weights) => {
+            w.add("lite.node_proj.weight", &[100, 32], 0, 0.);
+            for (i, weight) in scalar_weights.iter().enumerate() {
+                let offset = projection + (96 + i) * 4;
+                w.data[offset..offset + 4].copy_from_slice(&weight.to_le_bytes());
+            }
+            w.add("lite.unary_v", &[32], 0, 0.);
+        }
+        Projection::F16Cost => {
+            w.add("lite.node_proj.weight", &[100, 32], 1, 0.);
+            w.data[projection..].fill(0);
+            // Only the final row projects word_cost, with weight 2^-8.
+            let offset = projection + (31 * 100 + 96) * 2;
+            w.data[offset..offset + 2].copy_from_slice(&0x1c00u16.to_le_bytes());
+            w.add("lite.unary_v", &[32], 0, 0.125);
+        }
     }
-    w.add("lite.unary_v", &[32], 0, 0.);
     w.add("lite.unary_scale", &[2], 0, 1.);
     w.add("lite.conn_scale", &[1], 0, 1.);
     w.add("lite.cost_scale", &[1], 0, 0.001);
@@ -218,7 +239,7 @@ fn hash_matches_python() {
 
 #[test]
 fn lite_scalar_features_match_pytorch_unary() {
-    let file = fixture_with_scalars("kotoha-lite", [0.002, 0.5, 4., 1.5]);
+    let file = fixture_with_projection("kotoha-lite", Projection::F32([0.002, 0.5, 4., 1.5]));
     let mut model = KotohaNativeEngine::open(&file.0, 1, 0).unwrap();
     let mut lattice = dag();
     lattice.nodes[1].prefix_cost = 50;
@@ -245,6 +266,53 @@ fn lite_scalar_features_match_pytorch_unary() {
             "{candidate:?} vs {expected}"
         );
     }
+}
+
+#[test]
+fn large_word_cost_matches_cpu_with_f16_projection() {
+    let file = fixture_with_projection("kotoha-lite", Projection::F16Cost);
+    let mut lattice = dag();
+    // Batch enough spans to exercise Vulkan matrix kernels instead of matvec.
+    let mut eos = lattice.nodes.pop().unwrap();
+    let template = lattice.nodes[2].clone();
+    lattice.nodes.truncate(1);
+    lattice.edges.clear();
+    lattice.eos_id = 129;
+    eos.id = lattice.eos_id;
+    for id in 1..lattice.eos_id {
+        let mut node = template.clone();
+        node.id = id;
+        node.surface = format!("候補{id}");
+        lattice.nodes.push(node);
+        lattice.edges.push(LatticeDagEdge {
+            src: 0,
+            dst: id,
+            conn_cost: 0,
+        });
+        lattice.edges.push(LatticeDagEdge {
+            src: id,
+            dst: lattice.eos_id,
+            conn_cost: 0,
+        });
+    }
+    lattice.nodes.push(eos);
+    lattice.edges.sort_by_key(|e| e.dst);
+    lattice.nodes[2].word_cost = 100_000;
+    lattice.nodes[2].is_unknown = true;
+    let score = |ngl| {
+        let mut model = KotohaNativeEngine::open(&file.0, 1, ngl).unwrap();
+        let result = model.convert(&lattice, "", "generic", 2).unwrap();
+        assert_eq!(result.candidates[0].node_ids, [2]);
+        result.candidates[0].crf_score
+    };
+    let cpu = score(0);
+    let best = score(99);
+    let z = 0.125 / (0.125_f64.powi(2) + 1e-5).sqrt();
+    let silu = |x: f64| x / (1. + (-x).exp());
+    let node = silu(100_000. / 256.);
+    let expected = z * node / 32_f64.sqrt() + 0.125 * (31. * silu(z) + silu(z + node)) - 100.;
+    assert!((cpu - expected).abs() < 1e-2, "{cpu} vs {expected}");
+    assert!((best - cpu).abs() < 1e-2, "{best} vs {cpu}");
 }
 
 #[test]
