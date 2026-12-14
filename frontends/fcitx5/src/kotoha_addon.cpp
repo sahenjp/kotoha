@@ -641,6 +641,12 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
         preedit.append(tail, fcitx::TextFormatFlags(fcitx::TextFormatFlag::Underline));
         preeditStr += tail;
     }
+    // Pending keys can be inside the composition when editing before a suffix.
+    // The FFI display already places them at the caret.
+    if (preeditStr != view.displayText) {
+        preedit = fcitx::Text(view.displayText, fcitx::TextFormatFlags(fcitx::TextFormatFlag::Underline));
+        preeditStr = view.displayText;
+    }
     const size_t cursor = view.cursorChar >= 0
                               ? utf8ByteOffsetForChars(preeditStr, view.cursorChar)
                               : preeditStr.size();
@@ -1184,12 +1190,15 @@ void KotohaAddon::reset(const fcitx::InputMethodEntry &entry, fcitx::InputContex
     }
     if (auto *state = ic->propertyFor(&stateFactory_); state && state->session()) {
         refreshRuntimePrefs(state);
-        if (kotoha_session_is_composing(state->session()) && state->autoCommitOnFocusOut() &&
-            commitSession(ic, state, kotoha::NeuralCommitPolicy::ReadyOnly)) {
-            return;
-        }
+        const bool committed = kotoha_session_is_composing(state->session()) &&
+                               state->autoCommitOnFocusOut() &&
+                               commitSession(ic, state, kotoha::NeuralCommitPolicy::ReadyOnly);
+        // A focus-out commit clears the panel but still retains the old field's context.
         state->invalidateNeuralCompletion();
         FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
+        if (committed) {
+            return;
+        }
     }
     clearUI(ic);
 }

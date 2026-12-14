@@ -114,6 +114,7 @@ char *kotoha_session_convert_script(KotohaSession *session, uint8_t script_kind)
 
 /* Returns {"text":"...","reading":"...","was_corrected":bool}. */
 char *kotoha_session_commit(KotohaSession *session);
+/* End this focus, clearing the composition and transient context. Stored history is retained. */
 char *kotoha_session_reset(KotohaSession *session);
 bool kotoha_session_is_composing(const KotohaSession *session);
 

@@ -1583,6 +1583,13 @@ fn kana_row(bytes: &[u8]) -> Option<&'static str> {
     (!kana.is_empty()).then_some(kana)
 }
 
+/// Whether the entire input would remain pending during incremental typing.
+pub fn is_pending_romaji(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.is_ascii()
+        && romanize_with_options(raw, false, RomajiOptions::default(), |_, _| {}) == raw
+}
+
 fn unfinished(bytes: &[u8]) -> bool {
     // Every productive consonant prefix can be completed by a vowel, except
     // for the longer aliases and a partially typed tcha.
