@@ -2752,6 +2752,10 @@ fn convert_session(session: &mut KotohaSession, neural: bool) {
         }
     }
     session.capture_selection_baseline();
+    if entering_selection && session.composition_style == CompositionStyle::Live {
+        session.pending_request = None;
+        session.selection_manual_choice = true;
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3184,7 +3188,9 @@ pub unsafe extern "C" fn kotoha_session_apply_neural(
         let session = unsafe { &mut *session };
         session.maybe_reload_config();
         let live_revision = session.live.view().revision;
-        if session.pending_request != Some((revision, live_revision)) {
+        if session.selection_manual_choice
+            || session.pending_request != Some((revision, live_revision))
+        {
             return ptr::null_mut();
         }
         let surface = c_string_lossy(surface);
@@ -3293,6 +3299,13 @@ mod tests {
 
     fn engine_for(path: &Path, history_path: Option<PathBuf>) -> *mut KotohaEngine {
         engine_for_style(path, history_path, CompositionStyle::Live)
+    }
+
+    fn mozc_conversion_neural_engine_for(
+        path: &Path,
+        history_path: Option<PathBuf>,
+    ) -> *mut KotohaEngine {
+        engine_for_style(path, history_path, CompositionStyle::Mozc)
     }
 
     fn session_for(engine: *mut KotohaEngine) -> *mut KotohaSession {
@@ -3982,7 +3995,7 @@ mod tests {
     #[test]
     fn neural_preview_candidate_indices_match_the_displayed_lattice_choices() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         for (preview, index, expected) in
             [("今日", 1, "京"), ("今日は", 1, "今日"), ("京", 2, "教")]
         {
@@ -4019,7 +4032,7 @@ mod tests {
     #[test]
     fn neural_exact_surface_aligns_into_native_multisegment_bunsetsu() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         unsafe { type_text(session, "kyouhaame") };
         let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
@@ -4786,7 +4799,7 @@ mod tests {
     #[test]
     fn neural_initial_selection_is_the_correction_baseline() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
 
         // Accepting the first neural surface is not a user correction.
         let session = unsafe { neural_session(engine) };
@@ -4904,11 +4917,11 @@ mod tests {
             typed["display_text"], "1月1日",
             "the learned surface is injected through ContextLexicon"
         );
-        let converted = unsafe { take_json(kotoha_session_convert(session)) };
-        assert_eq!(converted["display_text"], "1月1日");
         let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
         assert_eq!(request["app_domain"], "code");
         assert_eq!(request["rag"], "いちがつついたち=1月1日");
+        let converted = unsafe { take_json(kotoha_session_convert(session)) };
+        assert_eq!(converted["display_text"], "1月1日");
         let commit = unsafe { take_json(kotoha_session_commit(session)) };
         assert_eq!(commit["text"], "1月1日");
         unsafe {
@@ -5004,7 +5017,7 @@ mod tests {
     fn sensitive_surrounding_text_still_composes_japanese_without_leaking_context() {
         let dict = fixture_path();
         let history = temp_path("sensitive-surrounding", "db");
-        let engine = engine_for(&dict, Some(history.clone()));
+        let engine = mozc_conversion_neural_engine_for(&dict, Some(history.clone()));
         let session = unsafe { neural_session(engine) };
 
         let app = CString::new("discord").unwrap();
@@ -5202,7 +5215,7 @@ mod tests {
     #[test]
     fn committed_sentence_survives_as_fallback_neural_context() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         set_app(session, "editor");
 
@@ -5259,7 +5272,7 @@ mod tests {
     #[test]
     fn multi_segment_converted_commit_enters_fallback_context_once() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         set_app(session, "editor");
 
@@ -5375,7 +5388,7 @@ mod tests {
     #[test]
     fn regression_focus_reset_discards_commit_fragments() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         unsafe {
             set_app(session, "editor");
@@ -5432,6 +5445,121 @@ mod tests {
                 }
             }
             unsafe { kotoha_engine_free(engine) };
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn live_first_space_freezes_visible_order_against_cold_neural() {
+        let path = fixture_with_entries(vec![
+            InputEntry::new("いっしょう", "一生", 1, 1, 100),
+            InputEntry::new("いっしょう", "一章", 1, 1, 200),
+            InputEntry::new("いっしょうけんめい", "一生懸命", 1, 1, 100),
+        ]);
+        let engine = engine_for_style(&path, None, CompositionStyle::Live);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            (*session).config.max_candidates = 3;
+            let live = type_text(session, "isshou");
+            assert_eq!(candidate_position(&live, "一生"), Some(0), "{live}");
+            assert_eq!(candidate_position(&live, "一章"), Some(1), "{live}");
+            assert_eq!(
+                candidate_position(&live, "一生懸命"),
+                None,
+                "prefix predictions stay opt-in: {live}"
+            );
+
+            let selection = take_json(kotoha_session_convert_fast(session));
+            assert_eq!(selection["mode"], "Selecting");
+            assert_eq!(
+                candidate_position(&selection, "一生"),
+                Some(0),
+                "{selection}"
+            );
+            assert_eq!(
+                candidate_position(&selection, "一章"),
+                Some(1),
+                "{selection}"
+            );
+            assert!(
+                kotoha_session_prepare_neural(session).is_null(),
+                "the first Space in live composition confirms the visible popup"
+            );
+
+            let next = take_json(kotoha_session_next_candidate(session));
+            assert_eq!(preedit_text(&next), "一章");
+            assert_eq!(take_json(kotoha_session_commit(session))["text"], "一章");
+            kotoha_session_free(session);
+
+            let session = neural_session(engine);
+            (*session).config.max_candidates = 3;
+            type_text(session, "isshou");
+            take_json(kotoha_session_convert_fast(session));
+            let escaped = take_json(kotoha_session_escape(session));
+            assert_eq!(escaped["mode"], "LiveComposing");
+            assert_eq!(escaped["reading"], "いっしょう");
+            assert_eq!(escaped["display_text"], "いっしょう");
+            assert_eq!(candidate_position(&escaped, "一生"), Some(0), "{escaped}");
+            assert_eq!(candidate_position(&escaped, "一章"), Some(1), "{escaped}");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn mozc_first_space_keeps_conversion_time_neural_eligible() {
+        let path = fixture_with_entries(vec![
+            InputEntry::new("いっしょう", "一生", 1, 1, 100),
+            InputEntry::new("いっしょう", "一章", 1, 1, 200),
+        ]);
+        let engine = engine_for_style(&path, None, CompositionStyle::Mozc);
+        let session = unsafe { neural_session(engine) };
+        unsafe {
+            (*session).config.max_candidates = 3;
+            type_text(session, "isshou");
+            let selection = take_json(kotoha_session_convert_fast(session));
+            assert_eq!(
+                candidate_position(&selection, "一生"),
+                Some(0),
+                "{selection}"
+            );
+            assert_eq!(
+                candidate_position(&selection, "一章"),
+                Some(1),
+                "{selection}"
+            );
+
+            let request = parse_neural_request(kotoha_session_prepare_neural(session));
+            let id = request["revision"].as_u64().unwrap();
+            let surface = CString::new("一章").unwrap();
+            let applied = take_json(kotoha_session_apply_neural(session, id, surface.as_ptr()));
+            assert_eq!(applied["display_text"], "一章");
+            assert_eq!(focused_candidate(&applied), "一章");
+            assert_eq!(take_json(kotoha_session_commit(session))["text"], "一章");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn live_first_space_still_converts_short_literal_readings() {
+        let path = fixture_path();
+        let engine = engine_for_style(&path, None, CompositionStyle::Live);
+        unsafe {
+            for convert in [kotoha_session_convert, kotoha_session_convert_fast] {
+                let session = neural_session(engine);
+                let typed = type_text(session, "kita");
+                assert_eq!(typed["display_text"], "きた");
+                let converted = take_json(convert(session));
+                assert_eq!(converted["mode"], "Selecting");
+                assert_eq!(converted["display_text"], "来た");
+                assert!(kotoha_session_prepare_neural(session).is_null());
+                assert_eq!(take_json(kotoha_session_commit(session))["text"], "来た");
+                kotoha_session_free(session);
+            }
+            kotoha_engine_free(engine);
         }
         let _ = fs::remove_file(path);
     }
@@ -5521,7 +5649,7 @@ mod tests {
     #[test]
     fn new_conversion_rejects_previous_requests_and_context_echoes() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         let request_id = || {
             parse_neural_request(unsafe { kotoha_session_prepare_neural(session) })["revision"]
@@ -5593,7 +5721,7 @@ mod tests {
     #[test]
     fn async_neural_request_ids_survive_escape_reset_and_commit() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
 
         let typed = unsafe { type_text(session, "kyou") };
@@ -6066,7 +6194,7 @@ mod tests {
     #[test]
     fn valid_manual_candidate_choice_discards_the_pending_neural_result() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         unsafe {
             type_text(session, "kyou");
@@ -6089,7 +6217,7 @@ mod tests {
     #[test]
     fn space_cycles_neural_presentation_exactly_like_down() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let mut down_view = None;
         for advance in [kotoha_session_next_candidate, kotoha_session_convert_fast] {
             let session = unsafe { neural_session(engine) };
@@ -6740,7 +6868,7 @@ mod tests {
             entries.push(InputEntry::new(reading, surface, 1, 1, cost));
         }
         let path = fixture_with_entries(entries);
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         unsafe {
             type_text(session, "hashi");
@@ -6775,7 +6903,7 @@ mod tests {
     #[test]
     fn uncontextualized_short_reading_keeps_the_dictionary_word_over_a_rival_spelling() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         unsafe {
             type_text(session, "kyou");
@@ -6804,7 +6932,7 @@ mod tests {
     #[test]
     fn short_reading_neural_surface_still_applies_with_explicit_context() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         set_left_context(session, "あめが");
         unsafe {
@@ -6828,7 +6956,7 @@ mod tests {
     #[test]
     fn short_reading_neural_surface_may_extend_the_dictionary_word() {
         let path = fixture_path();
-        let engine = engine_for(&path, None);
+        let engine = mozc_conversion_neural_engine_for(&path, None);
         let session = unsafe { neural_session(engine) };
         unsafe {
             type_text(session, "kyou");
@@ -6851,7 +6979,7 @@ mod tests {
     fn learned_short_word_survives_the_next_neural_conversion() {
         let dict = fixture_path();
         let history = temp_path("short-word-history", "db");
-        let engine = engine_for(&dict, Some(history.clone()));
+        let engine = mozc_conversion_neural_engine_for(&dict, Some(history.clone()));
         let session = unsafe { neural_session(engine) };
         set_app(session, "editor");
         unsafe {
