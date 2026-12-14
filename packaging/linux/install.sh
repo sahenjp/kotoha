@@ -9,7 +9,7 @@ Usage: install.sh [--prefix PATH] [--no-neural] [--dict PATH] [--skip-build]
 Install Kotoha for Fcitx5. Source builds default to /usr/local. On Arch a
 local package is preferred (/usr). --no-neural selects a source build.
 --skip-build reuses target/release and target/fcitx5-install.
---lite or --no-gpu selects kotoha-lite.gguf instead of kotoha-standard.gguf
+--lite or --no-gpu selects kotoha-ultra-90m-v1-Q4_K_M.gguf instead of kotoha-ultra-90m-v1-Q8_0.gguf
 for automatic downloads only.
 Run as your desktop user. sudo is used for system files when needed.
 HELP
@@ -20,7 +20,7 @@ prefix=/usr/local
 explicit=false arch=false dry=false skip=false no_neural=false no_model=false
 dict=
 model=
-release_model=kotoha-standard.gguf
+release_model=kotoha-ultra-90m-v1-Q8_0.gguf
 while (($#)); do
     case $1 in
         --help) usage; exit ;;
@@ -30,7 +30,7 @@ while (($#)); do
             shift ;;
         --no-neural) no_neural=true ;;
         --no-model) no_model=true ;;
-        --lite|--no-gpu) release_model=kotoha-lite.gguf ;;
+        --lite|--no-gpu) release_model=kotoha-ultra-90m-v1-Q4_K_M.gguf ;;
         --skip-build) skip=true ;;
         --arch-pkg) arch=true ;;
         --dry-run) dry=true ;;

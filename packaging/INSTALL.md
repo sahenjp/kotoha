@@ -1,7 +1,7 @@
 # Kotoha installation
 
 Kotoha runs Japanese conversion locally in Fcitx5 on Arch Linux and CachyOS.
-You need a compiled dictionary. You can also use Kotoha Lite or Kotoha Standard
+You need a compiled dictionary. You can also use a Kotoha Ultra model
 for local GGML inference on a background thread.
 
 - [1. Install the package](#1-install-the-package)
@@ -134,8 +134,13 @@ going to the application.
 
 Choose one local model if you want neural conversion.
 
-- **Kotoha Lite** (`kotoha-lite.gguf`, about 30 MB) is designed for CPU use.
-- **Kotoha Standard** (`kotoha-standard.gguf`, about 170 MB) prioritizes accuracy.
+- **Standard** (`kotoha-ultra-90m-v1-Q8_0.gguf`, ~99 MB) is the default download.
+- **Lightweight** (`kotoha-ultra-90m-v1-Q4_K_M.gguf`, ~62 MB) is designed for CPU use.
+- **High accuracy** (`kotoha-ultra-310m-v1-s3-Q8_0.gguf`, ~333 MB) prioritizes conversion accuracy.
+
+The installer uses bundled models when available. For automatic downloads,
+pass `--lite` or `--no-gpu` on Linux or `--lite` on macOS to get the lightweight
+model. Use `--model PATH` to supply a GGUF file or directory.
 
 Save the file in `~/models/` for automatic discovery, or enter its path manually.
 The example leaves neural conversion disabled. To start from it without
@@ -171,7 +176,7 @@ kotoha-cli config reset
 ```json
 {
   "dict_path": "/usr/share/kotoha/mozc.kdict",
-  "model_path": "~/models/kotoha-lite.gguf",
+  "model_path": "~/models/kotoha-ultra-90m-v1-Q4_K_M.gguf",
   "prompt_format": "auto",
   "ngl": 0,
   "threads": 4,
@@ -187,7 +192,7 @@ kotoha-cli config reset
 | `dict_path` | compiled dictionary; `null` uses the lookup order above |
 | `model_path` | GGUF checkpoint; `null` enables automatic model discovery |
 | `prompt_format` | `auto`, `kotoha_zenz`, `kotoha_v1`, or `zenz_v3` |
-| `ngl` | `0` selects CPU only, a positive value selects the best available backend for Lite and Standard |
+| `ngl` | `0` selects CPU only, a positive value selects the best available backend for Kotoha Ultra |
 | `threads` | CPU threads for inference |
 | `enable_neural` | master switch for the neural stage |
 | `enable_clipboard_rag` | opt-in, RAM-only clipboard vocabulary (needs `wl-clipboard`) |
@@ -199,7 +204,7 @@ A leading `~` is expanded against `$HOME`. Environment variables override the
 file, which is convenient for one-off runs:
 
 ```sh
-KOTOHA_MODEL_PATH=~/models/kotoha-standard.gguf fcitx5 -rd
+KOTOHA_MODEL_PATH=~/models/kotoha-ultra-90m-v1-Q8_0.gguf fcitx5 -rd
 ```
 
 Available overrides: `KOTOHA_CONFIG_PATH`, `KOTOHA_DICT_PATH`,
@@ -207,8 +212,7 @@ Available overrides: `KOTOHA_CONFIG_PATH`, `KOTOHA_DICT_PATH`,
 `KOTOHA_CLIPBOARD_RAG`, `KOTOHA_COMPOSITION_STYLE`.
 
 Set `enable_neural` to `true` before using the model path override.
-The engine identifies Lite and Standard from the GGUF metadata. Only legacy
-llama.cpp models use `prompt_format`.
+With `prompt_format` set to `auto`, Kotoha selects the prompt format from the model filename.
 
 The addon loads the GGUF once at startup. After startup, inference runs
 asynchronously on a background thread while the lattice supplies the immediate
@@ -299,8 +303,5 @@ sentence-ending `。`, `！`, or `？` does the same unless the key is closing o
 continuation punctuation. Turning Kotoha off, switching input methods, or moving
 focus away commits the current composition instead of discarding it.
 `Zenkaku_Hankaku` is left to Fcitx5's global trigger binding.
-
-Optional `kotoha-lite.gguf` and `kotoha-standard.gguf` models are installed and detected automatically when included in the package. Supply a GGUF file or directory with `--model PATH` (Linux/macOS) or `-ModelPath PATH` (Windows).
-
 
 Installers use a bundled `mozc.kdict` and GGUF model when available. Otherwise, they download the dictionary and default model from the latest Kotoha release. Use `--no-model` on Linux or macOS, or `-NoModel` on Windows, to skip the automatic model download. Linux `--no-neural` also skips it. Offline downloads warn and can be retried later; a dictionary is required for conversion.

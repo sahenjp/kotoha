@@ -66,6 +66,17 @@ Kotoha needs a compiled `mozc.kdict`. Compile one with `kotoha-cli.exe` or copy 
 %LOCALAPPDATA%\kotoha\mozc.kdict
 ```
 
+For a neural build, choose one of these optional models.
+
+- **Standard** (`kotoha-ultra-90m-v1-Q8_0.gguf`, ~99 MB) is the default download.
+- **Lightweight** (`kotoha-ultra-90m-v1-Q4_K_M.gguf`, ~62 MB) is designed for CPU use.
+- **High accuracy** (`kotoha-ultra-310m-v1-s3-Q8_0.gguf`, ~333 MB) prioritizes conversion accuracy.
+
+`install.ps1` uses bundled models when available. If no model is installed,
+use `-Lite` to download the lightweight model or `-NoModel` to skip the model
+download. Use `-ModelPath PATH` to supply a GGUF file or directory.
+The installer downloads a missing `mozc.kdict` from the latest release.
+
 The dictionary path can also be changed in `%APPDATA%\kotoha\config.json` with `kotoha-settings.exe` or `kotoha-cli.exe config set dict_path <path>`. For a `-WithNeural` build, set `enable_neural` to `true`. Leave `model_path` as `null` to discover an installed model automatically, or set it to the full path of a GGUF file. Set `enable_neural` to `false` for lattice-only conversion. Scriptable configuration examples:
 
 ```powershell
@@ -110,8 +121,3 @@ Configuration and history are preserved by default. To remove `%APPDATA%\kotoha`
 | Password fields behave normally | this is intentional: Kotoha disables composition and does not inspect surrounding text in password or PIN fields |
 
 For registration diagnostics, run `regsvr32` without `/s` against `%LOCALAPPDATA%\kotoha\kotoha_tsf.dll` and read the displayed error.
-
-Optional `kotoha-lite.gguf` and `kotoha-standard.gguf` models are installed and detected automatically when included in the package. Supply a GGUF file or directory with `--model PATH` (Linux/macOS) or `-ModelPath PATH` (Windows).
-
-
-Installers use a bundled `mozc.kdict` and GGUF model when available. Otherwise, they download the dictionary and default model from the latest Kotoha release. Use `--no-model` on Linux or macOS, or `-NoModel` on Windows, to skip the automatic model download. Linux `--no-neural` also skips it. Offline downloads warn and can be retried later; a dictionary is required for conversion.

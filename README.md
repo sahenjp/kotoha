@@ -27,10 +27,13 @@ Mozc と Sudachi の見出し語を一つの辞書にまとめられます。Kot
 
 | モデル | GGUF ファイル | サイズの目安 | 用途 |
 | --- | --- | ---: | --- |
-| Kotoha Lite | `kotoha-lite.gguf` | 約 30 MB | CPU の負荷を抑えたいとき |
-| Kotoha Standard | `kotoha-standard.gguf` | 約 170 MB | 変換精度を重視するとき |
+| 標準 | `kotoha-ultra-90m-v1-Q8_0.gguf` | 約 99 MB | 通常の変換 |
+| 軽量 | `kotoha-ultra-90m-v1-Q4_K_M.gguf` | 約 62 MB | CPU の負荷を抑えたいとき |
+| 高精度 | `kotoha-ultra-310m-v1-s3-Q8_0.gguf` | 約 333 MB | 変換精度を重視するとき |
 
-`kotoha-settings` でローカル AI 変換を有効にし、入力メソッドを再起動してください。モデルは自動検出され、任意の場所にあるファイルも選択できます。どちらのモデルも端末上で動作します。モデルを読み込めない場合も辞書による変換は使えます。
+インストーラーがモデルを自動でダウンロードする場合は、標準モデルを取得します。軽量モデルを取得するには Linux・macOS で `--lite`、Windows で `-Lite` を指定してください。手元のモデルは Linux・macOS の `--model PATH` または Windows の `-ModelPath PATH` で指定できます。
+
+`kotoha-settings` でローカル AI 変換を有効にし、入力メソッドを再起動してください。モデルは自動検出され、任意の場所にあるファイルも選択できます。いずれのモデルも端末上で動作します。モデルを読み込めない場合も辞書による変換は使えます。
 
 ## ビルドとテスト
 
@@ -42,8 +45,6 @@ cargo test --workspace --release
 ```
 
 各 OS の入力機能と連携するためのビルド方法と登録手順は、上の「インストール」を参照してください。
-
-モデル `kotoha-lite.gguf` / `kotoha-standard.gguf` は任意です。パッケージに同梱されたモデルは自動でインストール・検出されます。Linux/macOS の `--model PATH` または Windows の `-ModelPath PATH` でも指定できます。
 
 ## ライセンス
 

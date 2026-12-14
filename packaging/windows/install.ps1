@@ -52,8 +52,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'mozc.kdict') -PathType 
     Get-ReleaseFile 'mozc.kdict'
 }
 if (-not $NoModel -and -not $ModelPath -and @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.gguf' -File).Count -eq 0) {
-    if ($Lite) { Get-ReleaseFile 'kotoha-lite.gguf' }
-    else { Get-ReleaseFile 'kotoha-standard.gguf' }
+    if ($Lite) { Get-ReleaseFile 'kotoha-ultra-90m-v1-Q4_K_M.gguf' }
+    else { Get-ReleaseFile 'kotoha-ultra-90m-v1-Q8_0.gguf' }
 }
 
 $configDir = Join-Path $env:APPDATA 'kotoha'
@@ -81,7 +81,7 @@ if ($configWasCreated -and
     } else {
         $configObject | Add-Member -NotePropertyName dict_path -NotePropertyValue $dictPath
     }
-    $installedModel = @('kotoha-standard.gguf', 'kotoha-lite.gguf', 'kotoha-ultra-310m-v1-s3-Q8_0.gguf') | ForEach-Object {
+    $installedModel = @('kotoha-ultra-90m-v1-Q8_0.gguf', 'kotoha-ultra-90m-v1-Q4_K_M.gguf', 'kotoha-ultra-310m-v1-s3-Q8_0.gguf', 'kotoha-standard.gguf', 'kotoha-lite.gguf') | ForEach-Object {
         $candidate = Join-Path $InstallDir $_
         if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
     } | Select-Object -First 1

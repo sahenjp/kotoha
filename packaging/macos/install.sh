@@ -4,17 +4,17 @@ usage() {
     cat <<'HELP'
 Usage: install.sh [--dict PATH] [--model PATH] [--no-model] [--lite] [--help]
 Install Kotoha for macOS.
---lite selects kotoha-lite.gguf instead of kotoha-standard.gguf for automatic downloads only.
+--lite selects kotoha-ultra-90m-v1-Q4_K_M.gguf instead of kotoha-ultra-90m-v1-Q8_0.gguf for automatic downloads only.
 HELP
 }
 model=
-release_model=kotoha-standard.gguf
+release_model=kotoha-ultra-90m-v1-Q8_0.gguf
 dict=
 no_model=false
 while (($#)); do
     case $1 in
         --help) usage; exit ;;
-        --lite) release_model=kotoha-lite.gguf ;;
+        --lite) release_model=kotoha-ultra-90m-v1-Q4_K_M.gguf ;;
         --no-model) no_model=true ;;
         --dict) [[ $# -ge 2 && -f $2 ]] || { echo '--dict requires a file' >&2; exit 1; }; dict=$2; shift ;;
         --model) [[ $# -ge 2 ]] || { echo '--model requires a path' >&2; exit 1; }; model=$2; shift ;;

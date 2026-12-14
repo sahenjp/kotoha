@@ -678,9 +678,12 @@ pub fn discovered_models() -> Vec<PathBuf> {
     let mut models = discover_files_with_ext(&model_search_roots(), "gguf", 3, 24);
     models.sort_by_key(
         |path| match path.file_name().and_then(|name| name.to_str()) {
-            Some("kotoha-lite.gguf") => 0,
-            Some("kotoha-standard.gguf") => 1,
-            _ => 2,
+            Some("kotoha-ultra-90m-v1-Q8_0.gguf") => 0,
+            Some("kotoha-ultra-90m-v1-Q4_K_M.gguf") => 1,
+            Some("kotoha-ultra-310m-v1-s3-Q8_0.gguf") => 2,
+            Some("kotoha-standard.gguf") => 3,
+            Some("kotoha-lite.gguf") => 4,
+            _ => 5,
         },
     );
     models

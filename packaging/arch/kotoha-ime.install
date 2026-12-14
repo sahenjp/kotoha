@@ -5,9 +5,11 @@ Kotoha is installed, but Fcitx5 does not know about it yet:
   1. Restart Fcitx5 so it loads /usr/lib/fcitx5/kotoha.so:
        fcitx5 -rd
   2. Add "Kotoha" in the Input Method tab of fcitx5-configtool.
-  3. Optional: enable local AI conversion in kotoha-settings, choose
-     kotoha-lite.gguf (lightweight CPU model) or kotoha-standard.gguf
-     (higher accuracy), and restart Fcitx5.
+  3. For local AI conversion, enable it in kotoha-settings, select a model,
+     and restart Fcitx5.
+       kotoha-ultra-90m-v1-Q8_0.gguf (standard, ~99 MB)
+       kotoha-ultra-90m-v1-Q4_K_M.gguf (lightweight CPU model, ~62 MB)
+       kotoha-ultra-310m-v1-s3-Q8_0.gguf (high accuracy, ~333 MB)
 
 Conversion runs locally. Clipboard vocabulary is off by default.
 EOF

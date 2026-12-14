@@ -111,7 +111,7 @@ mod catalog {
         Neural, LOCAL_MODEL, "ローカル AI 変換 (GGUF)", "";
         Neural, ENABLE_NEURAL, "AI 変換を使う", "ローカル GGUF モデルで候補を検証します。モデル設定は IME 再起動後に反映されます。";
         Neural, MODEL_TEXT, "モデル", "GGUF ファイルのパスです。";
-        Neural, PROMPT_FORMAT, "プロンプト形式", "従来の llama.cpp モデル用です。Lite と Standard では使いません。";
+        Neural, PROMPT_FORMAT, "プロンプト形式", "自動設定では、モデルのファイル名から形式を判定します。";
         Neural, NGL, "GPU レイヤ数", "0 は CPU のみ、99 は可能な範囲で GPU に載せます。";
         Neural, THREADS, "スレッド数", "変換に使う CPU スレッド数です。";
         Neural, NEURAL_MAX_CONTEXT_CHARS, "周辺テキスト上限", "AI に渡す周辺テキストの文字数です。0 で無効、最大 128（保存直後に反映）。";
@@ -906,12 +906,12 @@ impl SettingsApp {
         note(
             ui,
             palette,
-            "Kotoha Lite（kotoha-lite.gguf）は CPU 向けの軽量モデルです。",
+            "kotoha-ultra-90m-v1-Q4_K_M.gguf は CPU 向けの軽量モデルです。",
         );
         note(
             ui,
             palette,
-            "変換精度を重視する場合は Kotoha Standard（kotoha-standard.gguf）を選んでください。",
+            "標準モデルは kotoha-ultra-90m-v1-Q8_0.gguf です。変換精度を重視する場合は kotoha-ultra-310m-v1-s3-Q8_0.gguf を選んでください。",
         );
         let model_status = path_status(&self.model_text, self.config.model_path.as_ref());
         path_row(
