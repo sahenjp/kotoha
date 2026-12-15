@@ -156,7 +156,7 @@ fn convert_context_uses_configured_dictionaries() {
         ("どやこんが", "水瀬いのり"),
         ("じゃくしゃだんせい", "弱者男性"),
         ("おし", "推し"),
-        ("ふにゃおす", "ふにゃおす"),
+        ("ふにゃおす", "ふにゃオス"),
         ("こじんじしょ", "個人登録テスト"),
     ] {
         assert_eq!(convert(reading).trim_end(), surface);

@@ -134,7 +134,7 @@ mod catalog {
         SpecialDict, ENABLE_CONVENIENCE_CONVERSIONS, "便利変換を有効にする", "「なう」→ なう(2026/12/11 20:58:36)、日時、UUID、「=12*34」電卓を有効にします。";
         SpecialDict, SPECIAL, "ネタ・専門辞書", "";
         SpecialDict, ENABLE_SEIYUU_ALIASES, "声優愛称辞書", "声優の愛称・あだ名から本名へ変換します（例: どやこんが → 水瀬いのり、あやねる → 佐倉綾音）。";
-        SpecialDict, ENABLE_SLANG_CONVERSIONS, "スラング・コピペ変換", "「弱者男性」⇔「ふにゃおす」の双方向変換や「るいずこぴぺ」（ルイズコピペ内蔵）を有効にします。";
+        SpecialDict, ENABLE_SLANG_CONVERSIONS, "スラング・コピペ変換", "「弱者男性」⇔「ふにゃオス」の双方向変換や「るいずこぴぺ」（ルイズコピペ内蔵）を有効にします。";
         SpecialDict, ENABLE_OTAKU_CORRECTION, "オタク文章の自動補正", "wktk → わくわく、kwsk → 詳しく 等、ネットスラングを含む文章の読みやすい候補を提案します。";
         SpecialDict, EXAMPLES, "変換例", "";
         Sandbox, APPEARANCE, "外観", "";
@@ -1676,7 +1676,7 @@ impl SettingsApp {
                     ("どやこんが / あやねる", "水瀬いのり / 佐倉綾音"),
                     (
                         "じゃくしゃだんせい / ふにゃおす",
-                        "弱者男性 ⇔ ふにゃおす（双方向）",
+                        "弱者男性 ⇔ ふにゃオス（双方向）",
                     ),
                     ("るいずこぴぺ", "ルイズコピペ全文"),
                     (
