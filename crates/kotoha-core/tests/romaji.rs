@@ -1196,6 +1196,12 @@ fn spans_of(input: &str) -> Vec<&str> {
 }
 
 #[test]
+fn repeated_particles_do_not_absorb_an_unlisted_english_word() {
+    let input = format!("saikin{}slackdekensaku", "ha".repeat(10));
+    assert_eq!(spans_of(&input), ["slack"]);
+}
+
+#[test]
 fn lowercase_english_survives_inside_japanese_sentences() {
     for (input, english, reading, stable_prefix) in [
         (

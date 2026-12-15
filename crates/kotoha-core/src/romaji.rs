@@ -849,36 +849,43 @@ fn bounded_chainable_tech_prefix_len(text: &str) -> Option<usize> {
 }
 
 fn lowercase_english_prefix_len(text: &str) -> Option<usize> {
+    let len = lowercase_span_before_japanese(text)?;
+    // Look past a leading particle once. Recursively checking every possible
+    // split causes repeated particles to multiply the work on every keystroke.
+    let particle_before_english = JAPANESE_PREFIX_ENDINGS.iter().any(|ending| {
+        len > ending.len()
+            && text.starts_with(ending)
+            && (bounded_chainable_tech_prefix_len(&text[ending.len()..]).is_some()
+                || lowercase_span_before_japanese(&text[ending.len()..]).is_some())
+    });
+    (!particle_before_english).then_some(len)
+}
+
+fn lowercase_span_before_japanese(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     if !bytes.first().is_some_and(u8::is_ascii_lowercase) {
         return None;
     }
+    // Limit speculative matches to short unlisted words during live typing.
     let lowercase_len = bytes
         .iter()
+        .take(32)
         .take_while(|byte| byte.is_ascii_lowercase())
         .count();
     (4..=lowercase_len).find_map(|len| {
         let candidate = &text[..len];
-        if !candidate
-            .bytes()
-            .any(|byte| matches!(byte, b'a' | b'i' | b'u' | b'e' | b'o'))
+        let after = &text[len..];
+        if after.is_empty()
+            || !starts_complete_japanese_follower(after)
+            || !candidate
+                .bytes()
+                .any(|byte| matches!(byte, b'a' | b'i' | b'u' | b'e' | b'o'))
             || fully_composes_as_romaji(candidate)
         {
             return None;
         }
-        let after = &text[len..];
-        let particle_before_english = JAPANESE_PREFIX_ENDINGS.iter().any(|ending| {
-            candidate.len() > ending.len()
-                && candidate.starts_with(ending)
-                && (bounded_chainable_tech_prefix_len(&text[ending.len()..]).is_some()
-                    || lowercase_english_prefix_len(&text[ending.len()..]).is_some())
-        });
-        (!particle_before_english
-            && !after.is_empty()
-            && starts_complete_japanese_follower(after)
-            && valid_mixed_japanese_suffix(after)
-            && unambiguous_consonant_boundary(candidate, after))
-        .then_some(len)
+        (valid_mixed_japanese_suffix(after) && unambiguous_consonant_boundary(candidate, after))
+            .then_some(len)
     })
 }
 
@@ -912,15 +919,9 @@ fn japanese_then_english(rest: &str, at_start: bool) -> Option<(usize, usize)> {
         }
 
         let remainder = &rest[japanese_len..];
-        let english_len = (|| {
-            if let Some(tech_len) = bounded_chainable_tech_prefix_len(remainder) {
-                return Some(tech_len);
-            }
-            if let Some(english_len) = lowercase_english_prefix_len(remainder) {
-                return Some(english_len);
-            }
-            ascii_tail_len(remainder)
-        })();
+        let english_len = bounded_chainable_tech_prefix_len(remainder)
+            .or_else(|| lowercase_english_prefix_len(remainder))
+            .or_else(|| ascii_tail_len(remainder));
         if let Some(english_len) = english_len {
             if ends_with_ending || follower_boundary {
                 return Some((japanese_len, english_len));
