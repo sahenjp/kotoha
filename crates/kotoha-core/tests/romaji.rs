@@ -1196,6 +1196,88 @@ fn spans_of(input: &str) -> Vec<&str> {
 }
 
 #[test]
+fn lowercase_english_survives_inside_japanese_sentences() {
+    for (input, english, reading, stable_prefix) in [
+        (
+            "saikinhagoogledekensaku",
+            "google",
+            "さいきんはgoogleでけんさく",
+            "さいきんはgoogleで",
+        ),
+        (
+            "saikingithubdekoushin",
+            "github",
+            "さいきんgithubでこうしん",
+            "さいきんgithubで",
+        ),
+        (
+            "saikinhachromedekensaku",
+            "chrome",
+            "さいきんはchromeでけんさく",
+            "さいきんはchromeで",
+        ),
+        (
+            "atodeslackdekensaku",
+            "slack",
+            "あとでslackでけんさく",
+            "あとでslackで",
+        ),
+        (
+            "saikinslackdekoushin",
+            "slack",
+            "さいきんslackでこうしん",
+            "さいきんslackで",
+        ),
+    ] {
+        assert_eq!(spans_of(input), [english], "{input}");
+        let lexicon = MemoryLexicon::new();
+        let mut live = LiveSession::new();
+        let steps = type_ascii_steps(&mut live, &lexicon, input);
+        assert_eq!(steps.len(), input.len(), "{input}");
+        for (index, step) in steps.iter().enumerate() {
+            assert_eq!(step.raw_ascii, input[..index + 1], "{input} step {index}");
+        }
+        let typed = steps.last().expect("typed");
+        let pending_n = input.ends_with('n');
+        let live_reading = if pending_n {
+            reading.strip_suffix('ん').expect("reading ends in ん")
+        } else {
+            reading
+        };
+        assert_eq!(typed.reading, live_reading, "{input}");
+        assert_eq!(
+            typed.pending_romaji,
+            if pending_n { "n" } else { "" },
+            "{input}"
+        );
+        if matches!(english, "google" | "github") {
+            let english_end = input.find(english).expect("english") + english.len();
+            assert_eq!(
+                steps[english_end - 1].reading,
+                stable_prefix.strip_suffix('で').expect("stable prefix"),
+                "{input} through {english}"
+            );
+        }
+        assert_reading_prefix_retained(&steps, stable_prefix);
+        assert_eq!(live.commit().text, reading, "{input}");
+    }
+
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("さいきん", "最近", 1, 1, 0);
+    lexicon.insert("けんさく", "検索", 1, 1, 0);
+    lexicon.insert("こうしん", "更新", 1, 1, 0);
+    for (input, converted) in [
+        ("saikinhagoogledekensaku", "最近はgoogleで検索"),
+        ("saikingithubdekoushin", "最近githubで更新"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        assert_eq!(live.convert(&lexicon).display_text, converted, "{input}");
+        assert_eq!(live.commit().text, converted, "{input}");
+    }
+}
+
+#[test]
 fn lowercase_tech_words_survive_kunrei_and_polite_followers() {
     for (input, expected, stable_prefix) in [
         ("githubnipushsi", "githubにpushし", "githubにpush"),

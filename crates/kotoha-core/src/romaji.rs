@@ -35,6 +35,7 @@ const TECH_WORDS: &[&str] = &[
     "fn",
     "git",
     "github",
+    "google",
     "gpu",
     "hello",
     "html",
@@ -517,7 +518,8 @@ impl EnglishDetector {
                 Head::Japanese
                     if cursor == 0
                         && !word.bytes().any(|b| b.is_ascii_uppercase())
-                        && is_kana_reading(word, true) =>
+                        && is_kana_reading(word, true)
+                        && japanese_then_english(word, true).is_none() =>
                 {
                     break;
                 }
@@ -826,9 +828,64 @@ fn mixed_japanese_ascii_spans(suffix: &str) -> Option<Vec<Range<usize>>> {
     Some(spans)
 }
 
+fn fully_composes_as_romaji(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'\'')
+        && composes_without_literals(text, false)
+}
+
+fn bounded_chainable_tech_prefix_len(text: &str) -> Option<usize> {
+    let tech_len = chainable_tech_prefix_len(text)?;
+    let tech = &text[..tech_len];
+    let after = &text[tech_len..];
+    (after.is_empty()
+        || (starts_japanese_follower(after)
+            && unambiguous_consonant_boundary(tech, after)
+            && (valid_mixed_japanese_suffix(after)
+                || (starts_complete_japanese_follower(after) && !is_valid_romaji(tech)))))
+    .then_some(tech_len)
+}
+
+fn lowercase_english_prefix_len(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_lowercase) {
+        return None;
+    }
+    let lowercase_len = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_lowercase())
+        .count();
+    (4..=lowercase_len).find_map(|len| {
+        let candidate = &text[..len];
+        if !candidate
+            .bytes()
+            .any(|byte| matches!(byte, b'a' | b'i' | b'u' | b'e' | b'o'))
+            || fully_composes_as_romaji(candidate)
+        {
+            return None;
+        }
+        let after = &text[len..];
+        let particle_before_english = JAPANESE_PREFIX_ENDINGS.iter().any(|ending| {
+            candidate.len() > ending.len()
+                && candidate.starts_with(ending)
+                && (bounded_chainable_tech_prefix_len(&text[ending.len()..]).is_some()
+                    || lowercase_english_prefix_len(&text[ending.len()..]).is_some())
+        });
+        (!particle_before_english
+            && !after.is_empty()
+            && starts_complete_japanese_follower(after)
+            && valid_mixed_japanese_suffix(after)
+            && unambiguous_consonant_boundary(candidate, after))
+        .then_some(len)
+    })
+}
+
 /// Returns the ASCII span inside `rest` that follows a Japanese romaji prefix,
 /// as `(skip, len)` byte offsets relative to `rest`.
 fn japanese_then_english(rest: &str, at_start: bool) -> Option<(usize, usize)> {
+    let mut direct_match = None;
     for japanese_len in 1..rest.len() {
         let japanese = &rest[..japanese_len];
         if !japanese.ends_with(['a', 'i', 'u', 'e', 'o', 'n'])
@@ -841,28 +898,37 @@ fn japanese_then_english(rest: &str, at_start: bool) -> Option<(usize, usize)> {
         let ends_with_ending = JAPANESE_PREFIX_ENDINGS
             .iter()
             .any(|ending| japanese.ends_with(ending));
-        if !(ends_with_ending || (!at_start && starts_complete_japanese_follower(japanese))) {
+        let follower_boundary = !at_start && starts_complete_japanese_follower(japanese);
+        let direct_word_boundary = japanese_len >= 4
+            && japanese.ends_with('n')
+            && rest.as_bytes()[japanese_len].is_ascii_alphabetic()
+            && !matches!(
+                rest.as_bytes()[japanese_len],
+                b'a' | b'i' | b'u' | b'e' | b'o' | b'y'
+            )
+            && fully_composes_as_romaji(japanese);
+        if !(ends_with_ending || follower_boundary || direct_word_boundary) {
             continue;
         }
 
         let remainder = &rest[japanese_len..];
-        if let Some(tech_len) = chainable_tech_prefix_len(remainder) {
-            let tech = &remainder[..tech_len];
-            let after = &remainder[tech_len..];
-            if after.is_empty()
-                || (starts_japanese_follower(after)
-                    && unambiguous_consonant_boundary(tech, after)
-                    && (valid_mixed_japanese_suffix(after)
-                        || (starts_complete_japanese_follower(after) && !is_valid_romaji(tech))))
-            {
-                return Some((japanese_len, tech_len));
+        let english_len = (|| {
+            if let Some(tech_len) = bounded_chainable_tech_prefix_len(remainder) {
+                return Some(tech_len);
             }
-        }
-        if let Some(tail_len) = ascii_tail_len(remainder) {
-            return Some((japanese_len, tail_len));
+            if let Some(english_len) = lowercase_english_prefix_len(remainder) {
+                return Some(english_len);
+            }
+            ascii_tail_len(remainder)
+        })();
+        if let Some(english_len) = english_len {
+            if ends_with_ending || follower_boundary {
+                return Some((japanese_len, english_len));
+            }
+            direct_match.get_or_insert((japanese_len, english_len));
         }
     }
-    None
+    direct_match
 }
 
 /// Length of the ASCII tail that starts with an uppercase acronym, a
