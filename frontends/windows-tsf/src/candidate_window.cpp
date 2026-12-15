@@ -259,6 +259,24 @@ void CandidateWindow::updateMetrics() {
 }
 
 void CandidateWindow::layoutAndShow() {
+    const HMONITOR monitor = anchorMonitor(anchor_);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) {
+        hide();
+        return;
+    }
+    // Measure on the destination monitor even if the old page is too tall to fit.
+    if (MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONULL) != monitor) {
+        SetWindowPos(hwnd_, nullptr, info.rcWork.left, info.rcWork.top, 1, 1,
+                     SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER);
+        const UINT dpi = GetDpiForWindow(hwnd_);
+        if (dpi && dpi != dpi_) {
+            dpi_ = dpi;
+            releaseFont();
+            updateMetrics();
+        }
+    }
     if (!ensureFont()) {
         hide();
         return;
@@ -289,13 +307,6 @@ void CandidateWindow::layoutAndShow() {
     height_ = static_cast<int>(rows_.size()) * rowHeight_ + paddingY_ * 2 + footerHeight_;
     layoutDpi_ = dpi_;
 
-    const HMONITOR monitor = MonitorFromPoint({anchor_.left, anchor_.top}, MONITOR_DEFAULTTONULL);
-    MONITORINFO info{};
-    info.cbSize = sizeof(info);
-    if (!monitor || !GetMonitorInfoW(monitor, &info)) {
-        hide();
-        return;
-    }
     width_ = std::min(width_, static_cast<int>(info.rcWork.right - info.rcWork.left));
     const auto point = popupPosition(anchor_, info.rcWork, width_, height_, scaled(4, dpi_));
     if (point && SetWindowPos(hwnd_, HWND_TOPMOST, point->x, point->y, width_, height_,

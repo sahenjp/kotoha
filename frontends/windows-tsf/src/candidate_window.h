@@ -11,6 +11,13 @@
 
 namespace kotoha {
 
+inline HMONITOR anchorMonitor(RECT rect) {
+    if (rect.right == rect.left && rect.right < LONG_MAX) {
+        ++rect.right;
+    }
+    return MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
+}
+
 // Native GDI candidate popup. The window is owned by the text-service STA UI
 // thread and deliberately uses WS_EX_NOACTIVATE so it cannot steal focus.
 class CandidateWindow final {

@@ -403,6 +403,12 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::OnSetFocus(BOOL foreground) {
 
 void KotohaTextService::setDocument(ITfDocumentMgr *documentMgr) {
     if (documentMgr && documentMgr == documentMgr_) {
+        ITfContext *top = nullptr;
+        if (SUCCEEDED(documentMgr->GetTop(&top)) && top != context_) {
+            commitOnFocusLoss(true);
+            setContext(top);
+        }
+        releaseInterface(top);
         return;
     }
     clearDocument();
@@ -495,6 +501,10 @@ ITfContext *KotohaTextService::keyContext(ITfContext *context) {
     }
     if (context_ != context) {
         commitOnFocusLoss(false);
+        ITfDocumentMgr *document = nullptr;
+        context->GetDocumentMgr(&document);
+        releaseInterface(documentMgr_);
+        documentMgr_ = document;
         setContext(context);
     }
     return context;
@@ -825,7 +835,8 @@ HRESULT KotohaTextService::EndCompositionEditSession(TfEditCookie editCookie,
     return result;
 }
 
-std::optional<RECT> KotohaTextService::readAnchor(TfEditCookie cookie, ITfContext *context) {
+std::optional<RECT> KotohaTextService::readAnchor(TfEditCookie cookie, ITfContext *context,
+                                                  bool *offscreen) {
     if (!composition_ || context != context_) {
         return std::nullopt;
     }
@@ -842,8 +853,13 @@ std::optional<RECT> KotohaTextService::readAnchor(TfEditCookie cookie, ITfContex
     auto extent = [&](ITfRange *target) -> std::optional<RECT> {
         RECT rect{};
         BOOL clipped = FALSE;
-        if (view->GetTextExt(cookie, target, &rect, &clipped) != S_OK || !validAnchor(rect) ||
-            !MonitorFromPoint({rect.left, rect.top}, MONITOR_DEFAULTTONULL)) {
+        if (view->GetTextExt(cookie, target, &rect, &clipped) != S_OK) {
+            return std::nullopt;
+        }
+        if (!validAnchor(rect) || !anchorMonitor(rect)) {
+            if (offscreen) {
+                *offscreen = true;
+            }
             return std::nullopt;
         }
         return rect;
@@ -902,10 +918,11 @@ void KotohaTextService::requestLayout() {
             if (context != context_ || generation != layoutGeneration_) {
                 return S_OK;
             }
-            const auto anchor = readAnchor(cookie, context);
+            bool offscreen = false;
+            const auto anchor = readAnchor(cookie, context, &offscreen);
             if (context == context_ && generation == layoutGeneration_) {
                 layoutPending_ = false;
-                if (anchor) {
+                if (anchor || offscreen) {
                     anchor_ = anchor;
                     refreshCandidates();
                 }
@@ -1084,12 +1101,15 @@ bool KotohaTextService::applyView(ITfContext *context, const std::string &json) 
         return false;
     }
 
-    if (showCandidates && context == context_ && composition_ && generation == layoutGeneration_) {
+    if (showCandidates && context == context_ && composition_) {
         // The first layout notification can arrive inside the write session,
         // before we have candidates to refresh.
         const bool firstPage = candidates_.empty();
         candidates_ = std::move(view.candidates);
         candidateIndex_ = view.candidateIndex;
+        if (generation != layoutGeneration_) {
+            anchor.reset();
+        }
         if (anchor) {
             anchor_ = anchor;
         }
@@ -1373,7 +1393,8 @@ bool KotohaTextService::blockingModifier() const {
            (GetKeyState(VK_RWIN) & 0x8000) != 0;
 }
 
-bool KotohaTextService::asciiFromKey(WPARAM wParam, LPARAM lParam, uint8_t *ascii) const {
+bool KotohaTextService::asciiFromKey(WPARAM wParam, LPARAM lParam, uint8_t *ascii,
+                                     bool consume) const {
     if (!ascii || blockingModifier()) {
         return false;
     }
@@ -1392,6 +1413,12 @@ bool KotohaTextService::asciiFromKey(WPARAM wParam, LPARAM lParam, uint8_t *asci
                     static_cast<int>(chars.size()), preserveState, GetKeyboardLayout(0));
     if (count == 1 && chars[0] >= 0x21 && chars[0] <= 0x7e) {
         *ascii = static_cast<uint8_t>(chars[0]);
+        // A dead key followed by Space can yield an ASCII accent. Advance
+        // keyboard state once, only when the host won't translate the key.
+        if (consume && wParam == VK_SPACE) {
+            ToUnicodeEx(static_cast<UINT>(wParam), scan, keyboard, chars.data(),
+                        static_cast<int>(chars.size()), 0, GetKeyboardLayout(0));
+        }
         return true;
     }
 
@@ -1731,7 +1758,7 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
     }
 
     uint8_t ascii = 0;
-    if (asciiFromKey(wParam, lParam, &ascii)) {
+    if (asciiFromKey(wParam, lParam, &ascii, true)) {
         if (selecting && ascii >= '1' && ascii <= '9') {
             const auto target = visibleCandidateIndex(context, ascii);
             return !blocked && target && applyCandidateSelection(context, *target);

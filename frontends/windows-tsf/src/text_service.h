@@ -126,7 +126,8 @@ private:
     void clearCandidates();
     void refreshCandidates();
     void requestLayout();
-    std::optional<RECT> readAnchor(TfEditCookie cookie, ITfContext *context);
+    std::optional<RECT> readAnchor(TfEditCookie cookie, ITfContext *context,
+                                   bool *offscreen = nullptr);
     void commitOnFocusLoss(bool async);
 
     bool ensureEngineAndSession();
@@ -139,7 +140,7 @@ private:
     const CandidatePage *visibleCandidatePage(ITfContext *context) const;
     std::optional<size_t> visibleCandidateIndex(ITfContext *context, uint8_t digit) const;
     uint32_t mozcCtrlShortcut(WPARAM wParam, LPARAM lParam) const;
-    bool asciiFromKey(WPARAM wParam, LPARAM lParam, uint8_t *ascii) const;
+    bool asciiFromKey(WPARAM wParam, LPARAM lParam, uint8_t *ascii, bool consume = false) const;
     bool modifiers(bool *shift, bool *ctrl, bool *alt) const;
     bool blockingModifier() const;
 
