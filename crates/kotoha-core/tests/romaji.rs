@@ -1756,3 +1756,363 @@ fn japanese_sentences_do_not_switch_to_english_mid_word() {
         assert_eq!(romaji_to_hiragana(path), path);
     }
 }
+
+#[test]
+fn broad_products_and_common_english_survive_all_four_contexts() {
+    let words = [
+        "google",
+        "github",
+        "youtube",
+        "discord",
+        "twitter",
+        "instagram",
+        "facebook",
+        "reddit",
+        "tiktok",
+        "amazon",
+        "netflix",
+        "spotify",
+        "steam",
+        "slack",
+        "zoom",
+        "notion",
+        "gmail",
+        "teams",
+        "line",
+        "microsoft",
+        "windows",
+        "macos",
+        "apple",
+        "android",
+        "iphone",
+        "chrome",
+        "firefox",
+        "safari",
+        "vscode",
+        "chatgpt",
+        "openai",
+        "gemini",
+        "claude",
+        "codex",
+        "python",
+        "rust",
+        "docker",
+        "linux",
+        "ubuntu",
+        "javascript",
+        "typescript",
+        "react",
+        "nodejs",
+        "java",
+        "server",
+        "test",
+        "hello",
+        "world",
+        "coffee",
+        "music",
+        "game",
+        "update",
+        "search",
+        "mail",
+        "video",
+        "link",
+        "pdf",
+        "usb",
+        "api",
+        "cpu",
+        "gpu",
+        "sns",
+        "wifi",
+        "html",
+        "css",
+        "sql",
+        "json",
+        "url",
+        "pc",
+        "YouTube",
+        "Discord",
+        "ChatGPT",
+        "GitHub",
+        "Google",
+    ];
+    let contexts = [
+        ("", "dekensaku", "", "でけんさく"),
+        ("saikinha", "dekensaku", "さいきんは", "でけんさく"),
+        ("saikin", "wotsukau", "さいきん", "をつかう"),
+        ("kyouha", "", "きょうは", ""),
+    ];
+    let lexicon = MemoryLexicon::new();
+    for (prefix, suffix, kana_prefix, kana_suffix) in contexts {
+        for word in words {
+            let raw = format!("{prefix}{word}{suffix}");
+            let expected = format!("{kana_prefix}{word}{kana_suffix}");
+            assert_eq!(spans_of(&raw), [word], "{raw}");
+            let mut live = LiveSession::new();
+            type_ascii(&mut live, &lexicon, &raw);
+            let converted = live.convert(&lexicon);
+            assert_eq!(converted.reading, expected, "{raw}");
+            assert!(
+                converted.display_text.contains(word),
+                "{raw}: {:?}",
+                converted.display_text
+            );
+            assert_eq!(live.commit().text, expected, "{raw}");
+        }
+    }
+}
+
+#[test]
+fn unlisted_unambiguous_english_generalizes_across_contexts_and_casing() {
+    let unlisted = [
+        "obsidian",
+        "Obsidian",
+        "minecraft",
+        "Minecraft",
+        "postgres",
+        "Postgres",
+        "kubernetes",
+        "Kubernetes",
+        "photoshop",
+        "Photoshop",
+        "bluetooth",
+        "Bluetooth",
+        "download",
+        "Download",
+        "keyboard",
+        "Keyboard",
+        "password",
+        "Password",
+        "markdown",
+        "Markdown",
+        "backend",
+        "frontend",
+    ];
+    let contexts = [
+        ("", "dekensaku", "", "でけんさく"),
+        ("saikinha", "dekensaku", "さいきんは", "でけんさく"),
+        ("saikin", "wotsukau", "さいきん", "をつかう"),
+        ("kyouha", "", "きょうは", ""),
+    ];
+    let lexicon = MemoryLexicon::new();
+    for (prefix, suffix, kana_prefix, kana_suffix) in contexts {
+        for word in unlisted {
+            let raw = format!("{prefix}{word}{suffix}");
+            let expected = format!("{kana_prefix}{word}{kana_suffix}");
+            assert_eq!(spans_of(&raw), [word], "{raw}");
+            let mut live = LiveSession::new();
+            type_ascii(&mut live, &lexicon, &raw);
+            assert_eq!(live.convert(&lexicon).reading, expected, "{raw}");
+            assert_eq!(live.commit().text, expected, "{raw}");
+        }
+    }
+
+    // Unlisted 3-letter vowelless acronyms and unlisted vowel-ending words.
+    for (raw, span, expected) in [
+        ("rtxdekensaku", "rtx", "rtxでけんさく"),
+        ("saikinhartxdekensaku", "rtx", "さいきんはrtxでけんさく"),
+        ("saikinrtxwotsukau", "rtx", "さいきんrtxをつかう"),
+        ("kyouhartx", "rtx", "きょうはrtx"),
+        ("sdkdekensaku", "sdk", "sdkでけんさく"),
+        ("saikinhasdkdekensaku", "sdk", "さいきんはsdkでけんさく"),
+        ("saikinsdkwotsukau", "sdk", "さいきんsdkをつかう"),
+        ("kyouhasdk", "sdk", "きょうはsdk"),
+        ("upgradedekensaku", "upgrade", "upgradeでけんさく"),
+        ("onlinedekensaku", "online", "onlineでけんさく"),
+        ("offlinedekensaku", "offline", "offlineでけんさく"),
+        ("excludedekensaku", "exclude", "excludeでけんさく"),
+        ("commanddekensaku", "command", "commandでけんさく"),
+        (
+            "saikinhacommanddekensaku",
+            "command",
+            "さいきんはcommandでけんさく",
+        ),
+        (
+            "saikincommandwotsukau",
+            "command",
+            "さいきんcommandをつかう",
+        ),
+        ("korehakyouhaobsidian", "obsidian", "これはきょうはobsidian"),
+        (
+            "korehakyouhaslackdekensaku",
+            "slack",
+            "これはきょうはslackでけんさく",
+        ),
+        ("koredehaobsidian", "obsidian", "これではobsidian"),
+        ("moderndekensaku", "modern", "modernでけんさく"),
+        ("desktopdekensaku", "desktop", "desktopでけんさく"),
+        ("hardwaredekensaku", "hardware", "hardwareでけんさく"),
+        ("softwaredekensaku", "software", "softwareでけんさく"),
+        ("workflowdekensaku", "workflow", "workflowでけんさく"),
+        (
+            "saikinhamoderndekensaku",
+            "modern",
+            "さいきんはmodernでけんさく",
+        ),
+        (
+            "saikinhadesktopdekensaku",
+            "desktop",
+            "さいきんはdesktopでけんさく",
+        ),
+        (
+            "saikinhahardwaredekensaku",
+            "hardware",
+            "さいきんはhardwareでけんさく",
+        ),
+        (
+            "saikinhaworkflowdekensaku",
+            "workflow",
+            "さいきんはworkflowでけんさく",
+        ),
+        ("automaticdekensaku", "automatic", "automaticでけんさく"),
+        ("kyouhadestroy", "destroy", "きょうはdestroy"),
+        ("kyouhainternet", "internet", "きょうはinternet"),
+        ("kyouhaterminal", "terminal", "きょうはterminal"),
+        ("kyouhaprovider", "provider", "きょうはprovider"),
+        ("internetdekensaku", "internet", "internetでけんさく"),
+        ("terminalwotsukau", "terminal", "terminalをつかう"),
+        ("containerdekensaku", "container", "containerでけんさく"),
+        (
+            "saikincontainerwotsukau",
+            "container",
+            "さいきんcontainerをつかう",
+        ),
+        ("generatordekensaku", "generator", "generatorでけんさく"),
+        (
+            "saikingeneratorwotsukau",
+            "generator",
+            "さいきんgeneratorをつかう",
+        ),
+        ("discordde", "discord", "discordで"),
+        ("Discordde", "Discord", "Discordで"),
+        ("androidde", "android", "androidで"),
+        ("worldde", "world", "worldで"),
+        ("pythonno", "python", "pythonの"),
+        ("amazonno", "amazon", "amazonの"),
+        ("windowsha", "windows", "windowsは"),
+        ("slackkara", "slack", "slackから"),
+        ("rustto", "rust", "rustと"),
+    ] {
+        assert_eq!(spans_of(raw), [span], "{raw}");
+        assert_mixed_typing(raw, expected, None);
+    }
+}
+
+#[test]
+fn ambiguous_ai_and_native_japanese_stay_kana_while_uppercase_ai_stays_ascii() {
+    let lexicon = MemoryLexicon::new();
+    for (raw, expected) in [
+        ("ai", "あい"),
+        ("aidekensaku", "あいでけんさく"),
+        ("saikinhaaidekensaku", "さいきんはあいでけんさく"),
+        ("saikinaiwotsukau", "さいきないをつかう"),
+        ("kyouhaai", "きょうはあい"),
+        ("togame", "とがめ"),
+        ("togameru", "とがめる"),
+        ("hagemini", "はげみに"),
+        ("hageminisuru", "はげみにする"),
+        ("hagemininaru", "はげみになる"),
+        ("gamen", "がめん"),
+        ("gametsui", "がめつい"),
+        ("nagameru", "ながめる"),
+        ("kagame", "かがめ"),
+        ("chottodesu", "ちょっとです"),
+        ("shuttou", "しゅっとう"),
+        ("shissuru", "しっする"),
+        ("shittodesu", "しっとです"),
+        ("kesshite", "けっして"),
+        ("kesshita", "けっした"),
+        ("zasshi", "ざっし"),
+        ("isshoni", "いっしょに"),
+        ("shuppatsusuru", "しゅっぱつする"),
+        ("setsumeisuru", "せつめいする"),
+        ("kaiketsusuru", "かいけつする"),
+        ("shitsumon", "しつもん"),
+        ("hitsuyou", "ひつよう"),
+        ("nihonoshirase", "にほのしらせ"),
+        ("saikinoshiete", "さいきのしえて"),
+        ("saikinokashi", "さいきのかし"),
+        ("kyouhamondai", "きょうはもんだい"),
+        ("saikinyoubi", "さいきにょうび"),
+        ("saikinanata", "さいきななた"),
+        ("jikanai", "じかない"),
+        ("vaiorinwo", "ゔぁいおりんを"),
+        ("evangerionwo", "えゔぁんげりおんを"),
+        ("faitowo", "ふぁいとを"),
+        ("Kyouha", "きょうは"),
+        ("Anatade", "あなたで"),
+    ] {
+        assert!(spans_of(raw).is_empty(), "{raw}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, raw);
+        assert_eq!(live.convert(&lexicon).reading, expected, "{raw}");
+        assert_eq!(live.commit().text, expected, "{raw}");
+    }
+
+    // Uppercase AI stays ASCII in every context.
+    for (raw, expected) in [
+        ("AI", "AI"),
+        ("AIdekensaku", "AIでけんさく"),
+        ("saikinhaAIdekensaku", "さいきんはAIでけんさく"),
+        ("saikinAIwotsukau", "さいきんAIをつかう"),
+        ("kyouhaAI", "きょうはAI"),
+    ] {
+        assert_eq!(spans_of(raw), ["AI"], "{raw}");
+        assert_mixed_typing(raw, expected, None);
+    }
+
+    // Live typing a Japanese verb never flashes English on a pending consonant.
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, "kyouhatabemashita");
+    assert_eq!(
+        steps["kyouhatabemashit".len() - 1].reading,
+        "きょうはたべまし"
+    );
+    assert_eq!(steps["kyouhatabemashit".len() - 1].pending_romaji, "t");
+    assert_eq!(steps.last().expect("typed").reading, "きょうはたべました");
+
+    // Standalone unlisted lowercase English stems without Japanese followers stay unsplit.
+    for word in [
+        "opening",
+        "pointing",
+        "painting",
+        "meaning",
+        "happening",
+        "reasoning",
+        "exclude",
+        "offline",
+        "upgrade",
+    ] {
+        assert!(spans_of(word).is_empty(), "{word}");
+    }
+
+    // Options still control auto_english_mix and www_literal cleanly.
+    let no_mix = RomajiOptions {
+        auto_english_mix: false,
+        ..RomajiOptions::default()
+    };
+    assert_eq!(
+        romaji_to_hiragana_with_options("Discorddekensaku", no_mix),
+        "ぢsこrっでけんさく"
+    );
+    assert_eq!(
+        romaji_to_hiragana_with_options("YouTubedekensaku", no_mix),
+        "ようつべでけんさく"
+    );
+    assert!(spans_of("kyouhawww").is_empty());
+    assert!(spans_of("wwwdekensaku").is_empty());
+}
+
+#[test]
+fn bounded_scanning_handles_long_mixed_and_japanese_inputs() {
+    let repeated_particles = format!("saikin{}discorddekensaku", "ha".repeat(20));
+    assert_eq!(spans_of(&repeated_particles), ["discord"]);
+
+    let repeated_unlisted = format!("saikin{}obsidiandekensaku", "ha".repeat(20));
+    assert_eq!(spans_of(&repeated_unlisted), ["obsidian"]);
+
+    let long_unlisted = format!("kyouha{}", "bcdfg".repeat(12));
+    assert!(spans_of(&long_unlisted).is_empty());
+
+    let long_japanese = "kyouhaiitenkidesunotokorode".repeat(6);
+    assert!(spans_of(&long_japanese).is_empty());
+}
