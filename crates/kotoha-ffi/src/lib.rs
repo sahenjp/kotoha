@@ -671,6 +671,32 @@ impl KotohaSession {
         snapshot
     }
 
+    /// Removes learned entries that are only strict substrings of a reading
+    /// the compiled dictionary can already convert as one word.
+    fn remove_strict_substring_history(snapshot: &mut ContextSnapshot, reading: &str) {
+        let substring_keys: Vec<(String, String)> = snapshot
+            .history_boosts
+            .keys()
+            .filter(|(key_reading, _)| {
+                !key_reading.is_empty()
+                    && key_reading != reading
+                    && reading.contains(key_reading.as_str())
+            })
+            .cloned()
+            .collect();
+        if substring_keys.is_empty() {
+            return;
+        }
+        snapshot.dynamic_entries.retain(|entry| {
+            !substring_keys
+                .iter()
+                .any(|(reading, surface)| entry.reading == *reading && entry.surface == *surface)
+        });
+        snapshot
+            .history_boosts
+            .retain(|key, _| !substring_keys.contains(key));
+    }
+
     /// Applies an edit through the dictionary merged with the context
     /// snapshot, and returns the snapshot so callers can reuse it. The snapshot
     /// is shared, not cloned, so the async request builder reads it for free.
@@ -682,7 +708,11 @@ impl KotohaSession {
         self.pending_request = None;
         self.selected_prediction_reading = None;
         self.selected_context_prediction = None;
-        let snapshot = Arc::new(self.snapshot_for(reading));
+        let mut snapshot = self.snapshot_for(reading);
+        if !self.dict.exact_lookup(reading).is_empty() {
+            Self::remove_strict_substring_history(&mut snapshot, reading);
+        }
+        let snapshot = Arc::new(snapshot);
         let dict = Arc::clone(&self.dict);
         let lexicon = ContextLexicon::new_with_datetime(
             dict.as_ref(),
@@ -5613,6 +5643,78 @@ mod tests {
             for view in [live, selecting] {
                 assert!(candidate_position(&view, "通りました").is_none(), "{view}");
             }
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn regression_exact_dictionary_entries_block_false_particle_history_boundaries() {
+        let mut entries = fixture_entries();
+        entries.extend([
+            InputEntry::new("ほう", "砲", 1, 1, 100),
+            InputEntry::new("が", "が", 2, 2, 0),
+            InputEntry::new("く", "く", 2, 2, 0),
+            InputEntry::new("も", "も", 2, 2, 0),
+            InputEntry::new("に", "に", 2, 2, 0),
+            InputEntry::new("ん", "ん", 2, 2, 0),
+            InputEntry::new("ほうがく", "方角", 1, 1, 100),
+            InputEntry::new("ほうもん", "訪問", 1, 1, 100),
+            InputEntry::new("ほうにん", "放任", 1, 1, 100),
+        ]);
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+        unsafe {
+            (*session).record_commit("ほう", "砲", false);
+            (*session).record_commit("ほう", "砲", true);
+            let key = || ("ほう".to_owned(), "砲".to_owned());
+            for (reading, expected) in [
+                ("ほうがく", "方角"),
+                ("ほうもん", "訪問"),
+                ("ほうにん", "放任"),
+            ] {
+                (*session).reset_live();
+                let snapshot = (*session).apply_edit(reading, |live, lexicon| {
+                    live.push_kana(reading, lexicon);
+                    live.convert(lexicon);
+                });
+                assert_eq!((*session).live.view().display_text, expected);
+                assert!(
+                    snapshot
+                        .dynamic_entries
+                        .iter()
+                        .all(|entry| !(entry.reading == "ほう" && entry.surface == "砲")),
+                    "substring history remained in {reading}: {:?}",
+                    snapshot.dynamic_entries
+                );
+                assert!(
+                    !snapshot.history_boosts.contains_key(&key()),
+                    "substring boost remained in {reading}"
+                );
+            }
+
+            let exact = (*session).apply_edit("ほう", |_, _| {});
+            assert!(
+                exact
+                    .dynamic_entries
+                    .iter()
+                    .any(|entry| entry.reading == "ほう" && entry.surface == "砲"),
+                "exact history must survive"
+            );
+            assert!(exact.history_boosts.contains_key(&key()));
+
+            let without_exact_word = (*session).apply_edit("ほうがすき", |_, _| {});
+            assert!(
+                without_exact_word
+                    .dynamic_entries
+                    .iter()
+                    .any(|entry| entry.reading == "ほう" && entry.surface == "砲"),
+                "a real particle boundary keeps working when no whole-word entry exists"
+            );
+            assert!(without_exact_word.history_boosts.contains_key(&key()));
+
             kotoha_session_free(session);
             kotoha_engine_free(engine);
         }
