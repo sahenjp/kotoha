@@ -33,6 +33,25 @@ int main() {
     assert(!popupPosition(Rect{20, 30, 40, 50}, work, 300, 1800, 4));
     assert(!popupPosition(Rect{0, 200, 500, 230}, Rect{0, 40, 500, 440}, 300, 360, 4));
     assert(!popupPosition(Rect{-600, 200, -600, 230}, work, 300, 200, 4));
+    // Reported three-row popup including its footer, at the bottom of Discord.
+    constexpr Rect caret{400, 1020, 400, 1030};
+    constexpr Rect line{260, 1010, 400, 1040};
+    constexpr auto full = compositionAnchor(caret, line);
+    constexpr auto footer = popupPosition(full, work, 210, 134, 4);
+    static_assert(footer && footer->y + 134 == line.top - 4);
+    static_assert(full.bottom == line.bottom);
+    constexpr auto wrapped = compositionAnchor(caret, Rect{20, 980, 900, 1040});
+    static_assert(wrapped.left == caret.left && wrapped.top == caret.top);
+    static_assert(compositionAnchor(caret, Rect{20, 1010, 150, 1040}).left == caret.left);
+    static_assert(compositionAnchor(caret, Rect{260, 990, 400, 1020}).top == caret.top);
+
+    constexpr Rect shortWork{0, 0, 500, 200};
+    constexpr auto sideAnchor = compositionAnchor(Rect{280, 95, 280, 105}, Rect{230, 85, 330, 115});
+    constexpr auto side = popupPosition(sideAnchor, shortWork, 210, 134, 4);
+    static_assert(side && side->x + 210 == 230 - 4 && side->y + 134 == shortWork.bottom);
+    constexpr auto clipped = compositionAnchor(Rect{280, 95, 280, 105}, Rect{-10, 85, 330, 115});
+    static_assert(!popupPosition(clipped, shortWork, 210, 134, 4));
+
     int checked = 0;
     for (int dpi : {96, 120, 144, 192}) {
         const int width = 300 * dpi / 96;

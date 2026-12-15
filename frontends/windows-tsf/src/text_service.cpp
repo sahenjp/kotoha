@@ -875,8 +875,7 @@ std::optional<RECT> KotohaTextService::readAnchor(TfEditCookie cookie, ITfContex
         return rect;
     };
 
-    // Prefer the caret line in wrapped text. Some stores can only measure a
-    // non-empty range, so also try the composition before waiting for layout.
+    // Measure the selection only when it belongs to this composition.
     std::optional<RECT> anchor;
     TF_SELECTION selection{};
     ULONG fetched = 0;
@@ -891,8 +890,12 @@ std::optional<RECT> KotohaTextService::readAnchor(TfEditCookie cookie, ITfContex
         }
         selection.range->Release();
     }
-    if (!anchor) {
-        anchor = extent(range);
+    if (const auto text = extent(range)) {
+        if (!anchor) {
+            anchor = text;
+        } else if (anchorMonitor(*anchor) == anchorMonitor(*text)) {
+            anchor = compositionAnchor(*anchor, *text);
+        }
     }
     view->Release();
     range->Release();

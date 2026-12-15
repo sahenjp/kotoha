@@ -13,6 +13,26 @@ template <class Rect> constexpr bool validAnchor(const Rect &rect) {
            (rect.left != 0 || rect.top != 0);
 }
 
+// A store may report only a short insertion bar inside a taller text line.
+// Protect the full line even when the popup has to go beside the composition.
+template <class Rect> constexpr Rect compositionAnchor(Rect caret, Rect text) {
+    using Coord = std::int64_t;
+    if (!validAnchor(text) || caret.right < text.left || text.right < caret.left ||
+        caret.bottom <= text.top || text.bottom <= caret.top) {
+        return caret;
+    }
+    const Rect bounds{std::min(caret.left, text.left), std::min(caret.top, text.top),
+                      std::max(caret.right, text.right), std::max(caret.bottom, text.bottom)};
+    // Allow line padding and a 30 px line with a short caret. Larger spans
+    // usually cover wrapped lines, where the caret is the better anchor.
+    const Coord caretHeight = Coord(caret.bottom) - caret.top;
+    if (Coord(bounds.bottom) - bounds.top > std::max<Coord>(32, caretHeight * 3 / 2) ||
+        !validAnchor(bounds)) {
+        return caret;
+    }
+    return bounds;
+}
+
 struct PopupPosition {
     long x;
     long y;
