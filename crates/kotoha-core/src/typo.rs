@@ -135,11 +135,25 @@ fn push_unique_string(values: &mut Vec<String>, value: String) {
 }
 
 const COMMON_PHRASE_TYPOS: &[(&[&str], &[&str])] = &[
-    (&["konnciha", "konnitiha", "konitiha"], &["こんにちは"]),
+    (
+        &[
+            "konnciha",
+            "konnitiha",
+            "konnichiha",
+            "konnitiwa",
+            "konnichiwa",
+            "konitiha",
+        ],
+        &["こんにちは"],
+    ),
     (&["kkonnitiha"], &["こんいちは", "こんにちは"]),
     (&["arigtaou", "arigatuo", "arigatoo"], &["ありがとう"]),
+    (&["gozaimau", "gozaimsau"], &["ございます"]),
     (&["ohyaou", "ohayuo", "ohayoo"], &["おはよう"]),
-    (&["yorosiku", "yoroshku", "yorisiku"], &["よろしく"]),
+    (
+        &["yorosiku", "yoroshku", "yorisiku", "yorokusi"],
+        &["よろしく"],
+    ),
     (
         &["otsukaresama", "otukaresama"],
         &["お疲れ様", "おつかれさま"],
@@ -237,7 +251,132 @@ pub(crate) fn generate_kana_typo_candidates_with_baseline(
     corrections
 }
 
-fn exact_lookup_exists(lexicon: &dyn Lexicon, reading: &str) -> bool {
+/// Returns typo corrections considering both the composed kana reading and the
+/// original romaji keys. The romaji path is what reaches transposed or missing
+/// letters before they become kana (`arigtaou` -> `ありがとう`); the kana path
+/// covers small-kana, dakuten, and ordering mistakes after composition.
+pub(crate) fn generate_typo_correction_candidates_with_baseline(
+    lexicon: &dyn Lexicon,
+    reading: &str,
+    raw_ascii: Option<&str>,
+    max_candidates: usize,
+    baseline: Option<(i64, bool)>,
+) -> Vec<(String, String, i64)> {
+    let mut corrections =
+        generate_kana_typo_candidates_with_baseline(lexicon, reading, max_candidates, baseline);
+    if max_candidates == 0 {
+        return corrections;
+    }
+
+    let Some(raw_ascii) = raw_ascii else {
+        corrections.truncate(max_candidates);
+        return corrections;
+    };
+    if raw_ascii.is_empty() || !raw_ascii.is_ascii() || raw_ascii.len() > 48 {
+        corrections.truncate(max_candidates);
+        return corrections;
+    }
+
+    let (original_cost, original_has_unknown) = baseline.unwrap_or_else(|| {
+        let original_path = Lattice
+            .convert_nbest(lexicon, reading, 1, ConvertOptions::default())
+            .into_iter()
+            .next();
+        (
+            original_path
+                .as_ref()
+                .map_or(i64::MAX / 4, |path| path.total_cost),
+            original_path
+                .as_ref()
+                .is_none_or(|path| path.nodes.iter().any(|node| node.is_unknown)),
+        )
+    });
+
+    for corrected_reading in normalize_romaji_typos(raw_ascii).into_iter().skip(1) {
+        if corrected_reading == reading
+            || corrected_reading.chars().count() > 16
+            || !corrected_reading.chars().all(is_hiragana_char)
+            || corrections
+                .iter()
+                .any(|(existing_reading, _, _)| existing_reading == &corrected_reading)
+        {
+            continue;
+        }
+        let Some(path) = Lattice
+            .convert_nbest(lexicon, &corrected_reading, 1, ConvertOptions::default())
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        if path.nodes.iter().any(|node| node.is_unknown) {
+            continue;
+        }
+        let significantly_better = path.total_cost + SIGNIFICANT_COST_MARGIN < original_cost;
+        let known = is_known_romaji_typo_correction(Some(raw_ascii), &corrected_reading);
+        if !(known || original_has_unknown || significantly_better) {
+            continue;
+        }
+        if !path.surface.is_empty()
+            && !corrections
+                .iter()
+                .any(|(_, existing_surface, _)| existing_surface == &path.surface)
+        {
+            corrections.push((corrected_reading, path.surface, path.total_cost));
+        }
+    }
+
+    // A learned fragment can make a split path cheaper than an exact word
+    // even for the corrected reading. Keep the word's own spelling available.
+    if !exact_lookup_exists(lexicon, reading) {
+        let mut words = Vec::new();
+        for (candidate, _, _) in &corrections {
+            lexicon.visit_prefix_matches(candidate, &mut |len, entry| {
+                if len == candidate.len() && !entry.surface.is_empty() {
+                    words.push((
+                        candidate.clone(),
+                        entry.surface.to_owned(),
+                        i64::from(entry.cost),
+                    ));
+                }
+            });
+        }
+        words.sort_by_key(|item| item.2);
+        words.truncate(3);
+        for word in words {
+            if !corrections.iter().any(|item| item.1 == word.1) {
+                corrections.push(word);
+            }
+        }
+    }
+    corrections.sort_by_key(|(candidate, _, cost)| {
+        (
+            !is_known_romaji_typo_correction(Some(raw_ascii), candidate),
+            *cost,
+        )
+    });
+    corrections.truncate(max_candidates);
+    corrections
+}
+
+/// Whether this corrected reading comes from an explicit high-confidence
+/// romaji typo rule rather than a speculative adjacent-key rewrite.
+pub(crate) fn is_known_romaji_typo_correction(
+    raw_ascii: Option<&str>,
+    corrected_reading: &str,
+) -> bool {
+    let Some(raw_ascii) = raw_ascii else {
+        return false;
+    };
+    COMMON_PHRASE_TYPOS.iter().any(|(inputs, corrections)| {
+        inputs
+            .iter()
+            .any(|input| input.eq_ignore_ascii_case(raw_ascii))
+            && corrections.contains(&corrected_reading)
+    })
+}
+
+pub(crate) fn exact_lookup_exists(lexicon: &dyn Lexicon, reading: &str) -> bool {
     let byte_len = reading.len();
     let mut found = false;
     lexicon.visit_prefix_matches(reading, &mut |len, entry| {

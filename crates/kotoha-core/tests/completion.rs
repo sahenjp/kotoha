@@ -117,3 +117,156 @@ fn typo_correction_can_be_disabled_and_new_options_default_enabled() {
             .any(|candidate| candidate == "やっぱり")
     );
 }
+
+fn type_ascii(session: &mut LiveSession, lexicon: &MemoryLexicon, input: &str) {
+    for ch in input.chars() {
+        session.push_ascii(ch, lexicon);
+    }
+}
+
+fn typo_target_lexicon() -> MemoryLexicon {
+    let mut lexicon = MemoryLexicon::new();
+    for (reading, surface) in [
+        ("やっぱり", "やっぱり"),
+        ("よろしく", "よろしく"),
+        ("しゃしん", "写真"),
+        ("こんにちは", "こんにちは"),
+        ("ありがとう", "ありがとう"),
+        ("おはよう", "おはよう"),
+    ] {
+        lexicon.insert(reading, surface, 1, 1, 100);
+    }
+    // High-cost partial words make the mistyped original a valid but much
+    // worse multi-segment path, matching the shape of the real dictionary.
+    for reading in [
+        "や", "ぱり", "よろ", "くし", "しや", "しん", "こん", "いち", "は", "わ", "あり", "た",
+        "おう", "おは", "ゆお",
+    ] {
+        lexicon.insert(reading, reading, 1, 1, 5_000);
+    }
+    lexicon.set_segment_boundary(1, 1, true);
+    lexicon
+}
+
+#[test]
+fn typo_corrections_are_reachable_in_live_and_selection_popups() {
+    let lexicon = typo_target_lexicon();
+    for (input, expected) in [
+        ("yapari", "やっぱり"),
+        ("yorokusi", "よろしく"),
+        ("siyasinn", "写真"),
+        ("konnitiha", "こんにちは"),
+        ("konnichiha", "こんにちは"),
+        ("konnitiwa", "こんにちは"),
+        ("arigtaou", "ありがとう"),
+        ("ohayuo", "おはよう"),
+    ] {
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, input);
+        let live_view = live.view();
+        let live_rank = live_view
+            .candidates
+            .iter()
+            .position(|candidate| candidate == expected)
+            .unwrap_or_else(|| {
+                panic!("{input} live misses {expected}: {:?}", live_view.candidates)
+            });
+        assert!(live_rank < 9, "{input} live rank {live_rank}");
+
+        let selected = live.convert(&lexicon);
+        let selected_rank = selected
+            .candidates
+            .iter()
+            .position(|candidate| candidate == expected)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{input} selection misses {expected}: {:?}",
+                    selected.candidates
+                )
+            });
+        assert!(selected_rank < 9, "{input} selection rank {selected_rank}");
+        assert_eq!(selected.candidates[0], selected.display_text);
+    }
+}
+
+#[test]
+fn correction_keeps_whole_word_when_a_learned_fragment_is_cheaper() {
+    let mut lexicon = typo_target_lexicon();
+    lexicon.insert("しゃ", "者", 1, 1, -12_000);
+    lexicon.insert("しん", "新", 1, 1, -12_000);
+    lexicon.insert("こん", "今", 1, 1, -12_000);
+    for (keys, expected) in [("siyasinn", "写真"), ("konnitiwa", "こんにちは")] {
+        let mut session = LiveSession::new();
+        type_ascii(&mut session, &lexicon, keys);
+        let view = session.convert(&lexicon);
+        assert!(
+            view.candidates.iter().take(9).any(|item| item == expected),
+            "{keys}: {:?}",
+            view.candidates
+        );
+    }
+}
+
+#[test]
+fn typo_collapse_covers_a_multi_segment_mistake_as_one_replacement() {
+    let lexicon = typo_target_lexicon();
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "yapari");
+    let view = live.convert(&lexicon);
+    assert_eq!(view.segments.len(), 1);
+    assert_eq!(view.segments[0].reading, "やぱり");
+    assert!(
+        view.candidates
+            .iter()
+            .take(9)
+            .any(|item| item == "やっぱり")
+    );
+}
+
+#[test]
+fn valid_homophone_input_keeps_exact_conversion_ranks() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("ひほう", "秘宝", 1, 1, 1_000);
+    lexicon.insert("ひほう", "秘法", 1, 1, 1_100);
+    lexicon.insert("ひほう", "悲報", 1, 1, 1_200);
+    lexicon.insert("ひぼう", "誹謗", 1, 1, 950);
+
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "hihou");
+    let view = live.convert(&lexicon);
+    assert_eq!(view.candidates[..3], ["秘宝", "秘法", "悲報"]);
+    assert_eq!(view.display_text, "秘宝");
+}
+
+#[test]
+fn coincidental_romaji_transposition_does_not_collapse_a_normal_sentence() {
+    let mut lexicon = MemoryLexicon::new();
+    for (reading, surface, cost) in [
+        ("あしたは", "明日は", 4_000),
+        ("あめ", "雨", 4_000),
+        ("が", "が", 500),
+        ("ふる", "フル", 1_000),
+        ("め", "目", 100),
+    ] {
+        lexicon.insert(reading, surface, 1, 1, cost);
+    }
+    lexicon.set_segment_boundary(1, 1, true);
+
+    let mut live = LiveSession::new();
+    type_ascii(&mut live, &lexicon, "ashitahaamegafuru");
+    let view = live.convert(&lexicon);
+    assert_eq!(view.display_text, "明日は雨がフル");
+    assert!(
+        view.segments.len() > 1,
+        "ordinary sentence collapsed: {:?}",
+        view.segments
+    );
+    assert!(
+        view.candidates
+            .iter()
+            .take(9)
+            .all(|candidate| candidate != "明日は目がフル"),
+        "coincidental typo rewrite is visible in the popup: {:?}",
+        view.candidates
+    );
+}

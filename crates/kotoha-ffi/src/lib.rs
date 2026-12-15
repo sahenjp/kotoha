@@ -1134,13 +1134,25 @@ impl KotohaSession {
         }
         let reading = view.reading.clone();
         let short_literal = short_live_kana_reading(&view.reading);
+        // A whole-reading core segment carries typo corrections in addition to
+        // the lattice alternatives. Multi-segment candidates are scoped to the
+        // focused bunsetsu and must not be presented as whole-composition text.
+        let conversion_candidates = if view.segments.len() == 1
+            && view.segments[0].start == 0
+            && view.segments[0].end == view.reading.len()
+            && !view.candidates.is_empty()
+        {
+            view.candidates.as_slice()
+        } else {
+            self.whole_candidates.as_slice()
+        };
         let exact = if let Some(presentation) = self.active_presentation(view.revision) {
             presentation.surface.clone()
         } else if self.selected_prediction_reading.is_some() || short_literal {
             active_display_text(view)
         } else {
             self.cached_neural_surface(&reading)
-                .or_else(|| self.whole_candidates.first().cloned())
+                .or_else(|| conversion_candidates.first().cloned())
                 .unwrap_or_else(|| reading.clone())
         };
         let mut suggestions = vec![(exact, reading.clone())];
@@ -1151,7 +1163,7 @@ impl KotohaSession {
         } else {
             2
         };
-        for surface in self.whole_candidates.iter().take(leading) {
+        for surface in conversion_candidates.iter().take(leading) {
             if suggestions.iter().any(|(existing, _)| existing == surface) {
                 continue;
             }
@@ -1202,7 +1214,7 @@ impl KotohaSession {
                 }
             }
         }
-        for surface in &self.whole_candidates {
+        for surface in conversion_candidates {
             if suggestions.iter().any(|(existing, _)| existing == surface) {
                 continue;
             }
@@ -7159,5 +7171,57 @@ mod tests {
         );
         assert!(path.ends_with("mozc.kdict"), "{path} names the dictionary");
         assert!(!unsafe { kotoha_engine_has_neural(ptr::null()) });
+    }
+    #[test]
+    fn typo_corrections_are_visible_in_live_and_convert_fast_popups() {
+        let mut entries = Vec::new();
+        for (reading, surface) in [
+            ("やっぱり", "やっぱり"),
+            ("よろしく", "よろしく"),
+            ("しゃしん", "写真"),
+            ("こんにちは", "こんにちは"),
+            ("ありがとう", "ありがとう"),
+            ("おはよう", "おはよう"),
+        ] {
+            entries.push(InputEntry::new(reading, surface, 1, 1, 100));
+        }
+        for reading in [
+            "や", "ぱり", "よろ", "くし", "しや", "しん", "こん", "いち", "は", "わ", "あり", "た",
+            "おう", "おは", "ゆお",
+        ] {
+            entries.push(InputEntry::new(reading, reading, 1, 1, 5_000));
+        }
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+
+        for (input, expected) in [
+            ("yapari", "やっぱり"),
+            ("yorokusi", "よろしく"),
+            ("siyasinn", "写真"),
+            ("konnitiha", "こんにちは"),
+            ("konnichiha", "こんにちは"),
+            ("konnitiwa", "こんにちは"),
+            ("arigtaou", "ありがとう"),
+            ("ohayuo", "おはよう"),
+        ] {
+            let session = session_for(engine);
+            let typed = unsafe { type_text(session, input) };
+            let live_rank = candidate_position(&typed, expected)
+                .unwrap_or_else(|| panic!("{input} live popup misses {expected}: {typed}"));
+            assert!(live_rank < 9, "{input} live rank {live_rank}");
+
+            let converted = unsafe { take_json(kotoha_session_convert_fast(session)) };
+            let converted_rank = candidate_position(&converted, expected).unwrap_or_else(|| {
+                panic!("{input} convert_fast popup misses {expected}: {converted}")
+            });
+            assert!(
+                converted_rank < 9,
+                "{input} convert_fast rank {converted_rank}"
+            );
+            unsafe { kotoha_session_free(session) };
+        }
+
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(path);
     }
 }

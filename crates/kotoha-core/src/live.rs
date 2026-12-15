@@ -2,12 +2,17 @@
 
 use crate::lattice::{ConvertOptions, DynamicEntry, Lattice};
 use crate::lexicon::Lexicon;
-use crate::romaji::{Composition, RomajiOptions, romaji_to_hiragana_with_options};
+use crate::romaji::{
+    Composition, RomajiOptions, hira_to_kata, kata_to_hira, romaji_to_hiragana_with_options,
+};
 use crate::segmenter::{
     BoundaryInference, DEFAULT_ALTERNATIVES, Segment, SegmentCandidates, align_surface_segments,
     collect_candidates,
 };
-use crate::typo::generate_kana_typo_candidates_with_baseline;
+use crate::typo::{
+    exact_lookup_exists, generate_typo_correction_candidates_with_baseline,
+    is_known_romaji_typo_correction,
+};
 use serde::Serialize;
 use std::ops::Range;
 
@@ -311,8 +316,10 @@ fn build_segments(
                     append_typo_correction_candidates(
                         lexicon,
                         reading,
+                        composition.raw_for(0..reading.len()).as_deref(),
                         path.total_cost,
                         has_unknown,
+                        options.clone(),
                         &mut choices,
                     );
                 }
@@ -325,34 +332,107 @@ fn build_segments(
 fn append_typo_correction_candidates(
     lexicon: &dyn Lexicon,
     reading: &str,
+    raw_ascii: Option<&str>,
     original_cost: i64,
     original_has_unknown: bool,
-    choices: &mut [Choice],
+    options: ConvertOptions<'_>,
+    choices: &mut Vec<Choice>,
 ) {
-    if choices.len() != 1 {
+    if choices.is_empty() {
         return;
     }
-    let corrections = generate_kana_typo_candidates_with_baseline(
+    let corrections = generate_typo_correction_candidates_with_baseline(
         lexicon,
         reading,
+        raw_ascii,
         4,
         Some((original_cost, original_has_unknown)),
     );
     if corrections.is_empty() {
         return;
     }
-    let choice = &mut choices[0];
-    let correction_surfaces: Vec<String> = corrections
-        .into_iter()
-        .map(|(_, surface, _)| surface)
-        .filter(|surface| {
-            !surface.is_empty() && !choice.group.candidates.iter().any(|item| item == surface)
-        })
-        .collect();
-    if correction_surfaces.is_empty() {
+    // Learned fragments can be cheaper than a whole word. Keep clean
+    // homophones in order and avoid collapsing ordinary sentences.
+    let original_is_exact_word = exact_lookup_exists(lexicon, reading);
+    let strong_correction = corrections.iter().any(|(corrected_reading, _, cost)| {
+        let statistically_better = original_has_unknown || cost + 1_000 < original_cost;
+        is_known_romaji_typo_correction(raw_ascii, corrected_reading)
+            || (exact_lookup_exists(lexicon, corrected_reading) || reading.chars().count() <= 8)
+                && (!original_is_exact_word || statistically_better)
+    });
+
+    if choices.len() != 1 {
+        if !strong_correction || !options.forced_boundaries.is_empty() {
+            return;
+        }
+        let original_surface: String = choices.iter().map(Choice::surface).collect();
+        let mut candidates = vec![original_surface.clone()];
+        for surface in Lattice
+            .convert_nbest(lexicon, reading, DEFAULT_ALTERNATIVES, options)
+            .into_iter()
+            .map(|path| path.surface)
+        {
+            push_unique_live_candidate(&mut candidates, surface);
+        }
+        let hira = kata_to_hira(reading);
+        push_unique_live_candidate(&mut candidates, hira.clone());
+        push_unique_live_candidate(&mut candidates, hira_to_kata(&hira));
+        if let Some(raw) = raw_ascii {
+            push_unique_live_candidate(&mut candidates, raw.to_owned());
+        }
+        insert_priority_corrections(&mut candidates, &corrections);
+        *choices = vec![Choice {
+            group: SegmentCandidates {
+                segment: Segment {
+                    start: 0,
+                    end: reading.len(),
+                    reading: reading.to_owned(),
+                    surface: original_surface,
+                },
+                candidates,
+            },
+            selected: 0,
+        }];
         return;
     }
-    choice.group.candidates.extend(correction_surfaces);
+
+    let choice = &mut choices[0];
+    if strong_correction {
+        insert_priority_corrections(&mut choice.group.candidates, &corrections);
+    } else {
+        for (_, surface, _) in &corrections {
+            push_unique_live_candidate(&mut choice.group.candidates, surface.clone());
+        }
+    }
+}
+
+fn push_unique_live_candidate(candidates: &mut Vec<String>, surface: String) {
+    if !surface.is_empty() && !candidates.iter().any(|item| item == &surface) {
+        candidates.push(surface);
+    }
+}
+
+/// Places statistically strong corrections inside the nine-candidate popup
+/// without disturbing the original top candidate. Corrections that already
+/// have a visible rank stay there; buried ones move just behind the original.
+fn insert_priority_corrections(
+    candidates: &mut Vec<String>,
+    corrections: &[(String, String, i64)],
+) {
+    let mut insert_at = 1.min(candidates.len());
+    for (_, surface, _) in corrections {
+        if surface.is_empty() {
+            continue;
+        }
+        if let Some(existing) = candidates.iter().position(|item| item == surface) {
+            if existing < 9 {
+                continue;
+            }
+            candidates.remove(existing);
+        }
+        candidates.insert(insert_at.min(candidates.len()), surface.clone());
+        insert_at += 1;
+    }
 }
 
 #[derive(Debug, Default)]
