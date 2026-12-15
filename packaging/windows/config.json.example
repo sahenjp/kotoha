@@ -1,5 +1,5 @@
 {
-  "dict_path": "~/kotoha/mozc.kdict",
+  "dict_path": null,
   "model_path": null,
   "prompt_format": "auto",
   "ngl": 99,

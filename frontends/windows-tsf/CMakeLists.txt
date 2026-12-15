@@ -89,3 +89,19 @@ set_target_properties(kotoha_tsf PROPERTIES
   OUTPUT_NAME kotoha_tsf
   PREFIX ""
 )
+
+include(CTest)
+if(BUILD_TESTING
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/geometry.cpp"
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/candidate_geometry.h")
+  add_executable(kotoha_geometry_test tests/geometry.cpp)
+  target_include_directories(kotoha_geometry_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+  )
+  if(MSVC)
+    target_compile_options(kotoha_geometry_test PRIVATE /std:c++20 /W4 /permissive- /O2 /utf-8 /UNDEBUG)
+  else()
+    target_compile_options(kotoha_geometry_test PRIVATE -std=c++20 -Wall -Wextra -Wpedantic -O2 -UNDEBUG)
+  endif()
+  add_test(NAME geometry COMMAND kotoha_geometry_test)
+endif()

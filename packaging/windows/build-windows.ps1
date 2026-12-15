@@ -92,6 +92,9 @@ if ($WithNeural) {
             Copy-Item $runtimePath $Dist
         }
     }
+    Get-ChildItem -LiteralPath $LlamaLibDir -Filter 'ggml-*.dll' -File |
+        Where-Object { $_.Name -notin @('ggml.dll', 'ggml-base.dll') } |
+        Copy-Item -Destination $Dist -Force
 }
 Copy-Item (Join-Path $ScriptDir 'install.bat') $Dist
 Copy-Item (Join-Path $ScriptDir 'install.ps1') $Dist

@@ -14,25 +14,61 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Run install.ps1 from an elevated PowerShell prompt. TSF registration writes system-wide COM registration.'
 }
 
+function Copy-FileIfDifferent {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$DestinationDirectory
+    )
+    $destination = Join-Path $DestinationDirectory (Split-Path -Leaf $Source)
+    $sourceFull = [IO.Path]::GetFullPath($Source)
+    $destinationFull = [IO.Path]::GetFullPath($destination)
+    if ($sourceFull.Equals($destinationFull, [StringComparison]::OrdinalIgnoreCase)) {
+        return
+    }
+    Copy-Item -LiteralPath $Source -Destination $DestinationDirectory -Force
+}
+
+function Write-Utf8NoBom {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Content
+    )
+    $encoding = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
+    [System.IO.File]::WriteAllText($Path, $Content, $encoding)
+}
+
 $SourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
+$InstallDir = [IO.Path]::GetFullPath($InstallDir)
 foreach ($file in @('kotoha_tsf.dll', 'kotoha_ffi.dll', 'kotoha-cli.exe')) {
     $source = Join-Path $SourceDir $file
     if (-not (Test-Path $source)) { throw "missing payload file: $source" }
 }
-Get-ChildItem $SourceDir -Filter '*.dll' | Copy-Item -Destination $InstallDir -Force
-Copy-Item (Join-Path $SourceDir 'kotoha-cli.exe') $InstallDir -Force
+Get-ChildItem -LiteralPath $SourceDir -Filter '*.dll' -File | ForEach-Object {
+    Copy-FileIfDifferent -Source $_.FullName -DestinationDirectory $InstallDir
+}
+Copy-FileIfDifferent -Source (Join-Path $SourceDir 'kotoha-cli.exe') -DestinationDirectory $InstallDir
 $settings = Join-Path $SourceDir 'kotoha-settings.exe'
-if (Test-Path $settings) { Copy-Item $settings $InstallDir -Force }
+if (Test-Path $settings) {
+    Copy-FileIfDifferent -Source $settings -DestinationDirectory $InstallDir
+}
+$uninstall = Join-Path $SourceDir 'uninstall.ps1'
+if (Test-Path $uninstall) {
+    Copy-FileIfDifferent -Source $uninstall -DestinationDirectory $InstallDir
+}
 
 foreach ($pattern in @('*.gguf', 'mozc.kdict')) {
-    Get-ChildItem -LiteralPath $SourceDir -Filter $pattern -File | Where-Object { $_.DirectoryName -ne [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') } | Copy-Item -Destination $InstallDir -Force
+    Get-ChildItem -LiteralPath $SourceDir -Filter $pattern -File | ForEach-Object {
+        Copy-FileIfDifferent -Source $_.FullName -DestinationDirectory $InstallDir
+    }
 }
 if ($ModelPath) {
     if (Test-Path -LiteralPath $ModelPath -PathType Container) {
-        Get-ChildItem -LiteralPath $ModelPath -Filter '*.gguf' -File | Copy-Item -Destination $InstallDir -Force
+        Get-ChildItem -LiteralPath $ModelPath -Filter '*.gguf' -File | ForEach-Object {
+            Copy-FileIfDifferent -Source $_.FullName -DestinationDirectory $InstallDir
+        }
     } elseif ((Test-Path -LiteralPath $ModelPath -PathType Leaf) -and $ModelPath.EndsWith('.gguf', [StringComparison]::OrdinalIgnoreCase)) {
-        Copy-Item -LiteralPath $ModelPath -Destination $InstallDir -Force
+        Copy-FileIfDifferent -Source (Resolve-Path -LiteralPath $ModelPath).ProviderPath -DestinationDirectory $InstallDir
     } else { throw "ModelPath must be a GGUF file or directory: $ModelPath" }
 }
 
@@ -65,7 +101,7 @@ if (-not (Test-Path $configPath)) {
     if (Test-Path $example) {
         Copy-Item $example $configPath
     } else {
-        '{}' | Set-Content -Encoding UTF8 $configPath
+        Write-Utf8NoBom -Path $configPath -Content '{}'
     }
     $configWasCreated = $true
 }
@@ -75,7 +111,8 @@ $defaultInstallDir = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'kotoha
 $resolvedInstallDir = [IO.Path]::GetFullPath($InstallDir)
 if ($configWasCreated -and
     -not $resolvedInstallDir.Equals($defaultInstallDir, [StringComparison]::OrdinalIgnoreCase)) {
-    $configObject = Get-Content -Raw $configPath | ConvertFrom-Json
+    $configJson = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8)
+    $configObject = $configJson | ConvertFrom-Json
     if ($configObject.PSObject.Properties['dict_path']) {
         $configObject.dict_path = $dictPath
     } else {
@@ -90,12 +127,14 @@ if ($configWasCreated -and
         if ($configObject.PSObject.Properties['model_path']) { $configObject.model_path = $installedModel }
         else { $configObject | Add-Member -NotePropertyName model_path -NotePropertyValue $installedModel }
     }
-    $configObject | ConvertTo-Json -Depth 16 | Set-Content -Encoding UTF8 $configPath
+    Write-Utf8NoBom -Path $configPath -Content ($configObject | ConvertTo-Json -Depth 16)
 }
 
 $dll = Join-Path $InstallDir 'kotoha_tsf.dll'
 & regsvr32.exe /s $dll
-if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed with exit code $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) {
+    throw "TSF registration failed for '$dll' (regsvr32 exit code $LASTEXITCODE). Run regsvr32.exe without /s against that path for the system error details."
+}
 
 Write-Host "Kotoha was installed to $InstallDir."
 Write-Host 'Sign out and sign in again (or restart the applications you use) so they pick up the new input method.'

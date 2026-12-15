@@ -26,6 +26,7 @@ dist\kotoha-windows-x64\
   kotoha_ffi.dll
   kotoha-cli.exe
   kotoha-settings.exe
+  install.bat
   install.ps1
   uninstall.ps1
   config.json.example
@@ -44,7 +45,7 @@ $env:LLAMA_LIB_DIR = 'C:\path\to\llama.cpp\build\bin\Release'
 pwsh packaging\windows\build-windows.ps1 -WithNeural
 ```
 
-The library directory must contain the Windows `llama`, `ggml`, and `ggml-base` link libraries. Any runtime DLLs required by those libraries must be copied next to `kotoha_ffi.dll` in the final install directory.
+The library directory must contain the Windows `llama`, `ggml`, and `ggml-base` link libraries. The build script copies those runtime DLLs and any optional `ggml-*.dll` backend libraries it finds; any other runtime dependencies must be copied next to `kotoha_ffi.dll` in the final install directory.
 
 ## Install
 
@@ -54,7 +55,7 @@ Open an elevated PowerShell prompt in the portable folder and run:
 .\install.ps1
 ```
 
-The installer copies the DLLs and CLI to `%LOCALAPPDATA%\kotoha`, creates `%APPDATA%\kotoha\config.json` when it does not exist, registers `kotoha_tsf.dll` with `regsvr32`, and sets the per-user `KOTOHA_CONFIG_PATH` and `KOTOHA_DICT_PATH` variables used by the current FFI. Sign out and sign in again, or restart the applications in which you want to use Kotoha.
+The installer copies the DLLs, CLI, and uninstall script to `%LOCALAPPDATA%\kotoha`, creates `%APPDATA%\kotoha\config.json` when it does not exist, records the dictionary and model paths there when `-InstallDir` is not the default root, and registers `kotoha_tsf.dll` with `regsvr32`. It writes configuration as UTF-8 without a byte-order mark, and no per-user `KOTOHA_CONFIG_PATH` or `KOTOHA_DICT_PATH` variables are required because the standard Windows install and configuration roots are discovered directly. Sign out and sign in again, or restart the applications in which you want to use Kotoha.
 
 Then open Windows Settings → Time & language → Language & region → Japanese → Keyboards and add **Kotoha**. Depending on the Windows version, newly registered TSF profiles can also appear automatically after sign-in.
 
@@ -77,7 +78,7 @@ use `-Lite` to download the lightweight model or `-NoModel` to skip the model
 download. Use `-ModelPath PATH` to supply a GGUF file or directory.
 The installer downloads a missing `mozc.kdict` from the latest release.
 
-The dictionary path can also be changed in `%APPDATA%\kotoha\config.json` with `kotoha-settings.exe` or `kotoha-cli.exe config set dict_path <path>`. For a `-WithNeural` build, set `enable_neural` to `true`. Leave `model_path` as `null` to discover an installed model automatically, or set it to the full path of a GGUF file. Set `enable_neural` to `false` for lattice-only conversion. Scriptable configuration examples:
+The shipped configuration leaves `dict_path` as `null` so the standard install root is discovered automatically. The dictionary path can be changed in `%APPDATA%\kotoha\config.json` with `kotoha-settings.exe` or `kotoha-cli.exe config set dict_path <path>`. For a `-WithNeural` build, set `enable_neural` to `true`. Leave `model_path` as `null` to discover an installed model automatically, or set it to the full path of a GGUF file. Set `enable_neural` to `false` for lattice-only conversion. Scriptable configuration examples:
 
 ```powershell
 .\kotoha-cli.exe config show

@@ -337,7 +337,7 @@ impl KotohaConfig {
 
     /// Parses a configuration document, without consulting the environment.
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
-        let mut config: Self = serde_json::from_str(json)?;
+        let mut config: Self = serde_json::from_str(without_utf8_bom(json))?;
         config.sanitize();
         Ok(config)
     }
@@ -473,10 +473,9 @@ impl KotohaConfig {
         sanitized.sanitize();
         let serialized =
             serde_json::to_value(&sanitized).expect("configuration serialization is infallible");
-        let json = match std::fs::read_to_string(path)
-            .ok()
-            .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
-        {
+        let json = match std::fs::read_to_string(path).ok().and_then(|contents| {
+            serde_json::from_str::<serde_json::Value>(without_utf8_bom(&contents)).ok()
+        }) {
             Some(serde_json::Value::Object(mut existing)) => {
                 if let serde_json::Value::Object(known) = serialized {
                     for (key, value) in known {
@@ -1018,6 +1017,10 @@ pub fn expand_tilde_with(
     }
 }
 
+fn without_utf8_bom(json: &str) -> &str {
+    json.strip_prefix('\u{feff}').unwrap_or(json)
+}
+
 fn trimmed_string(value: String) -> Option<String> {
     let trimmed = value.trim().to_owned();
     (!trimmed.is_empty()).then_some(trimmed)
@@ -1465,6 +1468,14 @@ mod tests {
     }
 
     #[test]
+    fn windows_packaging_example_discovers_the_installed_dictionary() {
+        let example = include_str!("../../../packaging/windows/config.json.example");
+        let config = KotohaConfig::from_json(example).expect("Windows example parses");
+        assert_eq!(config.dict_path, None);
+        assert!(!config.enable_neural);
+    }
+
+    #[test]
     fn new_dictionary_and_prediction_settings_roundtrip() {
         let mut config = KotohaConfig::from_json("{}").unwrap();
         for key in ["enable_typo_correction", "enable_auto_learning"] {
@@ -1543,6 +1554,33 @@ mod tests {
         let loaded =
             KotohaConfig::from_json(&std::fs::read_to_string(&path).expect("read")).expect("parse");
         assert_eq!(loaded.max_candidates, 7);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn utf8_bom_loads_and_save_writes_bom_free_json() {
+        let root = std::env::temp_dir().join(format!("kotoha-config-bom-{}", std::process::id()));
+        let path = root.join("config.json");
+        std::fs::create_dir_all(&root).expect("create fixture");
+        std::fs::write(
+            &path,
+            "\u{feff}{\"max_candidates\": 7, \"future_option\": 42}",
+        )
+        .expect("write BOM fixture");
+
+        let mut config = KotohaConfig::try_load_from_path(&path)
+            .expect("BOM JSON loads")
+            .expect("file exists");
+        assert_eq!(config.max_candidates, 7);
+        config.romaji_www_literal = false;
+        config.save_to(&path).expect("save");
+
+        let bytes = std::fs::read(&path).expect("read saved bytes");
+        assert!(!bytes.starts_with(&[0xef, 0xbb, 0xbf]));
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("parse saved JSON");
+        assert_eq!(json["future_option"], 42);
+        assert_eq!(json["romaji_www_literal"], false);
+        assert_eq!(json["max_candidates"], 7);
         let _ = std::fs::remove_dir_all(root);
     }
 

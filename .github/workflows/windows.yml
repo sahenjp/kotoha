@@ -64,6 +64,11 @@ jobs:
         run: |
           packaging/windows/build-windows.ps1 -NoNeural
 
+      - name: Run TSF geometry test
+        shell: pwsh
+        run: |
+          ctest --test-dir packaging/windows/.build/tsf -C Release --output-on-failure
+
       - name: Build setup executable
         shell: pwsh
         run: |
