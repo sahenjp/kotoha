@@ -456,3 +456,91 @@ fn utility_and_dictionary_entries_rank_in_the_lattice() {
     assert_eq!(convert("あおい")[0].surface, "碧衣");
     assert_eq!(convert("=12*34")[0].surface, "408");
 }
+
+#[test]
+fn substring_history_does_not_poison_whole_word_conversion() {
+    let mut manager = manager_at_code();
+    manager.record_commit("ほう", "砲", false).unwrap();
+    manager.record_commit("ほう", "砲", true).unwrap();
+    manager.record_commit("ひほう", "日砲", false).unwrap();
+    manager.record_commit("ひほう", "ひほう", true).unwrap();
+
+    let snapshot = manager.build_snapshot("ひほう").unwrap();
+    assert!(
+        snapshot
+            .dynamic_entries
+            .iter()
+            .any(|entry| entry.reading == "ひほう" && entry.surface == "日砲"),
+        "the exact personal choice must survive"
+    );
+    assert!(
+        snapshot
+            .dynamic_entries
+            .iter()
+            .any(|entry| entry.reading == "ひほう" && entry.surface == "ひほう"),
+        "the corrected exact literal must survive"
+    );
+    assert!(
+        snapshot
+            .dynamic_entries
+            .iter()
+            .all(|entry| !(entry.reading == "ほう" && entry.surface == "砲")),
+        "a substring of one continuous word must not become a lattice shortcut"
+    );
+
+    let mut lexicon = MemoryLexicon::new();
+    for (surface, cost) in [("秘宝", 4_000), ("秘法", 4_500), ("悲報", 5_000)] {
+        lexicon.insert("ひほう", surface, 0, 0, cost);
+    }
+    for (surface, cost) in [
+        ("火", 900),
+        ("非", 1_000),
+        ("被", 1_100),
+        ("費", 1_200),
+        ("陽", 1_300),
+    ] {
+        lexicon.insert("ひ", surface, 0, 0, cost);
+    }
+
+    let baseline = Lattice::new().convert_nbest(&lexicon, "ひほう", 8, ConvertOptions::default());
+    assert_eq!(
+        baseline
+            .iter()
+            .take(3)
+            .map(|path| path.surface.as_str())
+            .collect::<Vec<_>>(),
+        ["秘宝", "秘法", "悲報"]
+    );
+
+    let boosted = Lattice::new().convert_nbest(
+        &lexicon,
+        "ひほう",
+        8,
+        ConvertOptions {
+            dynamic_entries: snapshot.dynamic_entries,
+            history_boosts: Some(&snapshot.history_boosts),
+            ..ConvertOptions::default()
+        },
+    );
+    let surfaces = boosted
+        .iter()
+        .map(|path| path.surface.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        surfaces[..5],
+        ["ひほう", "日砲", "秘宝", "秘法", "悲報"],
+        "exact personal choices should lead without evicting normal exact choices"
+    );
+    for normal in ["秘宝", "秘法", "悲報"] {
+        assert!(
+            surfaces.contains(&normal),
+            "normal exact candidate {normal} missing from {surfaces:?}"
+        );
+    }
+    for poisoned in ["火砲", "非砲", "ひ砲", "被砲", "費砲", "陽砲"] {
+        assert!(
+            !surfaces.contains(&poisoned),
+            "substring history poisoned the whole-word candidates: {surfaces:?}"
+        );
+    }
+}

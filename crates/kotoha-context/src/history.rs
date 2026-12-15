@@ -375,6 +375,7 @@ impl HistoryDb {
             // A clean occurrence always beats a rescued one, wherever it sits.
             let mut accepted_kind = None;
             let mut saw_guard = false;
+            let mut rescuable_guard = false;
             for (start, _) in target.match_indices(candidate.reading.as_str()) {
                 let kind = classify_match(&target, start, start + candidate.reading.len());
                 if kind.is_accepted() {
@@ -382,9 +383,11 @@ impl HistoryDb {
                     break;
                 }
                 saw_guard = true;
+                rescuable_guard |= kind != MatchKind::EmbeddedStem;
             }
             let verdict = accepted_kind.or_else(|| {
                 (candidate.reading.chars().count() > 1
+                    && rescuable_guard
                     && rescues(affinity, candidate.correction_count))
                 .then_some(MatchKind::ContextRescue)
             });
@@ -905,7 +908,7 @@ fn starts_with_any(tail: &str, candidates: &[&str]) -> bool {
 /// 1. The stored reading covers the whole target -> `Exact`.
 /// 2. An honorific follows (`かなえさん`) -> `NominalSuffix`.
 /// 3. A verb ending follows (`かなえる`, `あらいます`) -> `InflectionStem`.
-/// 4. Kana glue on both sides (`～かなえ～`) -> `EmbeddedStem`.
+/// 4. Kana glue touches either side (`～かなえ`, `かなえ～`) -> `EmbeddedStem`.
 /// 5. A case particle precedes and no kana follows (`ふくをあらい`) ->
 ///    `AfterParticleStem`.
 /// 6. Otherwise the edge is a particle, punctuation, ASCII or kanji ->
@@ -941,7 +944,7 @@ pub fn classify_match(target: &str, start: usize, end: usize) -> MatchKind {
     if starts_with_any(tail, INFLECTION_SUFFIXES) {
         return MatchKind::InflectionStem;
     }
-    if before_glue > 0 && after_glue > 0 {
+    if before_glue > 0 || after_glue > 0 {
         return MatchKind::EmbeddedStem;
     }
     if after_glue == 0
@@ -1263,6 +1266,26 @@ mod tests {
     }
 
     #[test]
+    fn embedded_kana_edge_is_never_context_rescued() {
+        let mut db = HistoryDb::open_in_memory().expect("memory db");
+        db.record_commit("ほう", "砲", AppDomain::Chat, "検査", true)
+            .expect("record");
+
+        let embedded = db
+            .query_for_reading("ひほう", "検査", AppDomain::Chat, 4)
+            .expect("embedded query");
+        assert!(embedded.dynamic_entries.is_empty());
+        assert!(embedded.matches.is_empty());
+        assert_eq!(embedded.suppressed, 1);
+
+        let exact = db
+            .query_for_reading("ほう", "検査", AppDomain::Chat, 4)
+            .expect("exact query");
+        assert_eq!(exact.matches[0].kind, MatchKind::Exact);
+        assert_eq!(exact.dynamic_entries[0].surface, "砲");
+    }
+
+    #[test]
     fn context_affinity_rescues_a_guarded_match() {
         let mut db = HistoryDb::open_in_memory().expect("memory db");
         // Learned name usage in a chat about the person `かなえ`.
@@ -1417,6 +1440,8 @@ mod tests {
             ("ゆめをかなえる", 9, 18, MatchKind::InflectionStem),
             ("ふくをあらい", 9, 18, MatchKind::AfterParticleStem),
             ("ああかなえいい", 6, 15, MatchKind::EmbeddedStem),
+            ("ひほう", 3, 9, MatchKind::EmbeddedStem),
+            ("ほうけん", 0, 6, MatchKind::EmbeddedStem),
             ("いちがつついたちに", 0, 24, MatchKind::ParticleBoundary),
         ];
         for (target, start, end, expected) in cases {
