@@ -372,22 +372,33 @@ impl HistoryDb {
                 continue;
             }
             let affinity = affinity_score(&candidate.context_key, &tokens);
-            // A clean occurrence always beats a rescued one, wherever it sits.
+            // Boosts and neural hints have no position. A single safe match
+            // cannot authorize a rewrite inside another word in the same input.
             let mut accepted_kind = None;
             let mut saw_guard = false;
-            let mut rescuable_guard = false;
-            for (start, _) in target.match_indices(candidate.reading.as_str()) {
+            let mut embedded = false;
+            for (start, _) in target.char_indices() {
+                if !target[start..].starts_with(&candidate.reading) {
+                    continue;
+                }
                 let kind = classify_match(&target, start, start + candidate.reading.len());
                 if kind.is_accepted() {
-                    accepted_kind = Some(kind);
+                    accepted_kind.get_or_insert(kind);
+                } else {
+                    saw_guard = true;
+                    embedded |= kind == MatchKind::EmbeddedStem;
+                }
+                if embedded || (saw_guard && accepted_kind.is_some()) {
                     break;
                 }
-                saw_guard = true;
-                rescuable_guard |= kind != MatchKind::EmbeddedStem;
+            }
+            if embedded || (saw_guard && accepted_kind.is_some()) {
+                result.suppressed += 1;
+                continue;
             }
             let verdict = accepted_kind.or_else(|| {
                 (candidate.reading.chars().count() > 1
-                    && rescuable_guard
+                    && saw_guard
                     && rescues(affinity, candidate.correction_count))
                 .then_some(MatchKind::ContextRescue)
             });
@@ -1263,6 +1274,25 @@ mod tests {
             .expect("query");
         assert!(hit.dynamic_entries.is_empty());
         assert_eq!(hit.suppressed, 1);
+    }
+
+    #[test]
+    fn mixed_boundaries_do_not_apply_a_global_history_boost() {
+        let mut db = HistoryDb::open_in_memory().unwrap();
+        for (reading, surface, input) in [
+            ("ほう", "砲", "ほうにほうほう"),
+            ("かなえ", "佳苗", "かなえにゆめをかなえ"),
+            ("かなえ", "佳苗", "ゆめをかなえ、かなえさん"),
+        ] {
+            db.record_commit(reading, surface, AppDomain::Chat, "検査", true)
+                .unwrap();
+            let hits = db
+                .query_for_reading(input, "検査", AppDomain::Chat, 4)
+                .unwrap();
+            assert!(hits.dynamic_entries.is_empty(), "{input}");
+            assert!(hits.history_boosts.is_empty(), "{input}");
+            assert!(hits.rag_hints.is_empty(), "{input}");
+        }
     }
 
     #[test]

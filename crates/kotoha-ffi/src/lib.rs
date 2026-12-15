@@ -692,6 +692,11 @@ impl KotohaSession {
                 .iter()
                 .any(|(reading, surface)| entry.reading == *reading && entry.surface == *surface)
         });
+        snapshot.rag_hints.retain(|hint| {
+            !substring_keys
+                .iter()
+                .any(|(reading, surface)| hint.reading == *reading && hint.surface == *surface)
+        });
         snapshot
             .history_boosts
             .retain(|key, _| !substring_keys.contains(key));
