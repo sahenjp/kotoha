@@ -80,6 +80,18 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/../../data/mozc.kdict")
     set_tests_properties(neural_worker PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
 
+    add_executable(test_history_poisoning tests/test_history_poisoning.cpp)
+    target_include_directories(test_history_poisoning PRIVATE "${KOTOHA_FFI_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(test_history_poisoning PRIVATE kotoha_ffi)
+    set_target_properties(test_history_poisoning PROPERTIES BUILD_RPATH "${KOTOHA_FFI_LIB_DIR}")
+
+    set(KOTOHA_HISTORY_TEST_KDICT "" CACHE FILEPATH
+        "Optional real mozc.kdict used by the history poisoning regression test")
+    add_test(NAME history_poisoning
+        COMMAND test_history_poisoning "${KOTOHA_HISTORY_TEST_KDICT}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../../data/mozc.kdict")
+    set_tests_properties(history_poisoning PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+
     set(KOTOHA_TEST_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/test.kdict")
     add_custom_command(
         OUTPUT "${KOTOHA_TEST_FIXTURE}"
