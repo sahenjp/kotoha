@@ -255,11 +255,33 @@ impl ContextManager {
         }
     }
 
+    /// Exact, opt-in conversions. Frontends can also look up the original
+    /// keystrokes when romaji composition changes an ASCII command.
+    pub fn special_candidates(&self, reading: &str) -> Vec<DynamicEntry> {
+        if self.is_sensitive || reading.is_empty() {
+            return Vec::new();
+        }
+        let mut entries = self.special_dict_options.lookup_candidates(reading);
+        if self.enable_convenience_conversions
+            && (self.enable_legacy_datetime_readings || !is_legacy_datetime_reading(reading))
+        {
+            entries.extend(convenience_candidates(reading));
+        }
+        entries
+    }
+
     /// Builds the merged snapshot for `reading`.
-    ///
-    /// A sensitive focus yields a frozen, empty snapshot: no history, no domain
-    /// entries, no clipboard terms, no left context.
     pub fn build_snapshot(&mut self, reading: &str) -> Result<ContextSnapshot, ContextError> {
+        self.build_snapshot_with_special(reading, self.special_candidates(reading))
+    }
+
+    /// Use the same generated values in the lattice and in the candidate popup.
+    pub fn build_snapshot_with_special(
+        &mut self,
+        reading: &str,
+        special: impl IntoIterator<Item = DynamicEntry>,
+    ) -> Result<ContextSnapshot, ContextError> {
+        // A sensitive focus yields no history, domain entries, clipboard or left context.
         if self.is_sensitive {
             return Ok(ContextSnapshot {
                 is_sensitive: true,
@@ -292,14 +314,6 @@ impl ContextManager {
             .retain(|(reading, _), _| !has_personal_entry(reading));
         hits.rag_hints
             .retain(|hint| !has_personal_entry(&hint.reading));
-        let special = self.special_dict_options.lookup_candidates(reading);
-        let convenience = if self.enable_convenience_conversions
-            && (self.enable_legacy_datetime_readings || !is_legacy_datetime_reading(reading))
-        {
-            convenience_candidates(reading)
-        } else {
-            Vec::new()
-        };
         let models = if self.enable_ai_model_aliases {
             self.model_aliases.reload_if_changed();
             self.model_aliases.lookup_candidates(reading)
@@ -311,7 +325,6 @@ impl ContextManager {
             .into_iter()
             .chain(personal)
             .chain(special)
-            .chain(convenience)
             .chain(models)
         {
             match dynamic_entries.iter_mut().find(|existing| {
@@ -444,7 +457,18 @@ impl ContextManager {
             return Ok(());
         }
         let context_before = self.combined_context();
-        if surface == LOUISE_COPYPASTA || is_generated_conversion(reading, surface) {
+        // Learning a switch-controlled rewrite would keep offering it after the
+        // option is disabled and could outrank the ordinary word on the next use.
+        let optional_rewrite = self.special_dict_options != SpecialDictOptions::default()
+            && self
+                .special_dict_options
+                .lookup_candidates(reading)
+                .iter()
+                .any(|entry| entry.surface == surface);
+        if optional_rewrite
+            || surface == LOUISE_COPYPASTA
+            || is_generated_conversion(reading, surface)
+        {
             self.previous_surface = None;
         } else if self.history_enabled && self.enable_auto_learning {
             self.history.record_commit_after(

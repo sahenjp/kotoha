@@ -137,6 +137,7 @@ pub struct KotohaSession {
     last_config_check: Instant,
     cached_neural: Option<(String, String)>,
     whole_candidates: Vec<String>,
+    special_candidates: Vec<DynamicEntry>,
     selected_prediction_reading: Option<String>,
     last_clipboard_ingest: Option<Instant>,
     /// Prompt template inherited from the engine, so the synchronous verifier
@@ -334,6 +335,7 @@ impl KotohaSession {
             last_config_check: Instant::now(),
             cached_neural: None,
             whole_candidates: Vec::new(),
+            special_candidates: Vec::new(),
             selected_prediction_reading: None,
             last_clipboard_ingest: None,
             prompt_format: engine.prompt_format,
@@ -386,6 +388,7 @@ impl KotohaSession {
         if !self.config.auto_fetch_ai_models {
             refresh_model_catalog(&config);
         }
+        self.special_candidates.clear();
         self.config = config;
     }
 
@@ -444,6 +447,7 @@ impl KotohaSession {
         self.selection_manual_choice = false;
         self.cached_neural = None;
         self.whole_candidates.clear();
+        self.special_candidates.clear();
         self.selected_prediction_reading = None;
         self.pending_request = None;
         self.selected_context_prediction = None;
@@ -640,7 +644,25 @@ impl KotohaSession {
         reading
     }
 
-    fn snapshot_for(&mut self, reading: &str) -> ContextSnapshot {
+    fn special_for(&self, key: &str) -> Vec<DynamicEntry> {
+        if self.is_sensitive() || DATE_TIME_READINGS.contains(&key) {
+            return Vec::new();
+        }
+        // Space and cursor edits may rebuild the lattice for the same input.
+        // Keep generated values identical to the ones already in the popup.
+        if self
+            .special_candidates
+            .first()
+            .is_some_and(|entry| entry.reading == key)
+        {
+            return self.special_candidates.clone();
+        }
+        self.context
+            .as_ref()
+            .map_or_else(Vec::new, |context| context.special_candidates(key))
+    }
+
+    fn snapshot_for(&mut self, reading: &str, special: &[DynamicEntry]) -> ContextSnapshot {
         if self.is_password {
             return ContextSnapshot {
                 is_sensitive: true,
@@ -650,10 +672,12 @@ impl KotohaSession {
         let Some(context) = self.context.as_mut() else {
             return ContextSnapshot::default();
         };
-        let mut snapshot = context.build_snapshot(reading).unwrap_or_else(|error| {
-            warn_once(|| format!("context lookup failed ({error}); continuing without hints"));
-            ContextSnapshot::default()
-        });
+        let mut snapshot = context
+            .build_snapshot_with_special(reading, special.iter().cloned())
+            .unwrap_or_else(|error| {
+                warn_once(|| format!("context lookup failed ({error}); continuing without hints"));
+                ContextSnapshot::default()
+            });
         // Older versions could learn a literal candidate with its unfinished
         // keys attached. Ignore only those history pairs, preserving user entries.
         snapshot.history_boosts.retain(|(reading, surface), _| {
@@ -713,7 +737,8 @@ impl KotohaSession {
         self.pending_request = None;
         self.selected_prediction_reading = None;
         self.selected_context_prediction = None;
-        let mut snapshot = self.snapshot_for(reading);
+        let mut special = self.special_for(reading);
+        let mut snapshot = self.snapshot_for(reading, &special);
         if !self.dict.exact_lookup(reading).is_empty() {
             Self::remove_strict_substring_history(&mut snapshot, reading);
         }
@@ -738,6 +763,25 @@ impl KotohaSession {
         {
             self.cached_neural = None;
         }
+        // The predicted reading can differ after a deletion or a pending key.
+        // Match complete ASCII commands against the actual input (uuid → うういd).
+        if reading != view.reading && reading != view.raw_ascii {
+            special = self.special_for(&view.reading);
+        }
+        if special.is_empty()
+            && view.raw_ascii != view.reading
+            && view.raw_ascii.is_ascii()
+            && (self.config.enable_convenience_conversions || self.config.enable_otaku_correction)
+        {
+            special = self.special_for(&view.raw_ascii);
+        }
+        special.extend(
+            lexicon
+                .date_entries
+                .into_iter()
+                .filter(|entry| entry.reading == view.reading),
+        );
+        self.special_candidates = special;
         self.last_snapshot = Some(Arc::clone(&snapshot));
         self.whole_candidates = self.compute_whole_candidates(&view.reading);
         snapshot
@@ -1201,19 +1245,6 @@ impl KotohaSession {
                 }
             }
         }
-        if self.config.enable_datetime_candidates
-            && let Some((year, month, day, hour, minute)) = local_date_time(0)
-        {
-            for surface in date_time_candidates_for(&reading, year, month, day, hour, minute) {
-                if suggestions.iter().any(|(existing, _)| existing == &surface) {
-                    continue;
-                }
-                suggestions.push((surface, reading.clone()));
-                if suggestions.len() >= self.config.max_candidates {
-                    break;
-                }
-            }
-        }
         for surface in conversion_candidates {
             if suggestions.iter().any(|(existing, _)| existing == surface) {
                 continue;
@@ -1284,7 +1315,52 @@ impl KotohaSession {
             }
             suggestions.truncate(self.config.max_candidates);
         }
+        self.prioritize_special(view, &mut suggestions);
         suggestions
+    }
+
+    /// Keep exact options ahead of prefix completions and the bounded n-best
+    /// list. A date follows the ordinary conversion even in a crowded dictionary.
+    fn prioritize_special(&self, view: &SessionView, suggestions: &mut Vec<(String, String)>) {
+        let Some(first) = self.special_candidates.first() else {
+            return;
+        };
+        let live_date = view.mode == SessionMode::LiveComposing
+            && DATE_TIME_READINGS.contains(&view.reading.as_str());
+        let raw_command = first.reading == view.raw_ascii
+            && first.reading != view.reading
+            && first.reading.is_ascii();
+        let leading = if live_date {
+            2
+        } else if raw_command && view.mode == SessionMode::Selecting {
+            0
+        } else {
+            1
+        };
+        let mut position = suggestions.len().min(leading);
+        for entry in &self.special_candidates {
+            if let Some(index) = suggestions
+                .iter()
+                .position(|(value, _)| *value == entry.surface)
+            {
+                if index < position {
+                    suggestions[index].1.clone_from(&entry.reading);
+                    continue;
+                }
+                suggestions.remove(index);
+            }
+            suggestions.insert(position, (entry.surface.clone(), entry.reading.clone()));
+            position += 1;
+        }
+        // A kana-composed command must still offer its literal ASCII spelling.
+        if raw_command {
+            suggestions.retain(|(value, _)| value != &first.reading);
+            suggestions.insert(
+                position.min(suggestions.len()),
+                (first.reading.clone(), first.reading.clone()),
+            );
+        }
+        suggestions.truncate(self.config.max_candidates);
     }
 
     fn record_commit(&mut self, reading: &str, text: &str, was_corrected: bool) {
@@ -2729,7 +2805,10 @@ fn select_visible_candidate(
     session.script_override = None;
     session.selected_context_prediction = None;
     if view.mode == SessionMode::LiveComposing {
-        if !view.pending_romaji.is_empty() {
+        let uses_pending = predictions
+            .get(index)
+            .is_some_and(|(_, key)| key == &view.raw_ascii);
+        if !view.pending_romaji.is_empty() && !uses_pending {
             session.drop_pending_romaji();
             if session.live.view().mode != SessionMode::LiveComposing {
                 return false;
@@ -2795,14 +2874,35 @@ fn convert_session(session: &mut KotohaSession, neural: bool) {
     });
     if entering_selection {
         let view = session.live.view();
-        if let Some(cached) = session.cached_neural_surface(&view.reading) {
+        if view.mode == SessionMode::Selecting && !session.special_candidates.is_empty() {
+            // Use the same whole-reading selection path as a live candidate
+            // click, including its original reading for learning filters.
+            let mut choices = vec![view.display_text.clone()];
+            let alternatives = if view.segments.len() == 1 {
+                &view.candidates
+            } else {
+                &session.whole_candidates
+            };
+            for surface in alternatives {
+                push_unique(&mut choices, surface.clone());
+            }
+            let mut suggestions = choices
+                .into_iter()
+                .map(|s| (s, view.reading.clone()))
+                .collect();
+            session.prioritize_special(&view, &mut suggestions);
+            session.adopt_live_suggestion(view.revision, 0, suggestions);
+        } else if let Some(cached) = session.cached_neural_surface(&view.reading) {
             session.adopt_neural_surface(view.revision, cached);
         } else if neural {
             session.apply_neural(&snapshot);
         }
     }
     session.capture_selection_baseline();
-    if entering_selection && session.composition_style == CompositionStyle::Live {
+    if entering_selection
+        && (session.composition_style == CompositionStyle::Live
+            || !session.special_candidates.is_empty())
+    {
         session.pending_request = None;
         session.selection_manual_choice = true;
     }
@@ -3937,6 +4037,250 @@ mod tests {
             vec!["2019年".to_owned(), "令和元年".to_owned()]
         );
         assert!(date_time_candidates_for("きょねん", 2020, 1, 1, 0, 0)[0].starts_with("2019"));
+    }
+
+    // Also run the same C ABI checks against a local production dictionary
+    // when one is available, without requiring it in CI.
+    fn with_special_dictionary(test: impl Fn(&Path)) {
+        let mut entries = fixture_entries();
+        for surface in ["強", "凶", "経", "供", "卿", "協", "興", "鏡", "競"] {
+            entries.push(InputEntry::new("きょう", surface, 1, 1, 400));
+        }
+        entries.push(InputEntry::new("いま", "今", 1, 1, 100));
+        entries.push(InputEntry::new("ことし", "今年", 1, 1, 100));
+        let fixture = fixture_with_entries(entries);
+        test(&fixture);
+        fs::remove_file(fixture).unwrap();
+        if let Some(path) = std::env::var_os("KOTOHA_TEST_DICT") {
+            test(Path::new(&path));
+        }
+    }
+
+    #[test]
+    fn fast_dates_survive_a_full_dictionary_without_predictions() {
+        with_special_dictionary(|path| unsafe {
+            let engine = engine_for(path, None);
+            let session = session_for(engine);
+            let mut config = KotohaConfig {
+                enable_datetime_candidates: true,
+                max_candidates: 3,
+                ..KotohaConfig::default()
+            };
+            (*session).apply_runtime_config(config.clone());
+            for (input, reading, word) in [
+                ("kyou", "きょう", "今日"),
+                ("ima", "いま", "今"),
+                ("kotoshi", "ことし", "今年"),
+            ] {
+                let before = local_date_time(0).unwrap();
+                let live = type_text(session, input);
+                let converted = take_json(kotoha_session_convert_fast(session));
+                let dates = [before, local_date_time(0).unwrap()].map(|(y, m, d, h, min)| {
+                    date_time_candidates_for(reading, y, m, d, h, min).remove(0)
+                });
+                assert_eq!(converted["candidates"][0], word);
+                for view in [&live, &converted] {
+                    assert!(view["candidates"].as_array().unwrap().len() <= 3);
+                    assert!(
+                        dates
+                            .iter()
+                            .any(|date| candidate_position(view, date).is_some()),
+                        "{view}"
+                    );
+                }
+                let date = converted["candidates"][1].as_str().unwrap();
+                assert!(dates.iter().any(|expected| expected == date));
+                let selected = take_json(kotoha_session_select_candidate(session, 1));
+                assert_eq!(focused_candidate(&selected), date);
+                assert_eq!(take_json(kotoha_session_commit(session))["text"], date);
+            }
+            config.enable_datetime_candidates = false;
+            config.enable_convenience_conversions = true;
+            (*session).apply_runtime_config(config);
+            type_text(session, "kyou");
+            let off = take_json(kotoha_session_convert_fast(session));
+            assert!(
+                !off["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s.as_str().unwrap().contains('/'))
+            );
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        });
+    }
+
+    #[test]
+    fn fast_uuid_is_stable_through_live_click_cycle_and_commit() {
+        with_special_dictionary(|path| unsafe {
+            let engine = engine_for(path, None);
+            let session = session_for(engine);
+            let mut previous = String::new();
+            for (input, auto_english_mix) in [
+                ("uuid", true),
+                ("UUID", true),
+                ("uuid", false),
+                ("UUID", false),
+            ] {
+                (*session).apply_runtime_config(KotohaConfig {
+                    enable_convenience_conversions: true,
+                    auto_english_mix,
+                    max_candidates: 3,
+                    ..KotohaConfig::default()
+                });
+                let live = type_text(session, input);
+                let uuid = live["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .find(|s| s.len() == 36)
+                    .unwrap();
+                assert_eq!(&uuid[14..15], "4");
+                assert_ne!(uuid, previous);
+                previous = uuid.to_owned();
+                let converted = if auto_english_mix {
+                    take_json(kotoha_session_convert_fast(session))
+                } else {
+                    take_json(kotoha_session_select_candidate(
+                        session,
+                        candidate_position(&live, uuid).unwrap(),
+                    ))
+                };
+                let choices = converted["candidates"].as_array().unwrap();
+                assert!(
+                    candidate_position(&converted, input).is_some(),
+                    "{converted}"
+                );
+                assert!(choices.len() <= 3);
+                assert_eq!(
+                    choices
+                        .iter()
+                        .filter(|s| s.as_str().unwrap().len() == 36)
+                        .count(),
+                    1
+                );
+                for _ in 0..choices.len() {
+                    let next = take_json(kotoha_session_convert_fast(session));
+                    assert_eq!(next["candidates"], converted["candidates"]);
+                    assert_eq!(next["display_text"], focused_candidate(&next));
+                }
+                let index = candidate_position(&converted, uuid).unwrap();
+                let selected = take_json(kotoha_session_select_candidate(session, index));
+                assert_eq!(selected["display_text"], uuid);
+                let commit = take_json(kotoha_session_commit(session));
+                assert_eq!(commit["text"], uuid);
+                assert_eq!(commit["reading"], input);
+                assert!(
+                    (*session)
+                        .context
+                        .as_ref()
+                        .unwrap()
+                        .history()
+                        .list_entries(input, 10)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            (*session).apply_runtime_config(KotohaConfig::default());
+            for input in ["uuid", "UUID"] {
+                type_text(session, input);
+                let off = take_json(kotoha_session_convert_fast(session));
+                assert!(
+                    !off["candidates"].as_array().unwrap().iter().any(|s| s
+                        .as_str()
+                        .unwrap()
+                        .len()
+                        == 36)
+                );
+                take_json(kotoha_session_reset(session));
+            }
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        });
+    }
+
+    #[test]
+    fn fast_special_conversions_are_selectable_and_toggleable() {
+        with_special_dictionary(|path| unsafe {
+            let engine = mozc_conversion_neural_engine_for(path, None);
+            let session = session_for(engine);
+            let config = KotohaConfig {
+                composition_style: CompositionStyle::Mozc,
+                enable_slang_conversions: true,
+                enable_otaku_correction: true,
+                enable_convenience_conversions: true,
+                enable_seiyuu_aliases: true,
+                max_candidates: 3,
+                ..KotohaConfig::default()
+            };
+            for (input, expected) in [
+                ("kwsk", "詳しく"),
+                ("wktk", "わくわく"),
+                ("jakushadansei", "ふにゃオス"),
+                ("funyaosu", "弱者男性"),
+                ("doyakonga", "水瀬いのり"),
+                ("=12*34", "408"),
+                ("2^10=", "2^10=1024"),
+                ("ruizukopipe", kotoha_context::LOUISE_COPYPASTA),
+            ] {
+                (*session).apply_runtime_config(config.clone());
+                let live = type_text(session, input);
+                assert!(
+                    candidate_position(&live, expected).is_some(),
+                    "{input}: {live}"
+                );
+                let converted = take_json(kotoha_session_convert_fast(session));
+                let choices = converted["candidates"].as_array().unwrap();
+                assert!(choices.len() <= 3);
+                assert_eq!(
+                    choices.iter().filter(|s| *s == expected).count(),
+                    1,
+                    "{input}: {converted}"
+                );
+                if input == "jakushadansei" {
+                    assert_eq!(choices[0], "弱者男性");
+                }
+                if input == "funyaosu" {
+                    assert_eq!(choices[0], "ふにゃオス");
+                }
+                let index = candidate_position(&converted, expected).unwrap();
+                let selected = take_json(kotoha_session_select_candidate(session, index));
+                assert_eq!(selected["display_text"], expected);
+                assert_eq!(take_json(kotoha_session_commit(session))["text"], expected);
+                (*session).apply_runtime_config(KotohaConfig::default());
+                type_text(session, input);
+                let off = take_json(kotoha_session_convert_fast(session));
+                assert!(
+                    candidate_position(&off, expected).is_none(),
+                    "{input}: {off}"
+                );
+                take_json(kotoha_session_reset(session));
+            }
+            (*session).apply_runtime_config(config);
+            let live = type_text(session, "kwsk");
+            let index = candidate_position(&live, "詳しく").unwrap();
+            take_json(kotoha_session_select_candidate(session, index));
+            let commit = take_json(kotoha_session_commit(session));
+            assert_eq!(commit["reading"], "kwsk");
+            assert_eq!(commit["text"], "詳しく");
+            for (input, marker) in [("unix", "+09:00"), ("nau", "なう("), ("asatte", "/")] {
+                type_text(session, input);
+                let converted = take_json(kotoha_session_convert_fast(session));
+                assert!(
+                    converted["candidates"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|s| s.as_str().unwrap().contains(marker)),
+                    "{input}: {converted}"
+                );
+                take_json(kotoha_session_reset(session));
+            }
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        });
     }
 
     #[test]
