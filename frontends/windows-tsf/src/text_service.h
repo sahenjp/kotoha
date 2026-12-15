@@ -16,6 +16,8 @@
 #include <windows.h>
 
 #include "candidate_window.h"
+#include "configure.h"
+#include "language_bar_item.h"
 #include "kotoha.h"
 
 #ifndef __ITfTextInputProcessorEx_INTERFACE_DEFINED__
@@ -60,6 +62,7 @@ struct NeuralResult {
 };
 
 class KotohaTextService final : public ITfTextInputProcessorEx,
+                                public ConfigureMixin,
                                 public ITfThreadMgrEventSink,
                                 public ITfKeyEventSink,
                                 public ITfTextLayoutSink,
@@ -212,6 +215,7 @@ private:
     bool shiftSpaceFullwidth_ = true;
 
     CandidateWindow candidateWindow_;
+    InputModeLanguageBar inputModeLanguageBar_;
     HWND messageWindow_ = nullptr;
     HINSTANCE moduleInstance_ = nullptr;
 

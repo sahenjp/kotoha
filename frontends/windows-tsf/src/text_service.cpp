@@ -219,6 +219,10 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::QueryInterface(REFIID riid, void **
         *object = static_cast<ITfTextInputProcessor *>(this);
     } else if (IsEqualIID(riid, IID_ITfTextInputProcessorEx)) {
         *object = static_cast<ITfTextInputProcessorEx *>(this);
+    } else if (IsEqualIID(riid, IID_ITfFunction)) {
+        *object = static_cast<ITfFunction *>(static_cast<ConfigureMixin *>(this));
+    } else if (IsEqualIID(riid, IID_ITfFnConfigure)) {
+        *object = static_cast<ITfFnConfigure *>(static_cast<ConfigureMixin *>(this));
     } else if (IsEqualIID(riid, IID_ITfThreadMgrEventSink)) {
         *object = static_cast<ITfThreadMgrEventSink *>(this);
     } else if (IsEqualIID(riid, IID_ITfKeyEventSink)) {
@@ -326,10 +330,16 @@ bool KotohaTextService::adviseSinks() {
         keySinkAdvised_ = SUCCEEDED(keystrokeMgr->AdviseKeyEventSink(clientId_, this, TRUE));
         keystrokeMgr->Release();
     }
+    if (keySinkAdvised_) {
+        // The tray item is auxiliary UI: a shell/language-bar failure must not
+        // prevent text input itself from activating.
+        (void)inputModeLanguageBar_.advise(threadMgr_, moduleInstance_);
+    }
     return keySinkAdvised_;
 }
 
 void KotohaTextService::unadviseSinks() {
+    inputModeLanguageBar_.unadvise();
     if (threadMgr_ && threadMgrCookie_ != TF_INVALID_COOKIE) {
         ITfSource *source = nullptr;
         if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void **>(&source)))) {
