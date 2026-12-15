@@ -1569,7 +1569,10 @@ struct CTm {
 
 #[cfg(windows)]
 unsafe extern "C" {
+    // The Windows CRT headers map time_t to the 64-bit entry points.
+    #[link_name = "_time64"]
     fn time(timep: *mut i64) -> i64;
+    #[link_name = "_localtime64_s"]
     fn localtime_s(result: *mut CTm, timep: *const i64) -> c_int;
 }
 
