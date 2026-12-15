@@ -29,6 +29,18 @@ public:
 };
 #endif
 
+// Some MinGW headers omit the layout sink declared in the Windows SDK.
+#ifndef __ITfTextLayoutSink_INTERFACE_DEFINED__
+enum TfLayoutCode { TF_LC_CREATE, TF_LC_CHANGE, TF_LC_DESTROY };
+inline constexpr GUID IID_ITfTextLayoutSink = {
+    0x2af2d06a, 0xdd5b, 0x4927, {0xa0, 0xb4, 0x54, 0xf1, 0x9c, 0x91, 0xfa, 0xde}};
+class ITfTextLayoutSink : public IUnknown {
+public:
+    virtual HRESULT STDMETHODCALLTYPE OnLayoutChange(ITfContext *, TfLayoutCode,
+                                                      ITfContextView *) = 0;
+};
+#endif
+
 namespace kotoha {
 
 void moduleAddRef();
@@ -50,6 +62,7 @@ struct NeuralResult {
 class KotohaTextService final : public ITfTextInputProcessorEx,
                                 public ITfThreadMgrEventSink,
                                 public ITfKeyEventSink,
+                                public ITfTextLayoutSink,
                                 public ITfCompositionSink {
 public:
     KotohaTextService();
@@ -89,6 +102,10 @@ public:
     HRESULT STDMETHODCALLTYPE OnPreservedKey(ITfContext *context, REFGUID guid,
                                              BOOL *eaten) override;
 
+    // ITfTextLayoutSink
+    HRESULT STDMETHODCALLTYPE OnLayoutChange(ITfContext *context, TfLayoutCode code,
+                                              ITfContextView *view) override;
+
     // ITfCompositionSink
     HRESULT STDMETHODCALLTYPE OnCompositionTerminated(TfEditCookie writeCookie,
                                                       ITfComposition *composition) override;
@@ -105,6 +122,11 @@ private:
     void unadviseSinks();
     void setDocument(ITfDocumentMgr *documentMgr);
     void clearDocument();
+    void setContext(ITfContext *context);
+    void clearCandidates();
+    void refreshCandidates();
+    void requestLayout();
+    std::optional<RECT> readAnchor(TfEditCookie cookie, ITfContext *context);
     void commitOnFocusLoss(bool async);
 
     bool ensureEngineAndSession();
@@ -131,11 +153,9 @@ private:
     void refreshRuntimePrefs();
     std::string commitText(const char *json) const;
 
-    // These four methods are the only places that mutate/read TSF text. They
-    // are invoked through ITfEditSession on the STA UI thread.
+    // TSF text access runs through ITfEditSession on the STA UI thread.
     HRESULT StartOrUpdateCompositionEditSession(TfEditCookie editCookie, ITfContext *context,
-                                                const std::wstring &text, int caretUtf16,
-                                                RECT *anchorRect);
+                                                const std::wstring &text, int caretUtf16);
     HRESULT CommitEditSession(TfEditCookie editCookie, ITfContext *context,
                               const std::wstring &text);
     HRESULT EndCompositionEditSession(TfEditCookie editCookie, ITfContext *context);
@@ -143,9 +163,10 @@ private:
                                       ContextProbe *probe);
 
     bool requestUpdateComposition(ITfContext *context, const std::wstring &text, int caretUtf16,
-                                  bool sync, RECT *anchorRect);
+                                  std::optional<RECT> *anchor);
     bool requestCommitComposition(ITfContext *context, const std::wstring &text, bool sync);
     bool requestEndComposition(ITfContext *context, bool sync);
+    bool finishDetachedComposition(ITfContext *context, const std::wstring &text);
     bool requestProbeContext(ITfContext *context, ContextProbe *probe);
 
     void releaseComposition();
@@ -170,6 +191,13 @@ private:
     ITfDocumentMgr *documentMgr_ = nullptr;
     ITfContext *context_ = nullptr;
     ITfComposition *composition_ = nullptr;
+    ITfSource *layoutSource_ = nullptr;
+    DWORD layoutCookie_ = TF_INVALID_COOKIE;
+    uint64_t layoutGeneration_ = 0;
+    bool layoutPending_ = false;
+    std::optional<RECT> anchor_;
+    std::vector<std::string> candidates_;
+    int candidateIndex_ = -1;
 
     KotohaEngine *engine_ = nullptr;
     SessionPtr session_{nullptr, &kotoha_session_free};

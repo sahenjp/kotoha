@@ -28,7 +28,7 @@ public:
     void setClickCallback(ClickCallback callback);
 
     void show(const std::vector<std::string> &candidatesUtf8, int selectedIndex,
-              POINT anchor);
+              RECT anchor);
 
     const CandidatePage *visiblePage() const;
     int selectedIndex() const { return selectedIndex_; }
@@ -42,7 +42,7 @@ private:
     bool ensureFont();
     void releaseFont();
     void updateMetrics();
-    void layoutAndShow(POINT anchor);
+    void layoutAndShow();
     void paint(HDC target);
     int rowAtPoint(POINT point) const;
 
@@ -59,7 +59,7 @@ private:
     int width_ = 260;
     int height_ = 26;
     CandidatePage page_;
-    POINT anchor_{};
+    RECT anchor_{};
     int selectedIndex_ = -1;
     bool dark_ = false;
     std::vector<std::wstring> rows_;

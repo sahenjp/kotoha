@@ -7,11 +7,13 @@
 #include <dwmapi.h>
 #include <windowsx.h>
 
+#include "candidate_geometry.h"
 #include "utf_conv.h"
 
 namespace kotoha {
 namespace {
 
+constexpr UINT kRelayout = WM_APP + 1;
 constexpr wchar_t kCandidateClassName[] = L"KotohaCandidateWindow";
 struct Palette {
     COLORREF paper, footer, border, ink, muted, selection, accent;
@@ -127,8 +129,8 @@ void CandidateWindow::setClickCallback(ClickCallback callback) {
 }
 
 void CandidateWindow::show(const std::vector<std::string> &candidatesUtf8, int selectedIndex,
-                           POINT anchor) {
-    if (!hwnd_ || candidatesUtf8.empty()) {
+                           RECT anchor) {
+    if (!hwnd_ || candidatesUtf8.empty() || !validAnchor(anchor)) {
         hide();
         return;
     }
@@ -141,8 +143,8 @@ void CandidateWindow::show(const std::vector<std::string> &candidatesUtf8, int s
     const bool visible = IsWindowVisible(hwnd_);
     const bool unchanged = visible && page_.number == page.number &&
                            page_.totalPages() == page.totalPages() && rows_ == rows &&
-                           selectedIndex_ == selectedIndex && anchor_.x == anchor.x &&
-                           anchor_.y == anchor.y && layoutDpi_ == dpi_;
+                           selectedIndex_ == selectedIndex && EqualRect(&anchor_, &anchor) &&
+                           layoutDpi_ == dpi_;
     page_ = page;
     if (unchanged) {
         return;
@@ -153,7 +155,7 @@ void CandidateWindow::show(const std::vector<std::string> &candidatesUtf8, int s
     rows_ = std::move(rows);
     selectedIndex_ = selectedIndex;
     anchor_ = anchor;
-    layoutAndShow(anchor);
+    layoutAndShow();
 }
 
 LRESULT CALLBACK CandidateWindow::wndProcThunk(HWND hwnd, UINT message, WPARAM wParam,
@@ -202,15 +204,16 @@ LRESULT CandidateWindow::wndProc(UINT message, WPARAM wParam, LPARAM lParam) {
         releaseFont();
         ensureFont();
         updateMetrics();
-        const auto *suggested = reinterpret_cast<const RECT *>(lParam);
-        if (suggested) {
-            SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
-                         suggested->right - suggested->left, suggested->bottom - suggested->top,
-                         SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        InvalidateRect(hwnd_, nullptr, TRUE);
+        // SetWindowPos can deliver WM_DPICHANGED synchronously. Measure again
+        // after the move, using the screen-space caret and the new font.
+        PostMessageW(hwnd_, kRelayout, 0, 0);
         return 0;
     }
+    case kRelayout:
+        if (!rows_.empty() && layoutDpi_ != dpi_) {
+            layoutAndShow();
+        }
+        return 0;
     case WM_DESTROY:
         releaseFont();
         return 0;
@@ -255,7 +258,7 @@ void CandidateWindow::updateMetrics() {
     numberWidth_ = scaled(24, dpi_);
 }
 
-void CandidateWindow::layoutAndShow(POINT anchor) {
+void CandidateWindow::layoutAndShow() {
     if (!ensureFont()) {
         hide();
         return;
@@ -286,24 +289,17 @@ void CandidateWindow::layoutAndShow(POINT anchor) {
     height_ = static_cast<int>(rows_.size()) * rowHeight_ + paddingY_ * 2 + footerHeight_;
     layoutDpi_ = dpi_;
 
-    POINT point = anchor;
-    HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO monitorInfo{};
-    monitorInfo.cbSize = sizeof(monitorInfo);
-    if (GetMonitorInfoW(monitor, &monitorInfo)) {
-        const RECT &work = monitorInfo.rcWork;
-        if (point.x + width_ > work.right) {
-            point.x = work.right - width_;
-        }
-        if (point.y + height_ > work.bottom) {
-            point.y = anchor.y - height_ - scaled(8, dpi_);
-        }
-        point.x = std::clamp<long>(point.x, work.left, std::max<long>(work.left, work.right - width_));
-        point.y = std::clamp<long>(point.y, work.top, std::max<long>(work.top, work.bottom - height_));
+    const HMONITOR monitor = MonitorFromPoint({anchor_.left, anchor_.top}, MONITOR_DEFAULTTONULL);
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) {
+        hide();
+        return;
     }
-
-    if (SetWindowPos(hwnd_, HWND_TOPMOST, point.x, point.y, width_, height_,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW) && IsWindowVisible(hwnd_)) {
+    width_ = std::min(width_, static_cast<int>(info.rcWork.right - info.rcWork.left));
+    const auto point = popupPosition(anchor_, info.rcWork, width_, height_, scaled(4, dpi_));
+    if (point && SetWindowPos(hwnd_, HWND_TOPMOST, point->x, point->y, width_, height_,
+                              SWP_NOACTIVATE | SWP_SHOWWINDOW) && IsWindowVisible(hwnd_)) {
         InvalidateRect(hwnd_, nullptr, FALSE);
     } else {
         hide();

@@ -8,6 +8,7 @@
 #include <string_view>
 #include <utility>
 
+#include "candidate_geometry.h"
 #include "guid.h"
 #include "json.h"
 #include "utf_conv.h"
@@ -113,7 +114,7 @@ public:
     }
 
     static HRESULT run(KotohaTextService *owner, ITfContext *context, TfClientId clientId,
-                       bool sync, DWORD access, Callback callback, HRESULT *sessionResult) {
+                       DWORD flags, Callback callback, HRESULT *sessionResult) {
         if (!context || !sessionResult) {
             return E_INVALIDARG;
         }
@@ -123,7 +124,6 @@ public:
         if (!session) {
             return E_OUTOFMEMORY;
         }
-        const DWORD flags = access | (sync ? TF_ES_SYNC : TF_ES_ASYNCDONTCARE);
         const HRESULT request = context->RequestEditSession(clientId, session, flags, sessionResult);
         session->Release();
         return request;
@@ -205,9 +205,7 @@ KotohaTextService::KotohaTextService() {
 KotohaTextService::~KotohaTextService() {
     stopNeuralWorker();
     destroyMessageWindow();
-    releaseComposition();
-    releaseInterface(context_);
-    releaseInterface(documentMgr_);
+    clearDocument();
     releaseInterface(threadMgr_);
     moduleRelease();
 }
@@ -225,6 +223,8 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::QueryInterface(REFIID riid, void **
         *object = static_cast<ITfThreadMgrEventSink *>(this);
     } else if (IsEqualIID(riid, IID_ITfKeyEventSink)) {
         *object = static_cast<ITfKeyEventSink *>(this);
+    } else if (IsEqualIID(riid, IID_ITfTextLayoutSink)) {
+        *object = static_cast<ITfTextLayoutSink *>(this);
     } else if (IsEqualIID(riid, IID_ITfCompositionSink)) {
         *object = static_cast<ITfCompositionSink *>(this);
     }
@@ -299,7 +299,6 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::Deactivate() {
     destroyMessageWindow();
     clearDocument();
     unadviseSinks();
-    releaseComposition();
     releaseInterface(threadMgr_);
     session_.reset();
     return S_OK;
@@ -369,13 +368,28 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::OnSetFocus(ITfDocumentMgr *focus,
     return S_OK;
 }
 
-HRESULT STDMETHODCALLTYPE KotohaTextService::OnPushContext(ITfContext *) { return S_OK; }
+HRESULT STDMETHODCALLTYPE KotohaTextService::OnPushContext(ITfContext *context) {
+    ITfDocumentMgr *document = nullptr;
+    if (documentMgr_ && context && context != context_ &&
+        SUCCEEDED(context->GetDocumentMgr(&document)) && document) {
+        if (document == documentMgr_) {
+            commitOnFocusLoss(true);
+            setContext(context);
+        }
+        document->Release();
+    }
+    return S_OK;
+}
 
 HRESULT STDMETHODCALLTYPE KotohaTextService::OnPopContext(ITfContext *context) {
     if (context && context == context_) {
         commitOnFocusLoss(true);
-        releaseInterface(context_);
-        releaseComposition();
+        ITfContext *top = nullptr;
+        if (documentMgr_) {
+            documentMgr_->GetTop(&top);
+        }
+        setContext(top == context ? nullptr : top);
+        releaseInterface(top);
     }
     return S_OK;
 }
@@ -388,13 +402,10 @@ HRESULT STDMETHODCALLTYPE KotohaTextService::OnSetFocus(BOOL foreground) {
 }
 
 void KotohaTextService::setDocument(ITfDocumentMgr *documentMgr) {
-    if (documentMgr == documentMgr_) {
+    if (documentMgr && documentMgr == documentMgr_) {
         return;
     }
-    releaseInterface(documentMgr_);
-    releaseInterface(context_);
-    releaseComposition();
-    candidateWindow_.hide();
+    clearDocument();
     if (!documentMgr) {
         return;
     }
@@ -402,19 +413,46 @@ void KotohaTextService::setDocument(ITfDocumentMgr *documentMgr) {
     documentMgr_->AddRef();
     ITfContext *top = nullptr;
     if (SUCCEEDED(documentMgr_->GetTop(&top)) && top) {
-        context_ = top;
+        setContext(top);
+        top->Release();
     }
 }
 
 void KotohaTextService::clearDocument() {
+    setContext(nullptr);
     releaseInterface(documentMgr_);
-    releaseInterface(context_);
+}
+
+void KotohaTextService::setContext(ITfContext *context) {
+    if (context == context_) {
+        return;
+    }
+    ITfContext *old = std::exchange(context_, nullptr);
     releaseComposition();
-    candidateWindow_.hide();
+    if (layoutSource_) {
+        layoutSource_->UnadviseSink(layoutCookie_);
+        releaseInterface(layoutSource_);
+        layoutCookie_ = TF_INVALID_COOKIE;
+    }
+    releaseInterface(old);
+
+    context_ = context;
+    if (!context_) {
+        return;
+    }
+    context_->AddRef();
+    if (SUCCEEDED(context_->QueryInterface(IID_ITfSource,
+                                            reinterpret_cast<void **>(&layoutSource_))) &&
+        FAILED(layoutSource_->AdviseSink(IID_ITfTextLayoutSink,
+                                         static_cast<ITfTextLayoutSink *>(this), &layoutCookie_))) {
+        releaseInterface(layoutSource_);
+        layoutCookie_ = TF_INVALID_COOKIE;
+    }
 }
 
 void KotohaTextService::commitOnFocusLoss(bool async) {
-    candidateWindow_.hide();
+    clearCandidates();
+    anchor_.reset();
     if (!context_ || !session_ || !kotoha_session_is_composing(session_.get())) {
         return;
     }
@@ -446,6 +484,8 @@ void KotohaTextService::refreshRuntimePrefs() {
 }
 
 void KotohaTextService::releaseComposition() {
+    clearCandidates();
+    anchor_.reset();
     releaseInterface(composition_);
 }
 
@@ -455,10 +495,7 @@ ITfContext *KotohaTextService::keyContext(ITfContext *context) {
     }
     if (context_ != context) {
         commitOnFocusLoss(false);
-        releaseInterface(context_);
-        context_ = context;
-        context_->AddRef();
-        releaseComposition();
+        setContext(context);
     }
     return context;
 }
@@ -546,7 +583,7 @@ bool KotohaTextService::requestProbeContext(ITfContext *context, ContextProbe *p
     }
     HRESULT sessionResult = E_FAIL;
     const HRESULT request = LambdaEditSession::run(
-        this, context, clientId_, true, TF_ES_READ,
+        this, context, clientId_, TF_ES_SYNC | TF_ES_READ,
         [this, context, probe](TfEditCookie cookie) {
             return GetSurroundingEditSession(cookie, context, probe);
         },
@@ -574,7 +611,13 @@ HRESULT KotohaTextService::GetSurroundingEditSession(TfEditCookie editCookie,
         if (SUCCEEDED(view->GetWnd(&hwnd)) && hwnd) {
             const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             if ((style & ES_PASSWORD) != 0) {
-                probe->sensitive = true;
+                // Style bits are class-specific. Preserve fail-closed behavior
+                // if Windows cannot identify the underlying control.
+                wchar_t name[256]{};
+                if (!RealGetWindowClassW(hwnd, name, 256) || !_wcsicmp(name, L"Edit") ||
+                    !_wcsnicmp(name, L"RichEdit", 8)) {
+                    probe->sensitive = true;
+                }
             }
         }
         view->Release();
@@ -638,8 +681,7 @@ HRESULT KotohaTextService::GetSurroundingEditSession(TfEditCookie editCookie,
 }
 
 HRESULT KotohaTextService::StartOrUpdateCompositionEditSession(
-    TfEditCookie editCookie, ITfContext *context, const std::wstring &text, int caretUtf16,
-    RECT *anchorRect) {
+    TfEditCookie editCookie, ITfContext *context, const std::wstring &text, int caretUtf16) {
     if (!context) {
         return E_INVALIDARG;
     }
@@ -706,16 +748,6 @@ HRESULT KotohaTextService::StartOrUpdateCompositionEditSession(
         selection.style.fInterimChar = FALSE;
         context->SetSelection(editCookie, 1, &selection);
         caretRange->Release();
-    }
-
-    if (anchorRect) {
-        *anchorRect = RECT{};
-        ITfContextView *view = nullptr;
-        if (SUCCEEDED(context->GetActiveView(&view)) && view) {
-            BOOL clipped = FALSE;
-            view->GetTextExt(editCookie, range, anchorRect, &clipped);
-            view->Release();
-        }
     }
 
     range->Release();
@@ -793,20 +825,160 @@ HRESULT KotohaTextService::EndCompositionEditSession(TfEditCookie editCookie,
     return result;
 }
 
+std::optional<RECT> KotohaTextService::readAnchor(TfEditCookie cookie, ITfContext *context) {
+    if (!composition_ || context != context_) {
+        return std::nullopt;
+    }
+    ITfRange *range = nullptr;
+    if (FAILED(composition_->GetRange(&range)) || !range) {
+        return std::nullopt;
+    }
+    ITfContextView *view = nullptr;
+    if (FAILED(context->GetActiveView(&view)) || !view) {
+        range->Release();
+        return std::nullopt;
+    }
+
+    auto extent = [&](ITfRange *target) -> std::optional<RECT> {
+        RECT rect{};
+        BOOL clipped = FALSE;
+        if (view->GetTextExt(cookie, target, &rect, &clipped) != S_OK || !validAnchor(rect) ||
+            !MonitorFromPoint({rect.left, rect.top}, MONITOR_DEFAULTTONULL)) {
+            return std::nullopt;
+        }
+        return rect;
+    };
+
+    // Prefer the caret line in wrapped text. Some stores can only measure a
+    // non-empty range, so also try the composition before waiting for layout.
+    std::optional<RECT> anchor;
+    TF_SELECTION selection{};
+    ULONG fetched = 0;
+    if (SUCCEEDED(context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched)) &&
+        fetched && selection.range) {
+        LONG start = 0;
+        LONG end = 0;
+        if (SUCCEEDED(selection.range->CompareStart(cookie, range, TF_ANCHOR_START, &start)) &&
+            SUCCEEDED(selection.range->CompareEnd(cookie, range, TF_ANCHOR_END, &end)) &&
+            start >= 0 && end <= 0) {
+            anchor = extent(selection.range);
+        }
+        selection.range->Release();
+    }
+    if (!anchor) {
+        anchor = extent(range);
+    }
+    view->Release();
+    range->Release();
+    return anchor;
+}
+
+void KotohaTextService::clearCandidates() {
+    ++layoutGeneration_;
+    layoutPending_ = false;
+    candidates_.clear();
+    candidateIndex_ = -1;
+    candidateWindow_.hide();
+}
+
+void KotohaTextService::refreshCandidates() {
+    if (anchor_ && !candidates_.empty()) {
+        candidateWindow_.show(candidates_, candidateIndex_, *anchor_);
+    } else {
+        candidateWindow_.hide();
+    }
+}
+
+void KotohaTextService::requestLayout() {
+    if (!context_ || !composition_ || candidates_.empty() || layoutPending_) {
+        return;
+    }
+    layoutPending_ = true;
+    const auto generation = layoutGeneration_;
+    HRESULT result = E_FAIL;
+    const HRESULT request = LambdaEditSession::run(
+        this, context_, clientId_, TF_ES_ASYNC | TF_ES_READ,
+        [this, context = context_, generation](TfEditCookie cookie) {
+            if (context != context_ || generation != layoutGeneration_) {
+                return S_OK;
+            }
+            const auto anchor = readAnchor(cookie, context);
+            if (context == context_ && generation == layoutGeneration_) {
+                layoutPending_ = false;
+                if (anchor) {
+                    anchor_ = anchor;
+                    refreshCandidates();
+                }
+            }
+            return S_OK;
+        },
+        &result);
+    if ((FAILED(request) || FAILED(result)) && generation == layoutGeneration_) {
+        layoutPending_ = false;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE KotohaTextService::OnLayoutChange(ITfContext *context, TfLayoutCode code,
+                                                            ITfContextView *) {
+    if (context == context_) {
+        if (code == TF_LC_DESTROY) {
+            ++layoutGeneration_;
+            layoutPending_ = false;
+            anchor_.reset();
+            candidateWindow_.hide();
+        } else {
+            requestLayout();
+        }
+    }
+    return S_OK;
+}
+
 bool KotohaTextService::requestUpdateComposition(ITfContext *context, const std::wstring &text,
-                                                  int caretUtf16, bool sync, RECT *anchorRect) {
-    if (!context) {
+                                                  int caretUtf16, std::optional<RECT> *anchor) {
+    if (!context || context != context_) {
         return false;
     }
     HRESULT sessionResult = E_FAIL;
     const HRESULT request = LambdaEditSession::run(
-        this, context, clientId_, sync, TF_ES_READWRITE,
-        [this, context, text, caretUtf16, anchorRect](TfEditCookie cookie) {
-            return StartOrUpdateCompositionEditSession(cookie, context, text, caretUtf16,
-                                                       anchorRect);
+        this, context, clientId_, TF_ES_SYNC | TF_ES_READWRITE,
+        [this, context, &text, caretUtf16, anchor](TfEditCookie cookie) {
+            HRESULT result = StartOrUpdateCompositionEditSession(cookie, context, text, caretUtf16);
+            if (SUCCEEDED(result) && anchor) {
+                *anchor = readAnchor(cookie, context);
+            }
+            return result;
         },
         &sessionResult);
-    return SUCCEEDED(request) && (!sync || SUCCEEDED(sessionResult));
+    return SUCCEEDED(request) && SUCCEEDED(sessionResult);
+}
+
+bool KotohaTextService::finishDetachedComposition(ITfContext *context, const std::wstring &text) {
+    if (!composition_ || context != context_) {
+        return false;
+    }
+    // Transfer our COM reference to the edit. A later focus change or keystroke
+    // can replace composition_ before the write lock is granted. Never insert
+    // at the new selection or move it from this callback.
+    std::shared_ptr<ITfComposition> target(std::exchange(composition_, nullptr),
+                                           [](ITfComposition *p) { p->Release(); });
+    clearCandidates();
+    anchor_.reset();
+    HRESULT result = E_FAIL;
+    const HRESULT request = LambdaEditSession::run(
+        this, context, clientId_, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+        [target, text](TfEditCookie cookie) -> HRESULT {
+            ITfRange *range = nullptr;
+            HRESULT hr = target->GetRange(&range);
+            if (FAILED(hr) || !range) {
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+            hr = range->SetText(cookie, 0, text.c_str(), static_cast<LONG>(text.size()));
+            range->Release();
+            const HRESULT ended = target->EndComposition(cookie);
+            return FAILED(hr) ? hr : ended;
+        },
+        &result);
+    return SUCCEEDED(request) && SUCCEEDED(result);
 }
 
 bool KotohaTextService::requestCommitComposition(ITfContext *context, const std::wstring &text,
@@ -814,28 +986,34 @@ bool KotohaTextService::requestCommitComposition(ITfContext *context, const std:
     if (!context) {
         return false;
     }
+    if (!sync) {
+        return finishDetachedComposition(context, text);
+    }
     HRESULT sessionResult = E_FAIL;
     const HRESULT request = LambdaEditSession::run(
-        this, context, clientId_, sync, TF_ES_READWRITE,
+        this, context, clientId_, TF_ES_SYNC | TF_ES_READWRITE,
         [this, context, text](TfEditCookie cookie) {
             return CommitEditSession(cookie, context, text);
         },
         &sessionResult);
-    return SUCCEEDED(request) && (!sync || SUCCEEDED(sessionResult));
+    return SUCCEEDED(request) && SUCCEEDED(sessionResult);
 }
 
 bool KotohaTextService::requestEndComposition(ITfContext *context, bool sync) {
     if (!context) {
         return false;
     }
+    if (!sync) {
+        return finishDetachedComposition(context, L"");
+    }
     HRESULT sessionResult = E_FAIL;
     const HRESULT request = LambdaEditSession::run(
-        this, context, clientId_, sync, TF_ES_READWRITE,
+        this, context, clientId_, TF_ES_SYNC | TF_ES_READWRITE,
         [this, context](TfEditCookie cookie) {
             return EndCompositionEditSession(cookie, context);
         },
         &sessionResult);
-    return SUCCEEDED(request) && (!sync || SUCCEEDED(sessionResult));
+    return SUCCEEDED(request) && SUCCEEDED(sessionResult);
 }
 
 HRESULT STDMETHODCALLTYPE KotohaTextService::OnCompositionTerminated(
@@ -868,9 +1046,9 @@ bool KotohaTextService::finishView(ITfContext *context, FfiString json, bool *pa
 }
 
 bool KotohaTextService::applyView(ITfContext *context, const std::string &json) {
-    const SessionViewData view = parseSessionView(json);
+    SessionViewData view = parseSessionView(json);
     if (!view.valid) {
-        candidateWindow_.hide();
+        clearCandidates();
         return false;
     }
     mode_ = view.mode;
@@ -883,7 +1061,7 @@ bool KotohaTextService::applyView(ITfContext *context, const std::string &json) 
 
     const bool showCandidates = context == context_ && view.showsCandidatePopup();
     if (!showCandidates) {
-        candidateWindow_.hide();
+        clearCandidates();
     }
     if (view.passthrough) {
         requestEndComposition(context, true);
@@ -893,30 +1071,32 @@ bool KotohaTextService::applyView(ITfContext *context, const std::string &json) 
     const std::string preeditUtf8 = composePreeditUtf8(view);
     const std::wstring preedit = utf8ToWide(preeditUtf8);
     if (preedit.empty() || !view.composing) {
-        candidateWindow_.hide();
+        clearCandidates();
         requestEndComposition(context, true);
         return true;
     }
 
     const int caretUtf16 = utf8CharOffsetToUtf16(preeditUtf8, view.cursorChar);
-    RECT anchor{};
-    const bool updated = requestUpdateComposition(context, preedit, caretUtf16, true,
-                                                  showCandidates ? &anchor : nullptr);
-    if (!updated) {
-        candidateWindow_.hide();
+    const auto generation = layoutGeneration_;
+    std::optional<RECT> anchor;
+    if (!requestUpdateComposition(context, preedit, caretUtf16, showCandidates ? &anchor : nullptr)) {
+        clearCandidates();
         return false;
     }
 
-    if (showCandidates && context == context_) {
-        POINT point{anchor.left, anchor.bottom + 4};
-        if (anchor.left == 0 && anchor.right == 0 && anchor.top == 0 && anchor.bottom == 0) {
-            POINT caret{};
-            HWND focus = GetFocus();
-            if (focus && GetCaretPos(&caret) && ClientToScreen(focus, &caret)) {
-                point = POINT{caret.x, caret.y + 22};
-            }
+    if (showCandidates && context == context_ && composition_ && generation == layoutGeneration_) {
+        // The first layout notification can arrive inside the write session,
+        // before we have candidates to refresh.
+        const bool firstPage = candidates_.empty();
+        candidates_ = std::move(view.candidates);
+        candidateIndex_ = view.candidateIndex;
+        if (anchor) {
+            anchor_ = anchor;
         }
-        candidateWindow_.show(view.candidates, view.candidateIndex, point);
+        refreshCandidates();
+        if (firstPage || !anchor) {
+            requestLayout();
+        }
     }
     return true;
 }
@@ -944,7 +1124,7 @@ void KotohaTextService::resetSessionState() {
     katakana_ = false;
     lastDisplayText_.clear();
     hasSessionCandidates_ = false;
-    candidateWindow_.hide();
+    clearCandidates();
 }
 
 bool KotohaTextService::applyCandidateSelection(ITfContext *context, size_t index) {
@@ -1194,14 +1374,7 @@ bool KotohaTextService::blockingModifier() const {
 }
 
 bool KotohaTextService::asciiFromKey(WPARAM wParam, LPARAM lParam, uint8_t *ascii) const {
-    if (!ascii) {
-        return false;
-    }
-    bool shift = false;
-    bool ctrl = false;
-    bool alt = false;
-    modifiers(&shift, &ctrl, &alt);
-    if (ctrl || alt) {
+    if (!ascii || blockingModifier()) {
         return false;
     }
 
@@ -1211,36 +1384,17 @@ bool KotohaTextService::asciiFromKey(WPARAM wParam, LPARAM lParam, uint8_t *asci
     }
     const UINT scan = static_cast<UINT>((static_cast<ULONG_PTR>(lParam) >> 16) & 0xff);
     std::array<wchar_t, 8> chars{};
-    const int count = ToUnicodeEx(static_cast<UINT>(wParam), scan, keyboard, chars.data(),
-                                  static_cast<int>(chars.size()), 0, GetKeyboardLayout(0));
+    // Both key testing and handling probe the same event. Preserve pending
+    // dead keys and leave non-ASCII translations to the host application.
+    constexpr UINT preserveState = 1u << 2;
+    const int count =
+        ToUnicodeEx(static_cast<UINT>(wParam), scan, keyboard, chars.data(),
+                    static_cast<int>(chars.size()), preserveState, GetKeyboardLayout(0));
     if (count == 1 && chars[0] >= 0x21 && chars[0] <= 0x7e) {
         *ascii = static_cast<uint8_t>(chars[0]);
         return true;
     }
 
-    // Fallback for keyboard layouts whose symbol keys do not produce a simple
-    // ASCII mapping through ToUnicodeEx. Letters and digits are stable VKs.
-    if (wParam >= 'A' && wParam <= 'Z') {
-        const bool caps = (GetKeyState(VK_CAPITAL) & 0x0001) != 0;
-        const bool upper = shift != caps;
-        const uint8_t value = static_cast<uint8_t>(wParam + (upper ? 0 : ('a' - 'A')));
-        if (value >= 0x21 && value <= 0x7e) {
-            *ascii = value;
-            return true;
-        }
-    }
-    if ((wParam >= '0' && wParam <= '9') || (wParam >= VK_NUMPAD0 && wParam <= VK_NUMPAD9)) {
-        uint8_t digit = 0;
-        if (wParam >= VK_NUMPAD0 && wParam <= VK_NUMPAD9) {
-            digit = static_cast<uint8_t>('0' + (wParam - VK_NUMPAD0));
-        } else if (!shift) {
-            digit = static_cast<uint8_t>(wParam);
-        }
-        if (digit) {
-            *ascii = digit;
-            return true;
-        }
-    }
     return false;
 }
 
@@ -1613,7 +1767,7 @@ bool KotohaTextService::handleKeyDown(ITfContext *context, WPARAM wParam, LPARAM
     if (composing && !selecting && !blocked && wParam == VK_TAB && !shift) {
         FfiString prediction(kotoha_session_tab_complete(session), &kotoha_string_free);
         if (!prediction) {
-            return false;
+            prediction.reset(kotoha_session_convert_fast(session));
         }
         const bool updated = finish(std::move(prediction));
         if (updated && mode_ == "Selecting") {
