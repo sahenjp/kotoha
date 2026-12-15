@@ -109,7 +109,7 @@ From an elevated PowerShell prompt in the portable folder or the installed copy:
 .\uninstall.ps1
 ```
 
-Configuration and history are preserved by default. To remove `%APPDATA%\kotoha` as well, use `.\uninstall.ps1 -RemoveUserData`.
+Configuration, history, GGUF models and user-defined environment variables are preserved by default. To remove `%APPDATA%\kotoha` and the default history database in `%LOCALAPPDATA%\kotoha`, use `.\uninstall.ps1 -RemoveUserData`. For a custom installation, pass the same `-InstallDir` used during installation.
 
 ## Troubleshooting
 
