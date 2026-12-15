@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 const TECH_WORDS: &[&str] = &[
+    "account",
     "amazon",
     "android",
     "api",
@@ -11,10 +12,12 @@ const TECH_WORDS: &[&str] = &[
     "async",
     "await",
     "aws",
+    "bing",
     "bool",
     "branch",
     "build",
     "bun",
+    "camera",
     "cargo",
     "chatgpt",
     "checkout",
@@ -28,10 +31,12 @@ const TECH_WORDS: &[&str] = &[
     "commit",
     "config",
     "const",
+    "copilot",
     "cpu",
     "css",
     "csv",
     "debug",
+    "design",
     "diff",
     "discord",
     "dm",
@@ -41,6 +46,7 @@ const TECH_WORDS: &[&str] = &[
     "enum",
     "err",
     "error",
+    "evernote",
     "excel",
     "facebook",
     "false",
@@ -57,6 +63,7 @@ const TECH_WORDS: &[&str] = &[
     "gmail",
     "google",
     "gpu",
+    "headphones",
     "hello",
     "html",
     "http",
@@ -65,6 +72,7 @@ const TECH_WORDS: &[&str] = &[
     "impl",
     "info",
     "instagram",
+    "intel",
     "ios",
     "iphone",
     "issue",
@@ -77,6 +85,7 @@ const TECH_WORDS: &[&str] = &[
     "let",
     "line",
     "link",
+    "linkedin",
     "linux",
     "llm",
     "log",
@@ -86,11 +95,14 @@ const TECH_WORDS: &[&str] = &[
     "mail",
     "main",
     "match",
+    "meeting",
     "merge",
     "microsoft",
     "model",
     "monitor",
+    "mouse",
     "mozc",
+    "mp4",
     "music",
     "mut",
     "netflix",
@@ -100,6 +112,8 @@ const TECH_WORDS: &[&str] = &[
     "notion",
     "npm",
     "null",
+    "nvidia",
+    "office",
     "ok",
     "online",
     "openai",
@@ -107,6 +121,7 @@ const TECH_WORDS: &[&str] = &[
     "pc",
     "pdf",
     "pixel",
+    "playstation",
     "png",
     "pr",
     "print",
@@ -115,12 +130,14 @@ const TECH_WORDS: &[&str] = &[
     "push",
     "python",
     "qr",
+    "railway",
     "ram",
     "react",
     "rebase",
     "reddit",
     "release",
     "return",
+    "router",
     "rust",
     "safari",
     "screen",
@@ -130,18 +147,20 @@ const TECH_WORDS: &[&str] = &[
     "slack",
     "sns",
     "some",
+    "sound",
     "spotify",
     "spring",
     "sql",
     "sqlite",
-    "ssh",
     "ssd",
+    "ssh",
     "steam",
     "str",
     "stream",
     "string",
     "struct",
     "svg",
+    "switch",
     "teams",
     "test",
     "thread",
@@ -151,10 +170,12 @@ const TECH_WORDS: &[&str] = &[
     "trait",
     "true",
     "tv",
+    "twitch",
     "twitter",
     "type",
     "typescript",
     "ubuntu",
+    "unity",
     "update",
     "url",
     "usb",
@@ -162,17 +183,22 @@ const TECH_WORDS: &[&str] = &[
     "uv",
     "ux",
     "video",
+    "vim",
     "vpn",
     "vr",
     "vram",
     "vscode",
     "warn",
+    "watch",
     "wayland",
+    "web",
+    "whatsapp",
     "wifi",
     "wiki",
     "win",
     "windows",
     "word",
+    "workspace",
     "world",
     "write",
     "wsl",
@@ -449,6 +475,15 @@ impl EnglishDetector {
             .take_while(u8::is_ascii_uppercase)
             .count();
         let known = known_prefix_len(word);
+        // Match the full product name before splitting an acronym (VSCode)
+        // or consuming its initial lowercase letter as kana (iPhone).
+        if known.is_none()
+            && (upper != 0 || word.bytes().any(|b| b.is_ascii_digit()))
+            && let Some((skip, len)) = japanese_then_english(word, at_start)
+            && is_product_token(&word[skip..skip + len])
+        {
+            return Head::Span(skip, len);
+        }
         // A tech word followed by Japanese owns the head, so `apinoURL` reads as
         // `api` + `の` + `URL` instead of collapsing the prefix into kana.
         if known.is_none() {
@@ -824,11 +859,16 @@ fn known_prefix_len(word: &str) -> Option<usize> {
     TECH_WORDS
         .iter()
         .filter_map(|prefix| {
-            lower.strip_prefix(prefix)?;
-            let suffix = &word[prefix.len()..];
+            let remainder = lower.strip_prefix(prefix)?;
+            let digits = remainder.bytes().take_while(u8::is_ascii_digit).count();
+            let len = prefix.len() + digits;
+            let suffix = &word[len..];
+            if digits > 0 && suffix.is_empty() && !JAPANESE_LIKE_TECH_WORDS.contains(prefix) {
+                return Some(len);
+            }
             if suffix.is_empty()
                 || !starts_japanese_follower(suffix)
-                || !unambiguous_consonant_boundary(prefix, suffix)
+                || !unambiguous_consonant_boundary(&word[..len], suffix)
             {
                 return None;
             }
@@ -842,7 +882,7 @@ fn known_prefix_len(word: &str) -> Option<usize> {
             // and `sometime` never do.
             let splits = valid_mixed_japanese_suffix(suffix)
                 || (!is_valid_romaji(prefix) && starts_complete_japanese_follower(suffix));
-            splits.then_some(prefix.len())
+            splits.then_some(len)
         })
         .max()
 }
@@ -1342,16 +1382,24 @@ const JAPANESE_LIKE_TECH_WORDS: &[&str] = &[
     "to", "bun",
 ];
 
+fn is_product_token(token: &str) -> bool {
+    let stem = token.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    let lower = token.to_ascii_lowercase();
+    (token.len() != stem.len() && TECH_WORDS.contains(&&lower[..stem.len()]))
+        || (token.bytes().any(|b| b.is_ascii_lowercase()) && TECH_WORDS.contains(&lower.as_str()))
+}
+
 fn chainable_tech_prefix_len(text: &str) -> Option<usize> {
     TECH_WORDS
         .iter()
         .filter_map(|tech| {
-            if !text.starts_with(tech) {
+            if !text.get(..tech.len())?.eq_ignore_ascii_case(tech) {
                 return None;
             }
             let after = &text[tech.len()..];
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
             (!JAPANESE_LIKE_TECH_WORDS.contains(tech) || after.starts_with("wo"))
-                .then_some(tech.len())
+                .then_some(tech.len() + digits)
         })
         .max()
 }
