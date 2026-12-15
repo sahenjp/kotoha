@@ -6,7 +6,7 @@
 
 namespace kotoha {
 
-inline constexpr std::size_t kCandidatePageSize = 3;
+inline constexpr std::size_t kCandidatePageSize = 9;
 
 struct CandidatePage {
     std::size_t count = 0;
