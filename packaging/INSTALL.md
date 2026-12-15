@@ -270,12 +270,14 @@ public catalog from OpenRouter when you enable catalog updates.
 
 Keyboard behaviour while composing: inline live conversion stays visible while
 typing, and no candidate list appears until `Space`/`Henkan`, `Tab`, or `Down`
-starts explicit selection. `Space`/`Henkan` start conversion selection; pressing
-them again cycles to the next candidate. `Shift+Space` cycles backward in
-selection, `Tab` starts selection at the first candidate and then cycles
-forward, `Shift+Tab` cycles backward, `Up`/`Down` cycle candidates in
-selection, `PageDown`/`PageUp` move one page of up to three candidates, and
-`1`-`3` pick a candidate on the current page (clicking works too).
+starts explicit selection. Press `Space` or `Henkan` to start conversion.
+Press `Space` again to move to the next candidate. `Tab` accepts a visible
+completion hint. Without a hint, `Tab` starts conversion and subsequent presses
+cycle forward. `Shift+Space` cycles backward in selection, `Shift+Tab` cycles
+backward, `Up`/`Down` cycle candidates in selection, `PageDown`/`PageUp` move
+one page of up to nine candidates, and `1`-`9` pick a candidate on the current
+page (clicking works too). With no active composition, `Tab` passes through to
+the application.
 `Left`/`Right` or `Ctrl+B`/`Ctrl+F` move the caret in
 the live preedit and move between segments in selection, `Home`/`End` or
 `Ctrl+A`/`Ctrl+E` move the caret to either end of the live preedit,

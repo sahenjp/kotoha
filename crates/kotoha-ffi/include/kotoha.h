@@ -85,7 +85,7 @@ char *kotoha_session_move_cursor(KotohaSession *session, int32_t delta_chars);
 char *kotoha_session_cursor_home(KotohaSession *session);
 char *kotoha_session_cursor_end(KotohaSession *session);
 char *kotoha_session_delete(KotohaSession *session);
-/* Selects tab_completion or cycles an active selection. NULL leaves Tab to the application. */
+/* Selects tab_completion or cycles an active selection. On NULL the frontend handles Tab. */
 char *kotoha_session_tab_complete(KotohaSession *session);
 char *kotoha_session_convert(KotohaSession *session);
 /*

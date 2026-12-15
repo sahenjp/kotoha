@@ -1179,23 +1179,29 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
 
     // Space and Henkan both convert. The conversion itself is synchronous (the
     // lattice is fast); only the neural preview is dispatched to the worker.
-    if ((sym == FcitxKey_space || sym == FcitxKey_Henkan) && composing &&
-        !blockingModifier(key)) {
+    auto convertComposition = [&]() {
         const bool wasSelecting = state->selecting();
         FfiString json(kotoha_session_convert_fast(session), &kotoha_string_free);
         if (finishView(this, state, keyEvent, ic, std::move(json)) &&
             !wasSelecting && state->selecting()) {
             dispatchNeural(ic);
         }
+    };
+    if ((sym == FcitxKey_space || sym == FcitxKey_Henkan) && composing &&
+        !blockingModifier(key)) {
+        convertComposition();
         return;
     }
 
-    // Plain Tab must reach the application when there is no continuation.
+    // Plain Tab accepts a continuation or cycles selection. Without one it
+    // starts conversion. Idle Tab still reaches the application.
     // An explicit prediction choice must not trigger a neural replacement.
     if (composing && sym == FcitxKey_Tab && !shift && !blockingModifier(key)) {
         FfiString json(kotoha_session_tab_complete(session), &kotoha_string_free);
         if (json) {
             finishView(this, state, keyEvent, ic, std::move(json));
+        } else {
+            convertComposition();
         }
         return;
     }
