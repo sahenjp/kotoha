@@ -1,11 +1,24 @@
 #pragma once
 
-#include <ctffunc.h>
 #include <msctf.h>
+#if __has_include(<ctffunc.h>)
+#include <ctffunc.h>
+#endif
 #include <oleauto.h>
 #include <windows.h>
 
 #include "settings_launcher.h"
+
+#ifndef __ITfFunction_INTERFACE_DEFINED__
+#define __ITfFunction_INTERFACE_DEFINED__
+inline constexpr IID IID_ITfFunction = {
+    0xdb593490, 0x098f, 0x11d3,
+    {0x8d, 0xf0, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5}};
+class ITfFunction : public IUnknown {
+public:
+    virtual HRESULT STDMETHODCALLTYPE GetDisplayName(BSTR *name) = 0;
+};
+#endif
 
 #ifndef __ITfFnConfigure_INTERFACE_DEFINED__
 #define __ITfFnConfigure_INTERFACE_DEFINED__
