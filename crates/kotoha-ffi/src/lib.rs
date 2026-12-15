@@ -4982,6 +4982,51 @@ mod tests {
     }
 
     #[test]
+    fn builtin_symbol_candidates_ship_in_live_and_selection() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+
+        for (keys, reading, surfaces) in [
+            ("kigou", "きごう", &["記号", "→", "★"][..]),
+            ("emoji", "えもじ", &["絵文字", "😀", "😊"][..]),
+            ("ha-to", "はーと", &["♥", "❤️"][..]),
+            ("yajirushi", "やじるし", &["→", "←"][..]),
+            ("hoshi", "ほし", &["★", "☆"][..]),
+            ("egao", "えがお", &["😀", "😊"][..]),
+        ] {
+            let session = session_for(engine);
+            let live = unsafe { type_text(session, keys) };
+            assert_eq!(live["reading"], reading, "{keys}");
+            for surface in surfaces {
+                assert!(
+                    candidate_position(&live, surface).is_some(),
+                    "{keys} live misses {surface}: {live}"
+                );
+            }
+
+            let selected = unsafe { take_json(kotoha_session_convert(session)) };
+            for surface in surfaces {
+                assert!(
+                    candidate_position(&selected, surface).is_some(),
+                    "{keys} selection misses {surface}: {selected}"
+                );
+            }
+            if keys == "hoshi" {
+                let index = candidate_position(&selected, "★").expect("star candidate");
+                let chosen = unsafe { take_json(kotoha_session_select_candidate(session, index)) };
+                assert_eq!(chosen["display_text"], "★");
+                let commit = unsafe { take_json(kotoha_session_commit(session)) };
+                assert_eq!(commit["text"], "★");
+                assert_eq!(commit["reading"], "ほし");
+            }
+            unsafe { kotoha_session_free(session) };
+        }
+
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn mozc_plain_hiragana_commit_is_not_a_correction() {
         let path = fixture_path();
         let engine = engine_for_style(&path, None, CompositionStyle::Mozc);

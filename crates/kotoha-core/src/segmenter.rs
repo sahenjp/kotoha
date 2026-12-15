@@ -131,62 +131,77 @@ pub(crate) fn collect_candidates(
     } else {
         options.max_nbest
     };
-    groups(
+    let mut group_ranges: Vec<_> = groups(
         lexicon,
         &path.nodes,
         cuts,
         boundaries.infer_boundaries,
         boundaries.use_kototok,
     )
-    .map(|range| {
-        let segment = make_segment(reading, &path.nodes[range.clone()]);
-        let context = Context {
-            left_rid: range
-                .start
-                .checked_sub(1)
-                .map(|index| path.nodes[index].rid),
-            right_lid: path.nodes.get(range.end).map(|node| node.lid),
-        };
-        let inner_cuts: Vec<_> = options
-            .forced_boundaries
-            .iter()
-            .copied()
-            .filter(|&cut| segment.start < cut && cut < segment.end)
-            .map(|cut| cut - segment.start)
-            .collect();
-        let alternatives = Lattice.convert_with_context(
-            lexicon,
-            &segment.reading,
-            limit,
-            ConvertOptions {
-                prefix_constraint: if segment.start == 0 {
-                    options.prefix_constraint
-                } else {
-                    None
+    .collect();
+    if cuts.is_empty() && group_ranges.len() > 1 && has_builtin_candidates(reading) {
+        group_ranges.clear();
+        group_ranges.push(0..path.nodes.len());
+    }
+    group_ranges
+        .into_iter()
+        .map(|range| {
+            let segment = make_segment(reading, &path.nodes[range.clone()]);
+            let context = Context {
+                left_rid: range
+                    .start
+                    .checked_sub(1)
+                    .map(|index| path.nodes[index].rid),
+                right_lid: path.nodes.get(range.end).map(|node| node.lid),
+            };
+            let inner_cuts: Vec<_> = options
+                .forced_boundaries
+                .iter()
+                .copied()
+                .filter(|&cut| segment.start < cut && cut < segment.end)
+                .map(|cut| cut - segment.start)
+                .collect();
+            let alternatives = Lattice.convert_with_context(
+                lexicon,
+                &segment.reading,
+                limit,
+                ConvertOptions {
+                    prefix_constraint: if segment.start == 0 {
+                        options.prefix_constraint
+                    } else {
+                        None
+                    },
+                    forced_boundaries: &inner_cuts,
+                    ..options.clone()
                 },
-                forced_boundaries: &inner_cuts,
-                ..options.clone()
-            },
-            context,
-        );
-        let mut candidates = vec![segment.surface.clone()];
-        let hira = kata_to_hira(&segment.reading);
-        let kata = hira_to_kata(&hira);
-        for surface in alternatives
-            .into_iter()
-            .map(|path| path.surface)
-            .chain([hira, kata])
-            .chain(raw_for(segment.start..segment.end))
-        {
-            push_unique_candidate(&mut candidates, surface);
-        }
-        push_romaji_kana_candidates(lexicon, &mut candidates, &segment, &options, limit, context);
-        SegmentCandidates {
-            segment,
-            candidates,
-        }
-    })
-    .collect()
+                context,
+            );
+            let mut candidates = vec![segment.surface.clone()];
+            let hira = kata_to_hira(&segment.reading);
+            let kata = hira_to_kata(&hira);
+            for surface in alternatives
+                .into_iter()
+                .map(|path| path.surface)
+                .chain([hira, kata])
+                .chain(raw_for(segment.start..segment.end))
+            {
+                push_unique_candidate(&mut candidates, surface);
+            }
+            push_romaji_kana_candidates(
+                lexicon,
+                &mut candidates,
+                &segment,
+                &options,
+                limit,
+                context,
+            );
+            insert_builtin_candidates(&mut candidates, &segment.reading);
+            SegmentCandidates {
+                segment,
+                candidates,
+            }
+        })
+        .collect()
 }
 
 /// Aligns a neural whole-composition surface onto reading-byte segment ranges.
@@ -304,6 +319,132 @@ pub fn align_surface_segments(
 fn push_unique_candidate(candidates: &mut Vec<String>, surface: String) {
     if !candidates.contains(&surface) {
         candidates.push(surface);
+    }
+}
+
+const BUILTIN_CANDIDATES: &[(&str, &[&str])] = &[
+    (
+        "きごう",
+        &[
+            "記号", "※", "→", "←", "↑", "↓", "♥", "★", "☆", "、", "。", "！", "？", "・", "…",
+            "「", "」", "『", "』", "（", "）", "【", "】", "〜", "～", "−", "＋", "×", "÷", "±",
+            "≠", "≒", "∞", "℃", "％", "＃", "＆", "＠", "〒", "♪", "✓", "⚠",
+        ],
+    ),
+    (
+        "えもじ",
+        &[
+            "絵文字",
+            "😀",
+            "😊",
+            "😂",
+            "😍",
+            "😭",
+            "👍",
+            "🙏",
+            "🎉",
+            "😃",
+            "😄",
+            "😁",
+            "😆",
+            "🤣",
+            "😘",
+            "😢",
+            "😡",
+            "😅",
+            "😴",
+            "🥺",
+            "😎",
+            "🤔",
+            "👎",
+            "👏",
+            "🙌",
+            "🤝",
+            "💪",
+            "💯",
+            "🔥",
+            "✨",
+            "❤️",
+            "💔",
+            "🌸",
+            "🍀",
+        ],
+    ),
+    (
+        "はーと",
+        &[
+            "♥",
+            "❤️",
+            "❤",
+            "💕",
+            "💖",
+            "💗",
+            "💓",
+            "💞",
+            "💘",
+            "💝",
+            "ハート",
+        ],
+    ),
+    (
+        "やじるし",
+        &[
+            "→", "←", "↑", "↓", "↔", "↕", "⇒", "⇐", "⇑", "⇓", "➡️", "⬅️", "⬆️", "⬇️", "矢印",
+        ],
+    ),
+    (
+        "ほし",
+        &["★", "☆", "✩", "✪", "✦", "✧", "✰", "⭐", "🌟", "💫", "星"],
+    ),
+    (
+        "えがお",
+        &["😀", "😃", "😄", "😊", "☺️", "☺", "🙂", "😉", "😍", "笑顔"],
+    ),
+];
+
+fn direct_builtin_candidates(reading: &str) -> Option<&'static [&'static str]> {
+    BUILTIN_CANDIDATES
+        .iter()
+        .find(|(key, _)| *key == reading)
+        .map(|(_, candidates)| *candidates)
+}
+
+fn builtin_candidates(reading: &str) -> &'static [&'static str] {
+    if let Some(candidates) = direct_builtin_candidates(reading) {
+        return candidates;
+    }
+    if reading
+        .chars()
+        .any(|ch| matches!(ch, '\u{30a1}'..='\u{30f6}' | 'ヽ' | 'ヾ' | 'ヷ'..='ヺ'))
+    {
+        let normalized = kata_to_hira(reading);
+        return direct_builtin_candidates(&normalized).unwrap_or(&[]);
+    }
+    &[]
+}
+
+fn has_builtin_candidates(reading: &str) -> bool {
+    !builtin_candidates(reading).is_empty()
+}
+
+fn insert_builtin_candidates(candidates: &mut Vec<String>, reading: &str) {
+    let builtins = builtin_candidates(reading);
+    if builtins.is_empty() {
+        return;
+    }
+    let mut insert_at = 1.min(candidates.len());
+    for &surface in builtins {
+        if candidates
+            .first()
+            .is_some_and(|candidate| candidate == surface)
+        {
+            continue;
+        }
+        if let Some(existing) = candidates.iter().position(|candidate| candidate == surface) {
+            candidates.remove(existing);
+        }
+        candidates.insert(insert_at.min(candidates.len()), surface.to_owned());
+        insert_at += 1;
     }
 }
 
