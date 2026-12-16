@@ -59,7 +59,7 @@ pub(crate) fn is_legacy_datetime_reading(reading: &str) -> bool {
 }
 
 /// Generated values should never turn into persistent history suggestions.
-pub(crate) fn is_generated_conversion(reading: &str, surface: &str) -> bool {
+pub fn is_generated_conversion(reading: &str, surface: &str) -> bool {
     let key = convenience_key(reading);
     let surface = surface.trim();
     match key.as_str() {
@@ -108,12 +108,32 @@ pub(crate) fn is_generated_conversion(reading: &str, surface: &str) -> bool {
         }
         "uuid" | "guid" => is_uuid_surface(surface),
         _ => {
-            if parse_relative_key(&key).is_some() {
-                return surface.starts_with(|ch: char| ch.is_ascii_digit());
+            if let Some((_, unit)) = parse_relative_key(&key) {
+                return match unit {
+                    RelativeUnit::DaysLater | RelativeUnit::DaysAgo => {
+                        surface.contains('/')
+                            || surface.contains('-')
+                            || (surface.contains('(') && surface.contains('日'))
+                            || (surface.contains('年')
+                                && surface.contains('月')
+                                && surface.contains('日'))
+                    }
+                    RelativeUnit::MinutesLater
+                    | RelativeUnit::MinutesAgo
+                    | RelativeUnit::HoursLater
+                    | RelativeUnit::HoursAgo => surface.contains(':'),
+                };
             }
             if is_era_conversion_key(&key) {
-                return surface.starts_with(|ch: char| ch.is_ascii_digit())
-                    || starts_japanese_era(surface);
+                let ascii_year_key = key.strip_suffix("ねん").is_some_and(|year| {
+                    year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit())
+                });
+                if ascii_year_key {
+                    return starts_japanese_era(surface);
+                }
+                return (surface.ends_with('年')
+                    && surface.starts_with(|ch: char| ch.is_ascii_digit()))
+                    || (!surface.is_empty() && surface.bytes().all(|byte| byte.is_ascii_digit()));
             }
             if based_number_value(&key).is_some() {
                 return !surface.is_empty() && surface.bytes().all(|byte| byte.is_ascii_digit());
@@ -210,22 +230,6 @@ impl LocalDateTime {
             year,
             month,
             day,
-            ..self
-        }
-    }
-
-    fn shifted_minutes(self, minutes: i64) -> Self {
-        let minute_of_day = i64::from(self.hour) * 60 + i64::from(self.minute) + minutes;
-        let day_shift = minute_of_day.div_euclid(24 * 60);
-        let minute = minute_of_day.rem_euclid(24 * 60);
-        let serial = days_from_civil(self.year, self.month, self.day) + day_shift;
-        let (year, month, day) = civil_from_days(serial);
-        Self {
-            year,
-            month,
-            day,
-            hour: (minute / 60) as i32,
-            minute: (minute % 60) as i32,
             ..self
         }
     }
@@ -597,7 +601,9 @@ enum RelativeUnit {
     DaysLater,
     DaysAgo,
     MinutesLater,
+    MinutesAgo,
     HoursLater,
+    HoursAgo,
 }
 
 fn parse_relative_key(key: &str) -> Option<(u64, RelativeUnit)> {
@@ -605,7 +611,11 @@ fn parse_relative_key(key: &str) -> Option<(u64, RelativeUnit)> {
         ("にちご", RelativeUnit::DaysLater),
         ("にちまえ", RelativeUnit::DaysAgo),
         ("ふんご", RelativeUnit::MinutesLater),
+        ("ぷんご", RelativeUnit::MinutesLater),
+        ("ふんまえ", RelativeUnit::MinutesAgo),
+        ("ぷんまえ", RelativeUnit::MinutesAgo),
         ("じかんご", RelativeUnit::HoursLater),
+        ("じかんまえ", RelativeUnit::HoursAgo),
     ] {
         if let Some(number) = key.strip_suffix(suffix) {
             let value = parse_ascii_u64(number)?;
@@ -624,16 +634,32 @@ fn parse_ascii_u64(text: &str) -> Option<u64> {
 
 fn dynamic_candidates(key: &str, epoch: i64) -> Option<Vec<(String, i16)>> {
     if let Some((value, unit)) = parse_relative_key(key) {
-        let now = local_datetime(epoch, false)?;
         let shifted = match unit {
-            RelativeUnit::DaysLater => now.shifted_days(value as i64),
-            RelativeUnit::DaysAgo => now.shifted_days(-(value as i64)),
-            RelativeUnit::MinutesLater => now.shifted_minutes(value as i64),
-            RelativeUnit::HoursLater => now.shifted_minutes((value * 60) as i64),
+            RelativeUnit::DaysLater => local_datetime(epoch, false)?.shifted_days(value as i64),
+            RelativeUnit::DaysAgo => local_datetime(epoch, false)?.shifted_days(-(value as i64)),
+            RelativeUnit::MinutesLater => {
+                let delta = i64::try_from(value).ok()?.checked_mul(60)?;
+                local_datetime(epoch.checked_add(delta)?, false)?
+            }
+            RelativeUnit::MinutesAgo => {
+                let delta = i64::try_from(value).ok()?.checked_mul(60)?;
+                local_datetime(epoch.checked_sub(delta)?, false)?
+            }
+            RelativeUnit::HoursLater => {
+                let delta = i64::try_from(value).ok()?.checked_mul(3600)?;
+                local_datetime(epoch.checked_add(delta)?, false)?
+            }
+            RelativeUnit::HoursAgo => {
+                let delta = i64::try_from(value).ok()?.checked_mul(3600)?;
+                local_datetime(epoch.checked_sub(delta)?, false)?
+            }
         };
         return Some(match unit {
             RelativeUnit::DaysLater | RelativeUnit::DaysAgo => date_entries(shifted, 1200),
-            RelativeUnit::MinutesLater | RelativeUnit::HoursLater => vec![
+            RelativeUnit::MinutesLater
+            | RelativeUnit::MinutesAgo
+            | RelativeUnit::HoursLater
+            | RelativeUnit::HoursAgo => vec![
                 (shifted.short_clock(), 1200),
                 (shifted.clock(), 1300),
                 (
@@ -657,7 +683,7 @@ fn dynamic_candidates(key: &str, epoch: i64) -> Option<Vec<(String, i16)>> {
         return Some(candidates);
     }
     if let Some(value) = based_number_value(key) {
-        return Some(vec![(value.to_string(), 1200)]);
+        return Some(vec![(value.to_string(), 7000)]);
     }
     if let Some((count, sides)) = parse_dice(key) {
         return dice_candidates(count, sides);
@@ -670,7 +696,7 @@ fn era_conversion_candidates(key: &str) -> Option<Vec<(String, i16)>> {
         if year_text.len() == 4 && year_text.bytes().all(|byte| byte.is_ascii_digit()) {
             let year: i32 = year_text.parse().ok()?;
             let era = japanese_era_year(year)?;
-            return Some(vec![(era, 1200), (format!("{year}年"), 1300)]);
+            return Some(vec![(era, 1200)]);
         }
         for (prefix, start_year, end_year) in [
             ("れいわ", 2019, None),
@@ -1127,6 +1153,16 @@ mod tests {
         assert!(!is_generated_conversion("せいれき", "西暦"));
         assert!(!is_generated_conversion("ようび", "曜日"));
         assert!(!is_generated_conversion("きょう", "今日"));
+        assert!(!is_generated_conversion("3にちご", "3日後"));
+        assert!(!is_generated_conversion("3にちまえ", "3日前"));
+        assert!(!is_generated_conversion("1じかんご", "1時間後"));
+        assert!(!is_generated_conversion("10ふんご", "10分後"));
+        assert!(!is_generated_conversion("10ぷんご", "10分後"));
+        assert!(!is_generated_conversion("2026ねん", "2026年"));
+        assert!(is_generated_conversion("2026ねん", "令和8年"));
+        assert!(is_generated_conversion("れいわ8ねん", "2026年"));
+        assert!(!convenience_candidates("10ぷんご").is_empty());
+        assert!(!convenience_candidates("10ぷんまえ").is_empty());
     }
 
     #[test]

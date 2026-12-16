@@ -19,6 +19,7 @@ extern "C" {
 #include "kotoha.h"
 }
 
+#include "candidate_page.h"
 #include "json.h"
 
 namespace {
@@ -88,9 +89,10 @@ std::string joinCandidates(const std::vector<std::string> &candidates) {
 
 bool pageContains(const kotoha::SessionViewData &view, const std::string &surface,
                   const std::string &reading) {
-    const bool present =
-        std::find(view.candidates.begin(), view.candidates.end(), surface) !=
-        view.candidates.end();
+    const auto pageEnd =
+        view.candidates.begin() +
+        static_cast<std::ptrdiff_t>(std::min(view.candidates.size(), kotoha::kCandidatePageSize));
+    const bool present = std::find(view.candidates.begin(), pageEnd, surface) != pageEnd;
     if (!present) {
         std::cerr << "FAIL: " << surface << " is not on the first candidate page for " << reading
                   << ": " << joinCandidates(view.candidates) << '\n';

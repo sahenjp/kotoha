@@ -624,6 +624,12 @@ impl EnglishDetector {
         let mut after_span = false;
         while cursor < word.len() {
             let rest = &word[cursor..];
+            if cursor == 0
+                && let Some(len) = based_number_literal_len(rest)
+            {
+                spans.push(base..base + len);
+                break;
+            }
             let at_start = !after_span;
             let split = match self.ascii_head(rest, at_start) {
                 Head::Span(skip, len) if cursor == 0 || skip != 0 => Some((skip, len)),
@@ -662,6 +668,28 @@ impl EnglishDetector {
             after_span = true;
         }
     }
+}
+
+fn based_number_literal_len(word: &str) -> Option<usize> {
+    if let Some(rest) = word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")) {
+        let digits = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_hexdigit())
+            .count();
+        if digits > 0 && digits == rest.len() {
+            return Some(2 + digits);
+        }
+    }
+    if let Some(rest) = word.strip_prefix("0b").or_else(|| word.strip_prefix("0B")) {
+        let digits = rest
+            .bytes()
+            .take_while(|byte| matches!(byte, b'0' | b'1'))
+            .count();
+        if digits > 0 && digits == rest.len() {
+            return Some(2 + digits);
+        }
+    }
+    None
 }
 
 fn chunks(text: &str, accepts: impl Fn(char) -> bool) -> impl Iterator<Item = (usize, &str)> {

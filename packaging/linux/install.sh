@@ -122,8 +122,8 @@ else
         if [[ -d $mozc_dir ]] || { ! "$dry" && [[ ! -f $dict ]]; }; then
             extra=()
             if [[ -d $root/data/sudachi ]]; then extra+=(--sudachi-dir "$root/data/sudachi"); fi
-            for overlay in "$root"/data/overlays/*.tsv; do
-                [[ -f $overlay ]] && extra+=(--overlay "$overlay")
+            for name in symbols_emoji.tsv mozc_default.tsv; do
+                [[ -f $root/data/overlays/$name ]] && extra+=(--overlay "$root/data/overlays/$name")
             done
             run "$cli" compile --mozc-dir "$mozc_dir" "${extra[@]}" --out "$dict"
         fi

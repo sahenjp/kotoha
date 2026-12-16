@@ -74,6 +74,10 @@ package() {
     install -Dm644 "$_srcroot/packaging/config.json.example" \
         "$pkgdir/usr/share/kotoha/config.json.example"
     install -Dm644 "$_srcroot/packaging/INSTALL.md" "$pkgdir/usr/share/doc/kotoha/INSTALL.md"
+    if [[ -f "$_srcroot/data/overlays/THIRD_PARTY_NOTICES.md" ]]; then
+        install -Dm644 "$_srcroot/data/overlays/THIRD_PARTY_NOTICES.md" \
+            "$pkgdir/usr/share/doc/kotoha/THIRD_PARTY_NOTICES.md"
+    fi
 
     for model in "$_srcroot"/data/models/*.gguf "$_srcroot"/data/*.gguf; do
         [[ -f $model ]] || continue

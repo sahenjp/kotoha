@@ -738,7 +738,12 @@ impl KotohaSession {
         self.selected_prediction_reading = None;
         self.selected_context_prediction = None;
         let mut special = self.special_for(reading);
-        let mut snapshot = self.snapshot_for(reading, &special);
+        let lattice_special: Vec<DynamicEntry> = special
+            .iter()
+            .filter(|entry| !is_based_number_key(&entry.reading))
+            .cloned()
+            .collect();
+        let mut snapshot = self.snapshot_for(reading, &lattice_special);
         if !self.dict.exact_lookup(reading).is_empty() {
             Self::remove_strict_substring_history(&mut snapshot, reading);
         }
@@ -1316,13 +1321,26 @@ impl KotohaSession {
             }
             suggestions.truncate(self.config.max_candidates);
         }
-        self.prioritize_special(view, &mut suggestions);
+        self.prioritize_special(view, &mut suggestions, self.config.max_candidates);
         suggestions
+    }
+
+    fn selection_candidate_cap(&self) -> usize {
+        if self.config.max_candidates >= 9 {
+            self.config.max_candidates.max(64)
+        } else {
+            self.config.max_candidates
+        }
     }
 
     /// Keep exact options ahead of prefix completions and the bounded n-best
     /// list. A date follows the ordinary conversion even in a crowded dictionary.
-    fn prioritize_special(&self, view: &SessionView, suggestions: &mut Vec<(String, String)>) {
+    fn prioritize_special(
+        &self,
+        view: &SessionView,
+        suggestions: &mut Vec<(String, String)>,
+        limit: usize,
+    ) {
         let Some(first) = self.special_candidates.first() else {
             return;
         };
@@ -1331,9 +1349,10 @@ impl KotohaSession {
         let raw_command = first.reading == view.raw_ascii
             && first.reading != view.reading
             && first.reading.is_ascii();
+        let based_number_command = is_based_number_key(&first.reading);
         let leading = if live_date {
             2
-        } else if raw_command && view.mode == SessionMode::Selecting {
+        } else if (raw_command || based_number_command) && view.mode == SessionMode::Selecting {
             0
         } else {
             1
@@ -1361,7 +1380,7 @@ impl KotohaSession {
                 (first.reading.clone(), first.reading.clone()),
             );
         }
-        suggestions.truncate(self.config.max_candidates);
+        suggestions.truncate(limit);
     }
 
     fn record_commit(&mut self, reading: &str, text: &str, was_corrected: bool) {
@@ -1394,7 +1413,10 @@ impl KotohaSession {
         if surface.is_empty() || reading.is_empty() {
             return;
         }
-        if self.config.enable_auto_learning && context.history_enabled() {
+        if self.config.enable_auto_learning
+            && context.history_enabled()
+            && !kotoha_context::convenience::is_generated_conversion(&reading, surface)
+        {
             if let Some(previous) = self.previous_transition_surface.as_deref()
                 && context
                     .history()
@@ -1416,7 +1438,9 @@ impl KotohaSession {
         } else {
             self.previous_transition_surface = None;
         }
-        if update_left_context {
+        if update_left_context
+            && !kotoha_context::convenience::is_generated_conversion(&reading, surface)
+        {
             self.append_previous_committed_surface(surface);
         }
     }
@@ -2125,6 +2149,10 @@ fn load_neural(config: &KotohaConfig) -> Option<Arc<WorkerEngine>> {
 #[cfg(not(feature = "neural"))]
 fn load_neural(_config: &KotohaConfig) -> Option<Arc<WorkerEngine>> {
     None
+}
+
+fn is_based_number_key(key: &str) -> bool {
+    key.starts_with("0x") || key.starts_with("0X") || key.starts_with("0b") || key.starts_with("0B")
 }
 
 fn push_unique(candidates: &mut Vec<String>, candidate: String) {
@@ -2889,11 +2917,20 @@ fn convert_session(session: &mut KotohaSession, neural: bool) {
             for surface in alternatives {
                 push_unique(&mut choices, surface.clone());
             }
+            let cap = session.selection_candidate_cap();
+            let hira = kata_to_hira(&view.reading);
+            if !hira.is_empty() && !choices.contains(&hira) {
+                if choices.len() < cap {
+                    choices.push(hira);
+                } else if cap > RESERVED_LEADING_CANDIDATES {
+                    choices[cap - 1] = hira;
+                }
+            }
             let mut suggestions = choices
                 .into_iter()
                 .map(|s| (s, view.reading.clone()))
                 .collect();
-            session.prioritize_special(&view, &mut suggestions);
+            session.prioritize_special(&view, &mut suggestions, cap);
             session.adopt_live_suggestion(view.revision, 0, suggestions);
         } else if let Some(cached) = session.cached_neural_surface(&view.reading) {
             session.adopt_neural_surface(view.revision, cached);
@@ -7635,6 +7672,79 @@ mod tests {
         }
 
         unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn hex_commands_commit_literally_on_enter_and_convert_after_space() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        for (keys, decimal) in [("0x1f", "31"), ("0x12f", "303"), ("0x1b", "27")] {
+            let session = session_for(engine);
+            unsafe {
+                let mut config = (*session).config.clone();
+                config.enable_convenience_conversions = true;
+                (*session).apply_runtime_config(config);
+                let live = type_text(session, keys);
+                assert_eq!(live["display_text"], keys, "{live}");
+                assert!(candidate_position(&live, decimal).is_some(), "{live}");
+                let commit = take_json(kotoha_session_commit(session));
+                assert_eq!(commit["text"], keys);
+
+                type_text(session, keys);
+                let converted = take_json(kotoha_session_convert_fast(session));
+                assert_eq!(converted["display_text"], decimal, "{converted}");
+                let commit = take_json(kotoha_session_commit(session));
+                assert_eq!(commit["text"], decimal);
+                kotoha_session_free(session);
+            }
+        }
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn generated_guid_never_leaks_into_subsequent_history_context_key() {
+        let path = fixture_path();
+        let history_path = temp_path("guid-context-isolation", "sqlite");
+        let engine = engine_for(&path, Some(history_path.clone()));
+        let session = session_for(engine);
+        let guid: String;
+        unsafe {
+            let mut config = (*session).config.clone();
+            config.enable_convenience_conversions = true;
+            (*session).apply_runtime_config(config);
+            set_app(session, "editor");
+            type_text(session, "guid");
+            take_json(kotoha_session_convert_fast(session));
+            guid = take_json(kotoha_session_commit(session))["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(guid.len(), 36);
+            assert!((*session).previous_committed_surface.is_none());
+
+            type_text(session, "kyou");
+            take_json(kotoha_session_commit(session));
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let history = HistoryDb::open(&history_path).unwrap();
+        let first_part = guid.split('-').next().unwrap();
+        let entries = history.list_entries("", 100).unwrap();
+        assert!(entries.iter().all(|e| e.surface != guid), "{entries:?}");
+        assert!(
+            history
+                .predict_next_words(first_part, "きょう", AppDomain::General, 8)
+                .unwrap()
+                .is_empty()
+        );
+        let result = history
+            .query_for_reading("きょう", first_part, AppDomain::General, 8)
+            .unwrap();
+        assert!(result.matches.iter().all(|m| m.affinity == 0), "{result:?}");
+        drop(history);
+        let _ = fs::remove_file(history_path);
         let _ = fs::remove_file(path);
     }
 }

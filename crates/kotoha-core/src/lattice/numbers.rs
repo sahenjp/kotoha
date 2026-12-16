@@ -192,10 +192,28 @@ fn emit_standalone_numerals(s: &str, emit: &mut impl FnMut(usize, String, i64)) 
     }
 }
 
+pub(super) fn allows_standalone(left: &str) -> bool {
+    let Some(prev) = left.chars().next_back() else {
+        return true;
+    };
+    !prev.is_ascii_alphanumeric() && !matches!(prev, '.' | ',' | ':' | '/' | '-' | '_')
+}
+
 /// Keep a whole date in one style. Emitting independent width alternatives
 /// for each component would consume the beam with mixed-width permutations.
-pub(super) fn variants(s: &str, mut emit: impl FnMut(usize, String, i64)) {
-    emit_standalone_numerals(s, &mut emit);
+#[cfg(test)]
+pub(super) fn variants(s: &str, emit: impl FnMut(usize, String, i64)) {
+    variants_with_standalone(s, true, emit);
+}
+
+pub(super) fn variants_with_standalone(
+    s: &str,
+    allow_standalone: bool,
+    mut emit: impl FnMut(usize, String, i64),
+) {
+    if allow_standalone {
+        emit_standalone_numerals(s, &mut emit);
+    }
     let Some(first) = part(s) else { return };
     let mut parts = [first; 3];
     let mut count = 1;
@@ -305,6 +323,16 @@ mod tests {
                     })),
                 "{reading}: {rows:?}"
             );
+        }
+    }
+
+    #[test]
+    fn standalone_numerals_are_suppressed_after_ascii_or_decimal_separators() {
+        for left in ["GPT", "Windows", "3.", "1,", "v1.", "foo_"] {
+            assert!(!allows_standalone(left), "{left}");
+        }
+        for left in ["", " ", "第", "（", "「"] {
+            assert!(allows_standalone(left), "{left}");
         }
     }
 }

@@ -470,24 +470,26 @@ impl ContextManager {
             || is_generated_conversion(reading, surface)
         {
             self.previous_surface = None;
-        } else if self.history_enabled && self.enable_auto_learning {
-            self.history.record_commit_after(
-                self.previous_surface.as_deref(),
-                reading,
-                surface,
-                self.app_domain,
-                &context_before,
-                was_corrected,
-            )?;
-            let surface = surface.trim();
-            if !surface.is_empty() && !reading.trim().is_empty() {
-                self.previous_surface = (!surface.ends_with(['。', '！', '？', '.', '!', '?'])
-                    && surface.chars().count() <= self.max_context_chars)
-                    .then(|| surface.to_owned());
+        } else {
+            if self.history_enabled && self.enable_auto_learning {
+                self.history.record_commit_after(
+                    self.previous_surface.as_deref(),
+                    reading,
+                    surface,
+                    self.app_domain,
+                    &context_before,
+                    was_corrected,
+                )?;
+                let surface = surface.trim();
+                if !surface.is_empty() && !reading.trim().is_empty() {
+                    self.previous_surface = (!surface.ends_with(['。', '！', '？', '.', '!', '?'])
+                        && surface.chars().count() <= self.max_context_chars)
+                        .then(|| surface.to_owned());
+                }
             }
-        }
-        if !self.program.is_empty() {
-            self.append_context(surface);
+            if !self.program.is_empty() {
+                self.append_context(surface);
+            }
         }
         Ok(())
     }
@@ -1003,5 +1005,32 @@ mod tests {
         let mut manager = ContextManager::in_memory().expect("memory manager");
         manager.set_focus("firefox", Some("login"), Some(""), true);
         assert!(manager.predict_prefix("よろし", 8).is_empty());
+    }
+
+    #[test]
+    fn generated_guid_and_dice_do_not_pollute_context_while_normal_dates_learn() {
+        let mut manager = ContextManager::in_memory().expect("memory manager");
+        manager.set_focus("editor", Some("doc"), Some(""), false);
+        let guid = "550e8400-e29b-41d4-a716-446655440000";
+        manager.record_commit("guid", guid, false).unwrap();
+        manager.record_commit("2d6", "3+4=7", false).unwrap();
+        manager.record_commit("わたし", "私", false).unwrap();
+        assert!(!manager.combined_context().contains("550e8400"));
+        assert!(!manager.combined_context().contains("3+4=7"));
+
+        manager.record_commit("3にちご", "3日後", false).unwrap();
+        manager.record_commit("2026ねん", "2026年", false).unwrap();
+        assert!(
+            manager
+                .predict_prefix("3にち", 8)
+                .iter()
+                .any(|p| p.surface == "3日後")
+        );
+        assert!(
+            manager
+                .predict_prefix("2026", 8)
+                .iter()
+                .any(|p| p.surface == "2026年")
+        );
     }
 }

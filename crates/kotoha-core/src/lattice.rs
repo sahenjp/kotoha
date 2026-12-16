@@ -589,16 +589,21 @@ impl<'a> Search<'a> {
                         | 'せ'
                 ) || (numbers::is_digit(ch) && !reading[..start].ends_with(numbers::is_digit))
                 {
-                    numbers::variants(suffix, |len, surface, cost| {
-                        variant(
-                            len,
-                            surface,
-                            japanese::NUMBER,
-                            japanese::COUNTER,
-                            cost,
-                            false,
-                        )
-                    });
+                    let allow_standalone = numbers::allows_standalone(&reading[..start]);
+                    numbers::variants_with_standalone(
+                        suffix,
+                        allow_standalone,
+                        |len, surface, cost| {
+                            variant(
+                                len,
+                                surface,
+                                japanese::NUMBER,
+                                japanese::COUNTER,
+                                cost,
+                                false,
+                            )
+                        },
+                    );
                 }
                 if suffix.len() >= 18
                     && let Some((len, name)) = japanese::initialism(suffix)

@@ -422,17 +422,29 @@ fn compile_dir(
     if let Some(dir) = sudachi {
         crate::sudachi::merge(dir, &mut entries, &pos_features, common_noun_id)?;
     }
+    const DEFAULT_OVERLAYS: &[&str] = &["symbols_emoji.tsv", "mozc_default.tsv"];
     let automatic_overlays = if overlays.is_empty() {
-        discover_overlay_files(mozc_dir)?
+        discover_default_overlays(mozc_dir, DEFAULT_OVERLAYS)
     } else {
         Vec::new()
     };
-    for overlay in overlays
+    let overlay_paths: Vec<&Path> = overlays
         .iter()
         .copied()
         .chain(automatic_overlays.iter().map(PathBuf::as_path))
-    {
-        entries.extend(load_overlay_entries(overlay, common_noun_id)?);
+        .collect();
+    if !overlay_paths.is_empty() {
+        let mut seen: std::collections::HashSet<(String, String)> = entries
+            .iter()
+            .map(|entry| (entry.reading.clone(), entry.surface.clone()))
+            .collect();
+        for overlay in overlay_paths {
+            for entry in load_overlay_entries(overlay, common_noun_id)? {
+                if seen.insert((entry.reading.clone(), entry.surface.clone())) {
+                    entries.push(entry);
+                }
+            }
+        }
     }
 
     let bytes = compile_from_entries(
@@ -455,22 +467,18 @@ fn compile_dir(
     })
 }
 
-fn discover_overlay_files(mozc_dir: &Path) -> Result<Vec<PathBuf>, DictError> {
+fn discover_default_overlays(mozc_dir: &Path, names: &[&str]) -> Vec<PathBuf> {
     let Some(overlay_dir) = mozc_dir.parent().map(|parent| parent.join("overlays")) else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     if !overlay_dir.is_dir() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let mut files = Vec::new();
-    for entry in fs::read_dir(&overlay_dir)? {
-        let path = entry?.path();
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "tsv") {
-            files.push(path);
-        }
-    }
-    files.sort();
-    Ok(files)
+    names
+        .iter()
+        .map(|name| overlay_dir.join(name))
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 fn resolve_common_noun_id(pos_features: &[String], pos_size: usize) -> Result<u16, DictError> {
@@ -927,7 +935,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlay_discovery_uses_sorted_sibling_tsv_files() {
+    fn overlay_discovery_loads_only_explicit_default_manifest() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -940,14 +948,17 @@ mod tests {
         let overlays = root.join("overlays");
         fs::create_dir_all(&mozc).unwrap();
         fs::create_dir_all(&overlays).unwrap();
-        let second = overlays.join("b.tsv");
-        let first = overlays.join("a.tsv");
+        let second = overlays.join("mozc_default.tsv");
+        let first = overlays.join("symbols_emoji.tsv");
         fs::write(&second, "").unwrap();
         fs::write(&first, "").unwrap();
-        fs::write(overlays.join("z.txt"), "").unwrap();
+        fs::write(overlays.join("extra_untracked.tsv"), "bad").unwrap();
         fs::create_dir(overlays.join("directory.tsv")).unwrap();
 
-        assert_eq!(discover_overlay_files(&mozc).unwrap(), vec![first, second]);
+        assert_eq!(
+            discover_default_overlays(&mozc, &["symbols_emoji.tsv", "mozc_default.tsv"]),
+            vec![first, second]
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 
