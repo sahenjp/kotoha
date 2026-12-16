@@ -8,6 +8,8 @@ struct Part {
 }
 
 const DIGITS: [&str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+const ROMAN_UPPER: [&str; 12] = ["Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ", "Ⅺ", "Ⅻ"];
+const ROMAN_LOWER: [&str; 12] = ["ⅰ", "ⅱ", "ⅲ", "ⅳ", "ⅴ", "ⅵ", "ⅶ", "ⅷ", "ⅸ", "ⅹ", "ⅺ", "ⅻ"];
 
 fn digit(s: &str) -> Option<(u16, &str)> {
     let (word, value) = match s.chars().next()? {
@@ -80,12 +82,16 @@ fn decimal(s: &str) -> Option<(u16, &str)> {
     (len > 0).then_some((value, &s[len..]))
 }
 
-fn part(s: &str) -> Option<Part> {
-    let (value, tail) = if s.starts_with(is_digit) {
-        decimal(s)?
+fn numeric_value(s: &str) -> Option<(u16, &str)> {
+    if s.starts_with(is_digit) {
+        decimal(s)
     } else {
-        number(s)?
-    };
+        number(s)
+    }
+}
+
+fn part(s: &str) -> Option<Part> {
+    let (value, tail) = numeric_value(s)?;
     let (unit, counter) = match tail.chars().next()? {
         '年' => ("年", "年"),
         '月' if value <= 12 => ("月", "月"),
@@ -146,9 +152,50 @@ fn kanji(value: u16, year: bool, out: &mut String) {
     }
 }
 
+fn emit_standalone_numerals(s: &str, emit: &mut impl FnMut(usize, String, i64)) {
+    let Some((value, tail)) = numeric_value(s) else {
+        return;
+    };
+    if !tail.is_empty() || !(1..=20).contains(&value) {
+        return;
+    }
+    let len = s.len();
+    if s.bytes().all(|byte| byte.is_ascii_digit())
+        || s.chars().all(|ch| ('０'..='９').contains(&ch))
+    {
+        let ascii = value.to_string();
+        let fullwidth = ascii
+            .bytes()
+            .map(|byte| char::from_u32(u32::from(byte - b'0') + 0xff10).unwrap())
+            .collect::<String>();
+        let mut wide = String::new();
+        kanji(value, false, &mut wide);
+        let exact_cost = 1800;
+        let (ascii_cost, fullwidth_cost) = if s.bytes().all(|byte| byte.is_ascii_digit()) {
+            (exact_cost, 2400)
+        } else {
+            (2400, exact_cost)
+        };
+        emit(len, ascii, ascii_cost);
+        emit(len, fullwidth, fullwidth_cost);
+        emit(len, wide, 4200);
+    }
+    let index = usize::from(value - 1);
+    if let Some(circled) = char::from_u32(0x2460 + u32::from(value - 1)) {
+        emit(len, circled.to_string(), 6200);
+    }
+    if let Some(&upper) = ROMAN_UPPER.get(index) {
+        emit(len, upper.to_owned(), 6400);
+    }
+    if let Some(&lower) = ROMAN_LOWER.get(index) {
+        emit(len, lower.to_owned(), 6500);
+    }
+}
+
 /// Keep a whole date in one style. Emitting independent width alternatives
 /// for each component would consume the beam with mixed-width permutations.
 pub(super) fn variants(s: &str, mut emit: impl FnMut(usize, String, i64)) {
+    emit_standalone_numerals(s, &mut emit);
     let Some(first) = part(s) else { return };
     let mut parts = [first; 3];
     let mut count = 1;
@@ -195,4 +242,69 @@ pub(super) fn age(s: &str) -> bool {
 
 pub(super) fn is_digit(c: char) -> bool {
     matches!(c,'0'..='9'|'０'..='９')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect(reading: &str) -> Vec<(usize, String, i64)> {
+        let mut rows = Vec::new();
+        variants(reading, |len, surface, cost| {
+            rows.push((len, surface, cost))
+        });
+        rows
+    }
+
+    #[test]
+    fn standalone_numbers_offer_circled_and_roman_numerals() {
+        let one = collect("いち");
+        assert!(one.contains(&(6, "①".to_owned(), 6200)));
+        assert!(one.contains(&(6, "Ⅰ".to_owned(), 6400)));
+        assert!(one.contains(&(6, "ⅰ".to_owned(), 6500)));
+
+        let twelve = collect("12");
+        assert_eq!(twelve[0].1, "12");
+        assert!(twelve.iter().any(|(_, surface, _)| surface == "十二"));
+        assert!(twelve.iter().any(|(_, surface, _)| surface == "⑫"));
+        assert!(twelve.iter().any(|(_, surface, _)| surface == "Ⅻ"));
+        assert!(twelve.iter().any(|(_, surface, _)| surface == "ⅻ"));
+        let fullwidth_twelve = collect("１２");
+        assert!(
+            fullwidth_twelve
+                .iter()
+                .any(|(_, surface, cost)| surface == "１２" && *cost == 1800)
+        );
+        assert!(
+            fullwidth_twelve
+                .iter()
+                .any(|(_, surface, cost)| surface == "12" && *cost == 2400)
+        );
+
+        let twenty = collect("にじゅう");
+        assert!(twenty.iter().any(|(_, surface, _)| surface == "⑳"));
+        assert!(!twenty.iter().any(|(_, surface, _)| {
+            surface
+                .chars()
+                .next()
+                .is_some_and(|ch| ('Ⅰ'..='Ⅻ').contains(&ch) || ('ⅰ'..='ⅻ').contains(&ch))
+        }));
+    }
+
+    #[test]
+    fn counters_do_not_offer_standalone_numeral_symbols() {
+        for reading in ["3にち", "じゅうににち", "12がつ", "３ねん"] {
+            let rows = collect(reading);
+            assert!(
+                !rows
+                    .iter()
+                    .any(|(_, surface, _)| surface.chars().next().is_some_and(|ch| {
+                        ('①'..='⑳').contains(&ch)
+                            || ('Ⅰ'..='Ⅻ').contains(&ch)
+                            || ('ⅰ'..='ⅻ').contains(&ch)
+                    })),
+                "{reading}: {rows:?}"
+            );
+        }
+    }
 }

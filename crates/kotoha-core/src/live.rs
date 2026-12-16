@@ -118,7 +118,11 @@ struct Choice {
 
 impl Choice {
     fn surface(&self) -> &str {
-        &self.group.candidates[self.selected]
+        self.group
+            .candidates
+            .get(self.selected)
+            .map(String::as_str)
+            .unwrap_or(&self.group.segment.surface)
     }
 
     fn range(&self) -> Range<usize> {
@@ -1165,6 +1169,9 @@ impl LiveSession {
             && let Some(choice) = self.segments.get_mut(self.focus)
         {
             let count = choice.group.candidates.len();
+            if count == 0 {
+                return;
+            }
             let old = choice.selected;
             choice.selected = if forward {
                 (old + 1) % count

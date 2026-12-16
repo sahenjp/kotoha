@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::ops::Range;
 
-pub(crate) const DEFAULT_ALTERNATIVES: usize = 8;
+pub(crate) const DEFAULT_ALTERNATIVES: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Segment {
@@ -38,7 +38,7 @@ pub fn segment_path(
 
 /// Ranks each segment's alternatives in the context of its neighbors in
 /// `path`. The chosen path, script variants, and aligned ASCII are retained.
-/// Unless `max_nbest` is set, each segment queries up to eight lattice paths.
+/// Unless `max_nbest` is set, each segment queries up to 24 lattice paths.
 pub fn segment_candidates(
     lexicon: &dyn Lexicon,
     reading: &str,
@@ -308,6 +308,7 @@ pub fn align_surface_segments(
             limit,
             Context::default(),
         );
+        insert_builtin_candidates(&mut candidates, &segment.reading);
         segments.push(SegmentCandidates {
             segment,
             candidates,
@@ -399,6 +400,101 @@ const BUILTIN_CANDIDATES: &[(&str, &[&str])] = &[
     (
         "えがお",
         &["😀", "😃", "😄", "😊", "☺️", "☺", "🙂", "😉", "😍", "笑顔"],
+    ),
+    (
+        "かおもじ",
+        &[
+            "顔文字",
+            "＼(^o^)／",
+            "(^^)",
+            "(*^^*)",
+            "(^o^)",
+            "(´・ω・`)",
+            "(;_;)",
+            "m(_ _)m",
+            "(T_T)",
+            "(ﾟдﾟ)",
+            "(^_^;)",
+            "orz",
+        ],
+    ),
+    (
+        "ぎりしゃ",
+        &[
+            "α",
+            "β",
+            "γ",
+            "δ",
+            "ε",
+            "ζ",
+            "η",
+            "θ",
+            "ι",
+            "κ",
+            "λ",
+            "μ",
+            "ν",
+            "ξ",
+            "ο",
+            "π",
+            "ρ",
+            "σ",
+            "τ",
+            "υ",
+            "φ",
+            "χ",
+            "ψ",
+            "ω",
+            "Α",
+            "Β",
+            "Γ",
+            "Δ",
+            "Σ",
+            "Ω",
+            "ギリシャ",
+        ],
+    ),
+    (
+        "すうがく",
+        &[
+            "＋", "−", "×", "÷", "±", "∓", "＝", "≠", "≒", "＜", "＞", "≦", "≧", "∞", "∫", "∬",
+            "∮", "∑", "∏", "√", "∂", "∇", "π", "Ω", "数学",
+        ],
+    ),
+    (
+        "まるすうじ",
+        &[
+            "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰",
+            "⑱", "⑲", "⑳",
+        ],
+    ),
+    (
+        "ろーますうじ",
+        &[
+            "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ", "Ⅺ", "Ⅻ", "ⅰ", "ⅱ", "ⅲ", "ⅳ", "ⅴ",
+            "ⅵ", "ⅶ", "ⅷ", "ⅸ", "ⅹ", "ⅺ", "ⅻ",
+        ],
+    ),
+    (
+        "たんい",
+        &[
+            "℃", "°C", "°F", "°", "′", "″", "㎝", "㎜", "㎞", "㎡", "㎥", "㏄", "ℓ", "㎎", "g",
+            "kg", "mg", "cm", "mm", "km", "m", "L", "％", "‰", "単位",
+        ],
+    ),
+    (
+        "かっこ",
+        &[
+            "()", "（）", "「」", "『』", "【】", "〔〕", "〈〉", "《》", "［］", "[]", "｛｝",
+            "{}", "«»", "括弧",
+        ],
+    ),
+    (
+        "てんき",
+        &[
+            "☀", "☀️", "☁", "☁️", "☂", "☔", "☔️", "☃", "⛄", "⛅", "⛈", "⛈️", "🌂", "🌈", "🌤",
+            "🌥", "🌦", "🌧", "🌨", "🌩", "🌪", "❄", "❄️", "天気",
+        ],
     ),
 ];
 

@@ -13,6 +13,9 @@ struct CandidatePage {
     std::size_t number = 0;
 
     static constexpr CandidatePage containing(std::size_t count, int index) {
+        if (index < 0) {
+            return {count, 0};
+        }
         const auto selected = static_cast<std::size_t>(index);
         return {count, selected < count ? selected / kCandidatePageSize : 0};
     }
@@ -40,8 +43,9 @@ struct CandidatePage {
         if (count == 0 || (forward ? number + 1 >= totalPages() : number == 0)) {
             return std::nullopt;
         }
-        const auto selected = static_cast<std::size_t>(index);
-        const auto row = contains(selected) ? selected - first() : 0;
+        const auto row = (index >= 0 && contains(static_cast<std::size_t>(index)))
+                             ? static_cast<std::size_t>(index) - first()
+                             : 0;
         const CandidatePage next{count, forward ? number + 1 : number - 1};
         return next.first() + std::min(row, next.size() - 1);
     }

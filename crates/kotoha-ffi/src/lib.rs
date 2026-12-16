@@ -1020,12 +1020,13 @@ impl KotohaSession {
     }
 
     fn presentation_candidates(&self, presentation: &NeuralPresentation) -> Vec<String> {
-        whole_presentation_candidates(
-            presentation,
-            &self.whole_candidates,
-            &self.live.view().reading,
-            self.config.max_candidates,
-        )
+        let view = self.live.view();
+        let cap = if view.mode == SessionMode::Selecting && self.config.max_candidates >= 9 {
+            self.config.max_candidates.max(64)
+        } else {
+            self.config.max_candidates
+        };
+        whole_presentation_candidates(presentation, &self.whole_candidates, &view.reading, cap)
     }
 
     /// Adopts one visible whole-composition candidate. The lattice top surface
@@ -1229,7 +1230,7 @@ impl KotohaSession {
                 }
             }
             for prediction in self.dict.predict_prefix(&reading, 4, 384) {
-                if prediction.cost <= 7_000 {
+                if prediction.cost <= 8_500 {
                     predictive.push((prediction.surface, prediction.reading));
                 }
             }
@@ -1428,6 +1429,12 @@ impl KotohaSession {
     // appended to the focused segment's candidates during selection.
     fn candidate_view(&mut self) -> (SessionView, Vec<(String, String)>) {
         let mut view = self.live.view();
+        let candidate_cap =
+            if view.mode == SessionMode::Selecting && self.config.max_candidates >= 9 {
+                self.config.max_candidates.max(64)
+            } else {
+                self.config.max_candidates
+            };
         let mut trusted = Vec::new();
         let mut predictions = self.build_live_suggestions(&view, &mut trusted);
         let source_cursor = view.cursor_char;
@@ -1437,7 +1444,7 @@ impl KotohaSession {
                 &mut view,
                 presentation,
                 &self.whole_candidates,
-                self.config.max_candidates,
+                candidate_cap,
             );
             retarget_cursor_after_rewrite(&mut view, cursor_at_end, source_cursor);
         }
@@ -1467,7 +1474,7 @@ impl KotohaSession {
             apply_script_override(&mut view, script);
             retarget_cursor_after_rewrite(&mut view, cursor_at_end, rewritten_cursor);
         }
-        view.candidates.truncate(self.config.max_candidates);
+        view.candidates.truncate(candidate_cap);
         // Only offer a continuation of the complete reading. Selecting a live
         // candidate discards pending romaji, so Tab must leave those keys alone.
         view.tab_completion = if view.mode == SessionMode::LiveComposing
@@ -1524,7 +1531,7 @@ impl KotohaSession {
         };
         if view.mode == SessionMode::Selecting
             && self.script_override.is_none()
-            && view.candidates.len() < self.config.max_candidates
+            && view.candidates.len() < candidate_cap
             && self
                 .active_presentation(view.revision)
                 .is_none_or(|item| item.live_suggestions.is_none())
@@ -1540,7 +1547,7 @@ impl KotohaSession {
                 }
                 view.candidates.push(prediction.0.clone());
                 predictions.push(prediction);
-                if view.candidates.len() == self.config.max_candidates {
+                if view.candidates.len() == candidate_cap {
                     break;
                 }
             }
@@ -1560,11 +1567,7 @@ impl KotohaSession {
                 .get(view.focused_segment)
                 .map(|segment| segment.reading.as_str())
                 .unwrap_or(&view.reading);
-            ensure_tail_hiragana_candidate(
-                &mut view.candidates,
-                target_reading,
-                self.config.max_candidates,
-            );
+            ensure_tail_hiragana_candidate(&mut view.candidates, target_reading, candidate_cap);
         }
         view.cursor_char = view.cursor_char.min(view.display_text.chars().count());
         (view, predictions)
@@ -2985,6 +2988,15 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
 pub unsafe extern "C" fn kotoha_session_next_segment(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
+            let live_view = session.live.view();
+            let has_multi_segment = live_view.segments.len() > 1;
+            let can_advance = live_view.mode == SessionMode::Selecting
+                && (live_view.focused_segment + 1 < live_view.segments.len()
+                    || (has_multi_segment
+                        && session.active_presentation(live_view.revision).is_some()));
+            if !can_advance {
+                return;
+            }
             session.pending_request = None;
             session.script_override = None;
             session.drop_neural_preview();
@@ -2997,6 +3009,15 @@ pub unsafe extern "C" fn kotoha_session_next_segment(session: *mut KotohaSession
 pub unsafe extern "C" fn kotoha_session_prev_segment(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
+            let live_view = session.live.view();
+            let has_multi_segment = live_view.segments.len() > 1;
+            let can_retreat = live_view.mode == SessionMode::Selecting
+                && (live_view.focused_segment > 0
+                    || (has_multi_segment
+                        && session.active_presentation(live_view.revision).is_some()));
+            if !can_retreat {
+                return;
+            }
             session.pending_request = None;
             session.script_override = None;
             session.drop_neural_preview();

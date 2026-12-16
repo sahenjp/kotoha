@@ -422,7 +422,16 @@ fn compile_dir(
     if let Some(dir) = sudachi {
         crate::sudachi::merge(dir, &mut entries, &pos_features, common_noun_id)?;
     }
-    for overlay in overlays {
+    let automatic_overlays = if overlays.is_empty() {
+        discover_overlay_files(mozc_dir)?
+    } else {
+        Vec::new()
+    };
+    for overlay in overlays
+        .iter()
+        .copied()
+        .chain(automatic_overlays.iter().map(PathBuf::as_path))
+    {
         entries.extend(load_overlay_entries(overlay, common_noun_id)?);
     }
 
@@ -444,6 +453,24 @@ fn compile_dir(
         trie_nodes: header.trie_node_count as usize,
         file_bytes: bytes.len(),
     })
+}
+
+fn discover_overlay_files(mozc_dir: &Path) -> Result<Vec<PathBuf>, DictError> {
+    let Some(overlay_dir) = mozc_dir.parent().map(|parent| parent.join("overlays")) else {
+        return Ok(Vec::new());
+    };
+    if !overlay_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&overlay_dir)? {
+        let path = entry?.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "tsv") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 fn resolve_common_noun_id(pos_features: &[String], pos_size: usize) -> Result<u16, DictError> {
@@ -898,6 +925,31 @@ fn load_overlay_entries(path: &Path, default_pos_id: u16) -> Result<Vec<InputEnt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_discovery_uses_sorted_sibling_tsv_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kotoha_overlay_discovery_{}_{unique}",
+            std::process::id()
+        ));
+        let mozc = root.join("mozc_oss");
+        let overlays = root.join("overlays");
+        fs::create_dir_all(&mozc).unwrap();
+        fs::create_dir_all(&overlays).unwrap();
+        let second = overlays.join("b.tsv");
+        let first = overlays.join("a.tsv");
+        fs::write(&second, "").unwrap();
+        fs::write(&first, "").unwrap();
+        fs::write(overlays.join("z.txt"), "").unwrap();
+        fs::create_dir(overlays.join("directory.tsv")).unwrap();
+
+        assert_eq!(discover_overlay_files(&mozc).unwrap(), vec![first, second]);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn integer_parser_accepts_signed_decimal() {

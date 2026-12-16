@@ -364,7 +364,7 @@ impl CompiledDict {
             };
             if reading.chars().count() <= prefix_chars + 18 {
                 self.for_each_entry_at_node(node, |entry| {
-                    if !entry.surface.is_empty() && !is_pure_punctuation_or_symbol(entry.surface) {
+                    if !entry.surface.is_empty() {
                         predictions.push(PrefixPrediction {
                             reading: reading.clone(),
                             surface: entry.surface.to_owned(),
@@ -579,14 +579,6 @@ impl CompiledDict {
     }
 }
 
-fn is_pure_punctuation_or_symbol(surface: &str) -> bool {
-    surface.chars().all(|ch| {
-        !ch.is_alphanumeric()
-            && !('\u{3040}'..='\u{30ff}').contains(&ch)
-            && !('\u{3400}'..='\u{9fff}').contains(&ch)
-    })
-}
-
 pub type DictionaryMap = Mmap;
 
 #[repr(C)]
@@ -683,6 +675,7 @@ mod tests {
                 1_000,
             ),
             InputEntry::new("よろしくきごう", "※", 0, 0, 100),
+            InputEntry::new("よろしくえもじ", "😊", 0, 0, 50),
         ];
         let pos_size = 1;
         let zeros = vec![0; pos_size];
@@ -701,7 +694,7 @@ mod tests {
             .iter()
             .map(|prediction| prediction.surface.as_str())
             .collect();
-        assert_eq!(surfaces, ["よろしくお願いします", "宜しく"]);
+        assert_eq!(surfaces, ["😊", "※", "よろしくお願いします", "宜しく"]);
         assert!(
             predictions
                 .iter()
@@ -711,7 +704,8 @@ mod tests {
             !surfaces.contains(&"喜"),
             "exact prefix matches are excluded"
         );
-        assert!(!surfaces.contains(&"※"), "pure symbols are excluded");
+        assert!(surfaces.contains(&"※"), "pure symbols are included");
+        assert!(surfaces.contains(&"😊"), "emoji are included");
     }
 
     #[test]

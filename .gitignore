@@ -1,4 +1,6 @@
-data/
+data/*
+!data/overlays/
+data/overlays/mozc_extra.tsv
 target/
 .venv/
 __pycache__/
