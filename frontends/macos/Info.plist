@@ -13,7 +13,43 @@
     <key>InputMethodServerControllerClass</key><string>KotohaIME.KotohaInputController</string>
     <key>TISInputSourceID</key><string>site.kotoha.inputmethod.Kotoha.Japanese</string>
     <key>TISIntendedLanguage</key><string>ja</string>
-    <key>tsInputMethodCharacterRepertoireKey</key><array><string>Jpan</string></array>
+    <key>tsInputMethodCharacterRepertoireKey</key>
+    <array>
+        <string>Hira</string>
+        <string>Kana</string>
+        <string>Latn</string>
+    </array>
+    <key>ComponentInputModeDict</key>
+    <dict>
+        <key>tsInputModeListKey</key>
+        <dict>
+            <key>site.kotoha.inputmethod.Kotoha.Japanese</key>
+            <dict>
+                <key>TISInputSourceID</key><string>site.kotoha.inputmethod.Kotoha.Japanese</string>
+                <key>TISIntendedLanguage</key><string>ja</string>
+                <key>tsInputModeDefaultStateKey</key><true/>
+                <key>tsInputModeIsVisibleKey</key><true/>
+                <key>tsInputModeJISKeyboardShortcutKey</key><integer>1</integer>
+                <key>tsInputModePrimaryInScriptKey</key><true/>
+                <key>tsInputModeScriptKey</key><string>smJapanese</string>
+            </dict>
+            <key>site.kotoha.inputmethod.Kotoha.Roman</key>
+            <dict>
+                <key>TISInputSourceID</key><string>site.kotoha.inputmethod.Kotoha.Roman</string>
+                <key>TISIntendedLanguage</key><string>en</string>
+                <key>tsInputModeDefaultStateKey</key><true/>
+                <key>tsInputModeIsVisibleKey</key><true/>
+                <key>tsInputModeJISKeyboardShortcutKey</key><integer>3</integer>
+                <key>tsInputModePrimaryInScriptKey</key><true/>
+                <key>tsInputModeScriptKey</key><string>smRoman</string>
+            </dict>
+        </dict>
+        <key>tsVisibleInputModeOrderedArrayKey</key>
+        <array>
+            <string>site.kotoha.inputmethod.Kotoha.Japanese</string>
+            <string>site.kotoha.inputmethod.Kotoha.Roman</string>
+        </array>
+    </dict>
     <key>LSBackgroundOnly</key><true/>
     <key>LSUIElement</key><true/>
 </dict>

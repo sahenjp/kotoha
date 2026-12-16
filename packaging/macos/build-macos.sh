@@ -1,8 +1,9 @@
 #!/bin/bash
 set -euo pipefail
+with_neural=false
 case "${1:---no-neural}" in
     --no-neural) set -- --no-default-features ;;
-    --with-neural) set -- ;;
+    --with-neural) with_neural=true; set -- ;;
     --help) echo 'Usage: build-macos.sh [--no-neural|--with-neural]'; exit ;;
     *) echo 'Expected --no-neural or --with-neural' >&2; exit 1 ;;
 esac
@@ -27,13 +28,57 @@ swiftc -swift-version 5 -O -module-name KotohaIME -I frontends/macos/Sources/CKo
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     frontends/macos/Sources/KotohaIME/main.swift -o "$contents/MacOS/KotohaIME"
 for tool in kotoha-cli kotoha-settings; do install -m755 "$release/$tool" "$contents/Helpers/$tool"; done
+
+if "$with_neural"; then
+    llama_dir=${LLAMA_LIB_DIR:-}
+    if [[ -z $llama_dir ]]; then
+        for candidate in /opt/homebrew/lib /usr/local/lib; do
+            if compgen -G "$candidate/libllama*.dylib" >/dev/null; then
+                llama_dir=$candidate
+                break
+            fi
+        done
+    fi
+    [[ -n $llama_dir && -d $llama_dir ]] || { echo 'Set LLAMA_LIB_DIR for --with-neural' >&2; exit 1; }
+    shopt -s nullglob
+    for dylib in "$llama_dir"/libllama*.dylib "$llama_dir"/libggml*.dylib; do
+        cp -a "$dylib" "$frameworks/"
+    done
+    shopt -u nullglob
+    rewrite_dylib_deps() {
+        local target=$1
+        while IFS= read -r dep; do
+            case "$dep" in
+                /System/*|/usr/lib/*|@rpath/*|@loader_path/*|@executable_path/*|"") continue ;;
+            esac
+            local base=${dep##*/}
+            if [[ -e $frameworks/$base ]]; then
+                install_name_tool -change "$dep" "@rpath/$base" "$target"
+            fi
+        done < <(otool -L "$target" | tail -n +2 | awk '{print $1}')
+    }
+    for dylib in "$frameworks"/*.dylib; do
+        [[ -L $dylib ]] && continue
+        install_name_tool -id "@rpath/${dylib##*/}" "$dylib"
+        install_name_tool -add_rpath @loader_path "$dylib" 2>/dev/null || true
+        rewrite_dylib_deps "$dylib"
+    done
+    for helper in "$contents/Helpers/"*; do
+        install_name_tool -add_rpath @executable_path/../Frameworks "$helper" 2>/dev/null || true
+        rewrite_dylib_deps "$helper"
+    done
+fi
+
 install -m644 packaging/config.json.example "$contents/Resources/"
 if [[ -f data/mozc.kdict ]]; then install -m644 data/mozc.kdict "$contents/Resources/"; fi
 for model in data/models/kotoha-*.gguf data/kotoha-*.gguf; do
     [[ -f $model ]] || continue
     install -m644 "$model" "$contents/Resources/"
 done
-for binary in "$frameworks/libkotoha_ffi.dylib" "$contents/Helpers/"*; do codesign --force --sign - "$binary"; done
+for binary in "$frameworks"/*.dylib "$contents/Helpers/"*; do
+    [[ -L $binary ]] && continue
+    codesign --force --sign - "$binary"
+done
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 otool -L "$contents/MacOS/KotohaIME" | grep -F '@rpath/libkotoha_ffi.dylib'

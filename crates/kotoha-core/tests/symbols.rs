@@ -10,6 +10,7 @@ fn type_ascii(session: &mut LiveSession, lexicon: &MemoryLexicon, input: &str) {
 fn symbol_and_emoji_readings_expose_builtin_candidates() {
     let lexicon = MemoryLexicon::new();
     for (reading, expected) in [
+        ("・", &["・", "/", "／"][..]),
         ("きごう", &["記号", "→", "★", "♥"][..]),
         ("えもじ", &["絵文字", "😀", "😊", "👍"][..]),
         ("はーと", &["♥", "❤️", "ハート"][..]),

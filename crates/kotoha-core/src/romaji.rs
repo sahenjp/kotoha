@@ -1684,7 +1684,26 @@ fn is_romaji_name(token: &str) -> bool {
         }
         return composes_without_literals(token, true);
     }
-    token.contains('/') && token.split('/').all(complete_romaji_segment)
+    if !token.contains('/') || token.contains("//") {
+        return false;
+    }
+    let mut parts = token.split('/').peekable();
+    let mut non_empty = 0;
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        let is_trailing_pending =
+            parts.peek().is_none() && !TECH_WORDS.contains(&part) && is_pending_romaji(part);
+        let is_single_vowel = part.len() == 1
+            && matches!(part, "a" | "i" | "u" | "e" | "o")
+            && parts.peek().is_some_and(|next| next.is_empty());
+        if !complete_romaji_segment(part) && !is_trailing_pending && !is_single_vowel {
+            return false;
+        }
+    }
+    non_empty > 0
 }
 
 fn is_address_or_path(token: &str) -> bool {
@@ -1713,7 +1732,8 @@ fn is_address_or_path(token: &str) -> bool {
         return true;
     }
     if let Some((head, tail)) = token.split_once(['/', '\\']) {
-        return !is_romaji_name(token)
+        return token.bytes().any(|byte| byte.is_ascii_alphanumeric())
+            && !is_romaji_name(token)
             && !tail.is_empty()
             && !head.contains([',', '[', ']'])
             && (head != "z" || tail.contains(['/', '.']));
@@ -1892,13 +1912,48 @@ pub fn romaji_to_hiragana_with_options(raw: &str, options: RomajiOptions) -> Str
     result
 }
 
-fn between_japanese_segments(before: &str, after: &str) -> bool {
-    let japanese = |ch: char| matches!(ch, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '一'..='鿿');
+fn slash_as_nakaguro(before: &str, after: &str) -> bool {
+    if before.as_bytes().last().is_some_and(u8::is_ascii_digit)
+        && after.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let Some(last) = before.chars().next_back() else {
+        return true;
+    };
+    let japanese_or_punct = matches!(
+        last,
+        'ぁ'..='ゖ'
+            | 'ァ'..='ヺ'
+            | 'ー'
+            | '一'..='鿿'
+            | '、'
+            | '。'
+            | '・'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '！'
+            | '？'
+            | '/'
+            | '['
+            | ']'
+            | ','
+            | '.'
+            | '-'
+            | '~'
+            | '!'
+            | '?'
+    ) || last.is_whitespace();
+    if japanese_or_punct {
+        return true;
+    }
     let boundary = |ch: char| !ch.is_ascii_alphabetic();
-    (before.ends_with(japanese)
-        || complete_romaji_segment(before.rsplit(boundary).next().unwrap_or_default()))
-        && (after.starts_with(japanese)
-            || complete_romaji_segment(after.split(boundary).next().unwrap_or_default()))
+    let tail = before.rsplit(boundary).next().unwrap_or_default();
+    !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_lowercase())
+        && fully_composes_as_romaji(tail)
 }
 
 fn romanize_with_options(
@@ -1911,7 +1966,7 @@ fn romanize_with_options(
     let mut offset = 0;
     while offset < raw.len() {
         let tail = &lower.as_bytes()[offset..];
-        if tail[0] == b'/' && between_japanese_segments(&raw[..offset], &raw[offset + 1..]) {
+        if tail[0] == b'/' && slash_as_nakaguro(&raw[..offset], &raw[offset + 1..]) {
             emit(offset..offset + 1, "・");
             offset += 1;
             continue;

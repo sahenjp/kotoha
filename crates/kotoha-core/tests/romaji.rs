@@ -646,6 +646,13 @@ fn mixed_ascii_words_and_japanese_followers_keep_latin_acronyms() {
         ("asitanoMTGmadeni,READMEto", "あしたのMTGまでに、READMEと"),
         ("settei.jsonwonaosimasu.", "settei.jsonをなおします。"),
         ("jon/sumisu", "じょん・すみす"),
+        ("/", "・"),
+        ("///", "・・・"),
+        ("watashi/", "わたし・"),
+        ("/eiga", "・えいが"),
+        ("a/", "あ・"),
+        ("1/2", "1/2"),
+        ("2026/12/17", "2026/12/17"),
         ("Rust/Go", "Rust/Go"),
         ("src/lib.rs", "src/lib.rs"),
         ("api/v1", "api/v1"),
@@ -2138,4 +2145,20 @@ fn bounded_scanning_handles_long_mixed_and_japanese_inputs() {
 
     let long_japanese = "kyouhaiitenkidesunotokorode".repeat(6);
     assert!(spans_of(&long_japanese).is_empty());
+}
+
+#[test]
+fn slash_nakaguro_stays_japanese_while_typing_without_breaking_paths() {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, "jon/sumisu");
+    assert_eq!(steps["jon/".len() - 1].reading, "じょん・");
+    assert_eq!(steps["jon/s".len() - 1].reading, "じょん・");
+    assert_eq!(steps["jon/s".len() - 1].pending_romaji, "s");
+    assert_eq!(steps["jon/su".len() - 1].reading, "じょん・す");
+    assert_eq!(steps.last().expect("typed").reading, "じょん・すみす");
+
+    for path in ["https://", "src/", "api/", "Rust/"] {
+        assert_eq!(romaji_to_hiragana(path), path, "{path}");
+    }
 }

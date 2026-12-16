@@ -29,13 +29,35 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test without neural support
         run: cargo test --release --locked --workspace --exclude kotoha-neural --no-default-features
+      - name: Build pinned llama.cpp
+        run: |
+          mkdir -p llama-src
+          git -C llama-src init
+          git -C llama-src remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C llama-src fetch --depth 1 origin 5e070c0360bf0e32d2d2c4c8ff4f360f6dd2a566
+          git -C llama-src checkout FETCH_HEAD
+          cmake -S llama-src -B llama-build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_CURL=OFF -DGGML_METAL=ON
+          cmake --build llama-build --parallel
+          cmake --install llama-build --prefix "$PWD/llama-install"
+      - name: Test neural library
+        env:
+          LLAMA_INCLUDE_DIR: ${{ github.workspace }}/llama-install/include
+          LLAMA_LIB_DIR: ${{ github.workspace }}/llama-install/lib
+        run: cargo test --release --locked -p kotoha-neural --lib
       - name: Download dictionary
         run: |
           mkdir -p data
           curl -fL --retry 3 -o data/mozc.kdict https://github.com/sahenjp/kotoha/releases/download/v0.1.0-12/mozc.kdict
           echo "079465b74621139ca8b5d891ce46fafff905db80cc3de59d0aadb97c359bc96c  data/mozc.kdict" | shasum -a 256 -c -
       - name: Build input method and installers
-        run: packaging/macos/build-macos.sh --no-neural
+        env:
+          LLAMA_INCLUDE_DIR: ${{ github.workspace }}/llama-install/include
+          LLAMA_LIB_DIR: ${{ github.workspace }}/llama-install/lib
+        run: packaging/macos/build-macos.sh --with-neural
       - uses: actions/upload-artifact@v4
         with:
           name: Kotoha-macOS

@@ -324,6 +324,7 @@ fn push_unique_candidate(candidates: &mut Vec<String>, surface: String) {
 }
 
 const BUILTIN_CANDIDATES: &[(&str, &[&str])] = &[
+    ("・", &["・", "/", "／"]),
     (
         "きごう",
         &[
