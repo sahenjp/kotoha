@@ -25,7 +25,8 @@ pub struct Palette {
     pub danger: Color32,
     pub danger_bg: Color32,
     pub danger_border: Color32,
-    pub scrollbar: Color32,
+    pub toggle_off: Color32,
+    pub toggle_knob: Color32,
 }
 
 impl Palette {
@@ -45,7 +46,9 @@ impl Palette {
         danger: Color32::from_rgb(0xA6, 0x3A, 0x32),
         danger_bg: Color32::from_rgb(0xFD, 0xF3, 0xF2),
         danger_border: Color32::from_rgb(0xE8, 0xC4, 0xC0),
-        scrollbar: Color32::from_rgb(0xD4, 0xD2, 0xCC),
+        // Keeps >= 3.5:1 contrast against both light surface and white knob.
+        toggle_off: Color32::from_rgb(0x85, 0x82, 0x7A),
+        toggle_knob: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     };
 
     pub const DARK: Self = Self {
@@ -64,12 +67,13 @@ impl Palette {
         danger: Color32::from_rgb(0xD8, 0x7A, 0x73),
         danger_bg: Color32::from_rgb(0x2F, 0x20, 0x20),
         danger_border: Color32::from_rgb(0x5A, 0x34, 0x32),
-        scrollbar: Color32::from_rgb(0x3E, 0x3E, 0x45),
+        // Keeps >= 3.2:1 contrast against dark surface and >= 5.0:1 vs white knob.
+        toggle_off: Color32::from_rgb(0x6E, 0x6E, 0x78),
+        toggle_knob: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     };
 }
 
-pub fn apply_theme(ctx: &egui::Context, palette: Palette) {
-    let dark = palette.surface != Color32::from_rgb(0xFF, 0xFF, 0xFF);
+fn build_style(palette: Palette, dark: bool) -> egui::Style {
     let mut visuals = if dark {
         Visuals::dark()
     } else {
@@ -94,7 +98,7 @@ pub fn apply_theme(ctx: &egui::Context, palette: Palette) {
     visuals.widgets.noninteractive.weak_bg_fill = palette.surface;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, palette.hairline);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, palette.ink);
-    visuals.widgets.inactive.bg_fill = palette.scrollbar;
+    visuals.widgets.inactive.bg_fill = palette.inset;
     visuals.widgets.inactive.weak_bg_fill = palette.inset;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, palette.hairline);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, palette.ink);
@@ -109,23 +113,37 @@ pub fn apply_theme(ctx: &egui::Context, palette: Palette) {
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, palette.accent);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, palette.accent);
     visuals.widgets.active.corner_radius = CornerRadius::same(4);
-    ctx.set_visuals(visuals);
-    ctx.style_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = Vec2::new(10.0, 5.0);
-        style.spacing.interact_size = Vec2::new(24.0, 24.0);
-        style.spacing.text_edit_width = 340.0;
-        style.spacing.scroll = egui::style::ScrollStyle::solid();
-        style.spacing.scroll.bar_width = 6.0;
-        style.spacing.scroll.bar_inner_margin = 16.0;
-        style.spacing.scroll.bar_outer_margin = 4.0;
-        style.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(18.0, FontFamily::Proportional),
-        );
-        style
-            .text_styles
-            .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+
+    let mut style = egui::Style {
+        visuals,
+        ..Default::default()
+    };
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.interact_size = Vec2::new(24.0, 24.0);
+    style.spacing.text_edit_width = 340.0;
+    style.spacing.scroll = egui::style::ScrollStyle::solid();
+    style.spacing.scroll.bar_width = 6.0;
+    style.spacing.scroll.bar_inner_margin = 16.0;
+    style.spacing.scroll.bar_outer_margin = 4.0;
+    style.text_styles.insert(
+        TextStyle::Heading,
+        FontId::new(18.0, FontFamily::Proportional),
+    );
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
+    style
+}
+
+pub fn apply_theme(ctx: &egui::Context, dark: bool) {
+    // Populate both egui style slots so theme switches never expose default visuals.
+    ctx.set_style_of(egui::Theme::Light, build_style(Palette::LIGHT, false));
+    ctx.set_style_of(egui::Theme::Dark, build_style(Palette::DARK, true));
+    ctx.set_theme(if dark {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
     });
 }
 
@@ -270,47 +288,122 @@ pub fn note(ui: &mut Ui, palette: Palette, text: &str) {
 }
 
 pub fn hairline(ui: &mut Ui, palette: Palette) {
-    let rect = ui.available_rect_before_wrap();
-    let y = rect.top() + 2.0;
+    let available = ui.available_rect_before_wrap();
+    let max_rect = ui.max_rect();
+    let left = available.left().max(max_rect.left());
+    let right = available.right().min(max_rect.right()).max(left);
+    let y = available.top() + 2.0;
     ui.painter().line_segment(
-        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+        [Pos2::new(left, y), Pos2::new(right, y)],
         Stroke::new(1.0_f32, palette.hairline),
     );
-    ui.allocate_space(Vec2::new(1.0, 4.0));
+    ui.allocate_space(Vec2::new(0.0, 4.0));
 }
 
-fn setting_row(
+fn layout_setting_labels(
+    ui: &Ui,
+    palette: Palette,
+    setting: Setting,
+    text_width: f32,
+) -> (Arc<egui::Galley>, Arc<egui::Galley>, f32) {
+    let title = ui.painter().layout(
+        setting.title.to_owned(),
+        FontId::proportional(13.5),
+        palette.ink,
+        text_width,
+    );
+    let hint = ui.painter().layout(
+        setting.hint.to_owned(),
+        FontId::proportional(11.5),
+        palette.muted,
+        text_width,
+    );
+    let text_height = if setting.hint.is_empty() {
+        title.size().y
+    } else {
+        title.size().y + 4.0 + hint.size().y
+    };
+    (title, hint, text_height)
+}
+
+fn setting_row<R>(
     ui: &mut Ui,
     palette: Palette,
     setting: Setting,
     control_width: f32,
-    control: impl FnOnce(&mut Ui),
-) {
-    let labels = |ui: &mut Ui| {
-        ui.label(RichText::new(setting.title).color(palette.ink));
-        ui.label(RichText::new(setting.hint).color(palette.muted).size(11.5));
-    };
-    let width = ui.available_width();
-    let row = if width < control_width + 200.0 {
-        ui.vertical(|ui| {
-            labels(ui);
-            control(ui);
-        })
+    control_height: f32,
+    control: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let width = ui.available_width().max(1.0);
+    let gap = 12.0;
+    let pad_x = 5.0;
+    let pad_y = 7.0;
+    let side_by_side = width >= control_width + 180.0;
+    let origin = ui.available_rect_before_wrap().min;
+
+    let (result, row_rect) = if side_by_side {
+        let text_width = (width - control_width - gap - pad_x * 2.0).max(1.0);
+        let (title, hint, text_height) = layout_setting_labels(ui, palette, setting, text_width);
+        let row_height = text_height.max(control_height) + pad_y * 2.0;
+        let row_rect = Rect::from_min_size(origin, Vec2::new(width, row_height));
+        let title_pos = Pos2::new(row_rect.left() + pad_x, row_rect.top() + pad_y);
+        let hint_pos = title_pos + Vec2::new(0.0, title.size().y + 4.0);
+        ui.painter().galley(title_pos, title, palette.ink);
+        if !setting.hint.is_empty() {
+            ui.painter().galley(hint_pos, hint, palette.muted);
+        }
+        // Anchor control explicitly to the right edge so ScrollArea/columns cannot clip it.
+        let control_right = row_rect.right() - pad_x;
+        let control_left = (control_right - control_width).max(row_rect.left() + pad_x);
+        let control_top = row_rect.center().y - control_height * 0.5;
+        let control_rect = Rect::from_min_size(
+            Pos2::new(control_left, control_top),
+            Vec2::new((control_right - control_left).max(1.0), control_height),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(control_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.set_clip_rect(ui.clip_rect());
+        let result = control(&mut child);
+        let final_bottom = row_rect.bottom().max(child.min_rect().bottom() + pad_y);
+        let final_rect = Rect::from_min_max(row_rect.min, Pos2::new(row_rect.right(), final_bottom));
+        ui.advance_cursor_after_rect(final_rect);
+        (result, final_rect)
     } else {
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(width - control_width - ui.spacing().item_spacing.x, 0.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_min_width(ui.available_width());
-                    labels(ui);
-                },
-            );
-            ui.vertical(control);
-        })
+        let text_width = (width - pad_x * 2.0).max(1.0);
+        let (title, hint, text_height) = layout_setting_labels(ui, palette, setting, text_width);
+        let title_pos = Pos2::new(origin.x + pad_x, origin.y + pad_y);
+        let hint_pos = title_pos + Vec2::new(0.0, title.size().y + 4.0);
+        ui.painter().galley(title_pos, title, palette.ink);
+        if !setting.hint.is_empty() {
+            ui.painter().galley(hint_pos, hint, palette.muted);
+        }
+        let control_top = origin.y + pad_y + text_height + 6.0;
+        let control_rect = Rect::from_min_size(
+            Pos2::new(origin.x + pad_x, control_top),
+            Vec2::new(text_width, control_height),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(control_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.set_clip_rect(ui.clip_rect());
+        let result = control(&mut child);
+        let final_bottom = child
+            .min_rect()
+            .bottom()
+            .max(control_top + control_height)
+            + pad_y;
+        let final_rect = Rect::from_min_max(origin, Pos2::new(origin.x + width, final_bottom));
+        ui.advance_cursor_after_rect(final_rect);
+        (result, final_rect)
     };
-    setting.reveal(ui, row.response.rect, palette);
+    setting.reveal(ui, row_rect, palette);
     hairline(ui, palette);
+    result
 }
 
 pub fn toggle_row(ui: &mut Ui, palette: Palette, setting: Setting, value: &mut bool) -> bool {
@@ -369,7 +462,7 @@ pub fn toggle_row(ui: &mut Ui, palette: Palette, setting: Setting, value: &mut b
             if *value {
                 palette.accent
             } else {
-                palette.scrollbar
+                palette.toggle_off
             },
         );
         let x = if *value {
@@ -378,7 +471,7 @@ pub fn toggle_row(ui: &mut Ui, palette: Palette, setting: Setting, value: &mut b
             pill.left() + 10.0
         };
         ui.painter()
-            .circle_filled(Pos2::new(x, pill.center().y), 7.0, palette.surface);
+            .circle_filled(Pos2::new(x, pill.center().y), 7.0, palette.toggle_knob);
     }
     setting.reveal(ui, rect, palette);
     hairline(ui, palette);
@@ -394,11 +487,22 @@ pub fn segmented_row<T: Copy + PartialEq>(
     items: &[(&str, T)],
     value: &mut T,
 ) {
-    let width = items
+    let spacing = ui.spacing().item_spacing.x;
+    let pad_x = ui.spacing().button_padding.x;
+    let font = FontId::proportional(13.0);
+    let widths: Vec<f32> = items
         .iter()
-        .map(|(label, _)| label.chars().count() as f32 * 13.0 + 30.0)
-        .sum();
-    setting_row(ui, palette, setting, width, |ui| {
+        .map(|(label, _)| {
+            ui.painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), palette.ink)
+                .size()
+                .x
+                + pad_x * 2.0
+        })
+        .collect();
+    let total_width = widths.iter().sum::<f32>() + spacing * widths.len().saturating_sub(1) as f32;
+    let control_height = ui.spacing().interact_size.y;
+    setting_row(ui, palette, setting, total_width, control_height, |ui| {
         ui.horizontal_wrapped(|ui| {
             for (label, item) in items {
                 ui.selectable_value(value, *item, *label);
@@ -413,10 +517,18 @@ pub fn number_row<Num: egui::emath::Numeric>(
     setting: Setting,
     value: &mut Num,
     range: std::ops::RangeInclusive<Num>,
-) {
-    setting_row(ui, palette, setting, 86.0, |ui| {
-        ui.add(egui::DragValue::new(value).range(range).speed(1.0));
-    });
+) -> egui::Response {
+    const BOX_WIDTH: f32 = 72.0;
+    let box_height = ui.spacing().interact_size.y;
+    setting_row(ui, palette, setting, BOX_WIDTH, box_height, |ui| {
+        ui.add_sized(
+            Vec2::new(BOX_WIDTH, box_height),
+            egui::DragValue::new(value)
+                .range(range)
+                .clamp_existing_to_range(false)
+                .speed(1.0),
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -432,7 +544,11 @@ pub fn path_status(text: &str, configured: Option<&PathBuf>) -> PathStatus {
     if trimmed.is_empty() {
         return PathStatus::Unset;
     }
-    if configured.is_some_and(|path| path.is_file()) || PathBuf::from(trimmed).is_file() {
+    let expanded = kotoha_config::expand_tilde(trimmed);
+    let configured_exists = configured
+        .map(kotoha_config::expand_tilde)
+        .is_some_and(|path| path.is_file());
+    if configured_exists || expanded.is_file() {
         PathStatus::Present
     } else {
         PathStatus::Missing
@@ -446,23 +562,60 @@ pub fn path_row(
     text: &mut String,
     status: PathStatus,
 ) {
-    setting_row(ui, palette, setting, 300.0, |ui| {
-        ui.vertical(|ui| {
-            ui.add(
-                TextEdit::singleline(text)
-                    .id(egui::Id::new(setting.title))
-                    .font(TextStyle::Monospace)
-                    .desired_width(ui.available_width().min(300.0)),
-            );
-            let (label, color) = match status {
-                PathStatus::Present => ("検出済", palette.ok),
-                PathStatus::Missing => ("未検出", palette.warn),
-                PathStatus::Unset => ("未設定", palette.muted),
-                PathStatus::Optional => ("任意", palette.muted),
-            };
-            ui.label(RichText::new(label).size(10.5).color(color));
-        });
-    });
+    let (status_label, status_color) = match status {
+        PathStatus::Present => ("検出済", palette.ok),
+        PathStatus::Missing => ("未検出", palette.warn),
+        PathStatus::Unset => ("未設定", palette.muted),
+        PathStatus::Optional => ("任意", palette.muted),
+    };
+    let width = ui.available_width().max(1.0);
+    let pad_x = 5.0;
+    let pad_y = 7.0;
+    let badge = ui.painter().layout_no_wrap(
+        status_label.to_owned(),
+        FontId::proportional(11.0),
+        status_color,
+    );
+    let text_width = (width - badge.size().x - 12.0 - pad_x * 2.0).max(1.0);
+    let (title, hint, text_height) = layout_setting_labels(ui, palette, setting, text_width);
+    let origin = ui.available_rect_before_wrap().min;
+    let title_pos = Pos2::new(origin.x + pad_x, origin.y + pad_y);
+    let hint_pos = title_pos + Vec2::new(0.0, title.size().y + 4.0);
+    let badge_pos = Pos2::new(
+        origin.x + width - pad_x - badge.size().x,
+        title_pos.y + (title.size().y - badge.size().y) * 0.5,
+    );
+    ui.painter().galley(title_pos, title, palette.ink);
+    if !setting.hint.is_empty() {
+        ui.painter().galley(hint_pos, hint, palette.muted);
+    }
+    ui.painter().galley(badge_pos, badge, status_color);
+
+    let edit_height = ui.spacing().interact_size.y;
+    let edit_top = origin.y + pad_y + text_height + 6.0;
+    let edit_rect = Rect::from_min_size(
+        Pos2::new(origin.x + pad_x, edit_top),
+        Vec2::new((width - pad_x * 2.0).max(1.0), edit_height),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(edit_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    child.set_clip_rect(ui.clip_rect());
+    child.add(
+        TextEdit::singleline(text)
+            .id(egui::Id::new(setting.title))
+            .font(TextStyle::Monospace)
+            .desired_width(edit_rect.width()),
+    );
+    let row_rect = Rect::from_min_max(
+        origin,
+        Pos2::new(origin.x + width, edit_top + edit_height + pad_y),
+    );
+    ui.advance_cursor_after_rect(row_rect);
+    setting.reveal(ui, row_rect, palette);
+    hairline(ui, palette);
 }
 
 pub fn quick_pick_row(
@@ -517,7 +670,7 @@ pub fn segment_chip(ui: &mut Ui, palette: Palette, reading: &str, surface: &str)
         .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(9, 6))
         .show(ui, |ui| {
-            ui.vertical(|ui| {
+            let inner = ui.vertical(|ui| {
                 let preview = truncate_preview(surface, 36);
                 ui.label(RichText::new(preview).size(15.0).color(palette.ink));
                 ui.label(
@@ -526,20 +679,14 @@ pub fn segment_chip(ui: &mut Ui, palette: Palette, reading: &str, surface: &str)
                         .monospace()
                         .color(palette.muted),
                 );
-                let width = surface
-                    .chars()
-                    .take(36)
-                    .count()
-                    .max(reading.chars().count()) as f32
-                    * 13.0;
-                let rect = ui.available_rect_before_wrap();
-                let x0 = rect.left();
-                let y = rect.top() - 4.0;
-                ui.painter().line_segment(
-                    [Pos2::new(x0, y), Pos2::new(x0 + width.max(24.0), y)],
-                    Stroke::new(1.0_f32, palette.accent),
-                );
             });
+            let rect = inner.response.rect;
+            let y = rect.bottom() + 2.0;
+            ui.painter().line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                Stroke::new(1.0_f32, palette.accent),
+            );
+            ui.allocate_space(Vec2::new(0.0, 3.0));
         });
 }
 
