@@ -44,6 +44,7 @@ public:
     /// Muhenkan alternates between hiragana and katakana.
     bool katakana() const { return katakana_; }
     void toggleKatakana() { katakana_ = !katakana_; }
+    void setKatakana(bool katakana) { katakana_ = katakana; }
     void resetScript() { katakana_ = false; }
 
     /// Live runtime preferences mirrored from the FFI session view.
@@ -68,7 +69,12 @@ public:
 
     const std::string &lastDisplayText() const { return lastDisplayText_; }
     void setLastDisplayText(std::string text) { lastDisplayText_ = std::move(text); }
-    void clearLastDisplay() { lastDisplayText_.clear(); }
+    bool cursorAtEnd() const { return cursorAtEnd_; }
+    void setCursorAtEnd(bool atEnd) { cursorAtEnd_ = atEnd; }
+    void clearLastDisplay() {
+        lastDisplayText_.clear();
+        cursorAtEnd_ = true;
+    }
 
     /// The neural job currently valid for this input context. Object identity
     /// is part of the stale-result guard, so older queued callbacks cannot
@@ -83,12 +89,14 @@ public:
     /// The missing-dictionary notice is shown once per focus.
     bool notified() const { return notified_; }
     void markNotified() { notified_ = true; }
+    void resetNotified() { notified_ = false; }
 
 private:
     using SessionPtr = std::unique_ptr<::KotohaSession, decltype(&kotoha_session_free)>;
     SessionPtr session_;
     std::string mode_ = "Direct";
     std::string lastDisplayText_;
+    bool cursorAtEnd_ = true;
     bool katakana_ = false;
     bool notified_ = false;
     int lastCandidateIndex_ = -1;
@@ -212,6 +220,23 @@ bool endsWithSentenceTerminal(std::string_view text) {
         }
     }
     return false;
+}
+
+bool isKeypadDigitOrOperator(uint32_t sym) {
+    return (sym >= FcitxKey_KP_0 && sym <= FcitxKey_KP_9) || sym == FcitxKey_KP_Add ||
+           sym == FcitxKey_KP_Subtract || sym == FcitxKey_KP_Multiply ||
+           sym == FcitxKey_KP_Divide || sym == FcitxKey_KP_Decimal ||
+           sym == FcitxKey_KP_Equal || sym == FcitxKey_KP_Separator;
+}
+
+fcitx::Text withDontCommit(const fcitx::Text &text) {
+    fcitx::Text out;
+    for (size_t index = 0; index < text.size(); ++index) {
+        out.append(text.stringAt(static_cast<int>(index)),
+                   text.formatAt(static_cast<int>(index)) | fcitx::TextFormatFlag::DontCommit);
+    }
+    out.setCursor(text.cursor());
+    return out.normalize();
 }
 
 bool sentenceContinuationAscii(uint8_t ascii) {
@@ -668,6 +693,7 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
         state->setRuntimePrefs(view);
         state->setLastCandidates(view.candidateIndex, view.candidates.size());
         state->setLastDisplayText(view.displayText);
+        state->setCursorAtEnd(kotoha::cursorAtEnd(view.displayText, view.cursorChar));
     }
     auto &panel = ic->inputPanel();
 
@@ -705,12 +731,17 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
     preedit = preedit.normalize();
 
     const bool useClientPreedit = ic->capabilityFlags().test(fcitx::CapabilityFlag::Preedit);
-    const bool preeditChanged = syncPreedit(panel, preedit, useClientPreedit);
+    // Mark client preedit DontCommit so Fcitx5's unfocus handler never commits
+    // ahead of Kotoha's deactivate() commit policy.
+    const fcitx::Text renderedPreedit = useClientPreedit ? withDontCommit(preedit) : preedit;
+    const bool preeditChanged = syncPreedit(panel, renderedPreedit, useClientPreedit);
     const bool candidatesChanged = syncCandidateList(panel, this, view);
 
     fcitx::Text hint;
-    if (!view.tabCompletion.empty()) {
-        hint.append("Tab  " + view.tabCompletion);
+    if (const std::string formatted =
+            kotoha::formatTabCompletionHint(view.displayText, view.tabCompletion);
+        !formatted.empty()) {
+        hint.append(formatted);
     }
     const bool hintChanged = !sameText(panel.auxDown(), hint);
     if (hintChanged) {
@@ -725,18 +756,21 @@ void KotohaAddon::updateUI(fcitx::InputContext *ic, const kotoha::SessionViewDat
 }
 
 void KotohaAddon::noteUnusableEngine(fcitx::InputContext *ic) {
+    if (!ic || ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive)) {
+        return;
+    }
     auto *state = ic->propertyFor(&stateFactory_);
     if (!state || state->notified()) {
         // Already explained once; the key reaches the application untouched.
         return;
     }
     state->markNotified();
-    fcitx::Text notice(engine_->failure());
+    fcitx::Text notice(engine_->failure(), fcitx::TextFormatFlag::DontCommit);
     notice.setCursor(static_cast<int>(notice.textLength()));
     auto &panel = ic->inputPanel();
     panel.reset();
+    // Keep the notice in the input panel so clients never embed or commit it.
     panel.setPreedit(notice);
-    panel.setClientPreedit(notice);
     ic->updatePreedit();
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
     // Not filtered: the application keeps receiving keys, the IME only explains
@@ -871,13 +905,19 @@ bool KotohaAddon::commitSession(fcitx::InputContext *ic, KotohaState *state,
     }
     const bool sensitive =
         ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive);
-    if (!sensitive) {
-        state->neuralResolver().applyForCommit(
-            neuralPolicy, kNeuralCommitWait,
-            [this, ic, state](uint64_t revision, const std::string &surface) {
-                return applyNeuralSurface(ic, state, revision, surface);
-            });
+    if (sensitive) {
+        const std::string program = ic->program();
+        kotoha_session_set_context(state->session(), program.c_str(), "", true);
+        state->invalidateNeuralCompletion();
+        FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
+        clearUI(ic);
+        return false;
     }
+    state->neuralResolver().applyForCommit(
+        neuralPolicy, kNeuralCommitWait,
+        [this, ic, state](uint64_t revision, const std::string &surface) {
+            return applyNeuralSurface(ic, state, revision, surface);
+        });
     FfiString json(kotoha_session_commit(state->session()), &kotoha_string_free);
     state->invalidateNeuralCompletion();
     if (!json) {
@@ -992,8 +1032,16 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         const bool selecting = state->selecting();
         FfiString json(nullptr, &kotoha_string_free);
         if (selecting) {
-            json.reset(reverse ? kotoha_session_prev_candidate(session)
-                               : kotoha_session_next_candidate(session));
+            const auto page = displayedCandidatePage(*ic, state->lastCandidateCount());
+            const auto landing =
+                page ? page->stepFromDisplayedPage(state->lastCandidateIndex(), reverse)
+                     : std::nullopt;
+            if (landing) {
+                json.reset(kotoha_session_select_candidate(session, *landing));
+            } else {
+                json.reset(reverse ? kotoha_session_prev_candidate(session)
+                                   : kotoha_session_next_candidate(session));
+            }
         } else {
             json.reset(kotoha_session_convert_fast(session));
             if (reverse && json) {
@@ -1081,6 +1129,7 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         case 'u':
         case 'k': {
             const uint8_t kind = ctrl == 'l' ? 4 : ctrl == 'k' ? 1 : 0;
+            state->setKatakana(kind == 1);
             finishView(this, state, keyEvent, ic,
                        FfiString(kotoha_session_convert_script(session, kind),
                                  &kotoha_string_free));
@@ -1117,33 +1166,47 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         return;
     }
 
-    if (!composing && !blockingModifier(key) && shift && sym == FcitxKey_space &&
-        state->shiftSpaceFullwidth()) {
-        ic->commitString("\xE3\x80\x80");
-        keyEvent.filterAndAccept();
-        return;
+    if (!composing && !blockingModifier(key) && shift && sym == FcitxKey_space) {
+        refreshRuntimePrefs(state);
+        if (state->shiftSpaceFullwidth()) {
+            ic->commitString("\xE3\x80\x80");
+            keyEvent.filterAndAccept();
+            return;
+        }
     }
 
-    if (composing && !state->selecting()) {
-        if (!blockingModifier(key) && !shift &&
+    if (composing && !blockingModifier(key)) {
+        if (!state->selecting() && !shift &&
             (sym == FcitxKey_Left || sym == FcitxKey_Right)) {
             FfiString json(kotoha_session_move_cursor(session, sym == FcitxKey_Right ? 1 : -1),
                            &kotoha_string_free);
             finishView(this, state, keyEvent, ic, std::move(json));
             return;
         }
-        if (!blockingModifier(key) && (sym == FcitxKey_Home || sym == FcitxKey_End)) {
-            FfiString json(sym == FcitxKey_Home ? kotoha_session_cursor_home(session)
-                                                : kotoha_session_cursor_end(session),
-                           &kotoha_string_free);
-            finishView(this, state, keyEvent, ic, std::move(json));
+        if (sym == FcitxKey_Home || sym == FcitxKey_End) {
+            if (!state->selecting()) {
+                FfiString json(sym == FcitxKey_Home ? kotoha_session_cursor_home(session)
+                                                    : kotoha_session_cursor_end(session),
+                               &kotoha_string_free);
+                finishView(this, state, keyEvent, ic, std::move(json));
+            } else {
+                keyEvent.filterAndAccept();
+            }
             return;
         }
-        if (!blockingModifier(key) && sym == FcitxKey_Delete) {
-            FfiString json(kotoha_session_delete(session), &kotoha_string_free);
-            if (finishView(this, state, keyEvent, ic, std::move(json))) {
-                dispatchNeural(ic);
+        if (sym == FcitxKey_Delete) {
+            if (!state->selecting()) {
+                FfiString json(kotoha_session_delete(session), &kotoha_string_free);
+                if (finishView(this, state, keyEvent, ic, std::move(json))) {
+                    dispatchNeural(ic);
+                }
+            } else {
+                keyEvent.filterAndAccept();
             }
+            return;
+        }
+        if (isKeypadDigitOrOperator(sym)) {
+            keyEvent.filterAndAccept();
             return;
         }
     }
@@ -1165,24 +1228,34 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
             if (!commitSession(ic, state, kotoha::NeuralCommitPolicy::BoundedWait)) {
                 return;
             }
-        } else if (composing && state->autoCommitOnSentenceEnd() &&
+        } else if (composing && state->cursorAtEnd() && state->autoCommitOnSentenceEnd() &&
                    endsWithSentenceTerminal(state->lastDisplayText()) &&
-                   !kotoha::numericTerminalContinuation(state->lastDisplayText()) &&
+                   !kotoha::numericTerminalContinuation(state->lastDisplayText(), ascii) &&
                    !sentenceContinuationAscii(ascii)) {
             if (!commitSession(ic, state, kotoha::NeuralCommitPolicy::BoundedWait)) {
                 return;
             }
         }
         FfiString json(kotoha_session_key_ascii(session, ascii), &kotoha_string_free);
-        kotoha::SessionViewData typedView;
-        if (finishView(this, state, keyEvent, ic, std::move(json), &typedView)) {
+        if (!json) {
+            return;
+        }
+        const auto typedView = kotoha::parseSessionView(json.get());
+        if (!typedView.valid) {
+            return;
+        }
+        // 、 and 。 end the sentence immediately; skip repainting or starting a
+        // neural job for a composition that is about to be committed.
+        if (!typedView.passthrough && state->autoCommitOnSentenceEnd() &&
+            kotoha::shouldAutoCommitOnPunctuation(typedView, ascii)) {
+            state->invalidateNeuralCompletion();
+            state->setMode(typedView.mode);
+            keyEvent.filterAndAccept();
+            commitSession(ic, state, kotoha::NeuralCommitPolicy::Skip);
+            return;
+        }
+        if (finishView(this, state, keyEvent, ic, std::move(json))) {
             dispatchNeural(ic);
-            // 、 and 。 end the sentence as soon as they are typed, so a pause
-            // or Enter never leaves 今日は、 sitting in the preedit.
-            if (state->autoCommitOnSentenceEnd() &&
-                kotoha::shouldAutoCommitOnPunctuation(typedView, ascii)) {
-                commitSession(ic, state, kotoha::NeuralCommitPolicy::BoundedWait);
-            }
         }
         return;
     }
@@ -1208,15 +1281,16 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
         return;
     }
 
-    // Plain Tab accepts a continuation or cycles selection. Without one it
-    // starts conversion. Idle Tab still reaches the application.
-    // An explicit prediction choice must not trigger a neural replacement.
+    // Plain Tab accepts a continuation while composing or cycles candidates in
+    // Selecting. Without a continuation, composing Tab passes through to the app.
     if (composing && sym == FcitxKey_Tab && !shift && !blockingModifier(key)) {
+        if (state->selecting()) {
+            cycleCandidate(false);
+            return;
+        }
         FfiString json(kotoha_session_tab_complete(session), &kotoha_string_free);
         if (json) {
             finishView(this, state, keyEvent, ic, std::move(json));
-        } else {
-            convertComposition();
         }
         return;
     }
@@ -1298,38 +1372,53 @@ void KotohaAddon::keyEvent(const fcitx::InputMethodEntry &entry, fcitx::KeyEvent
     if (composing && !blockingModifier(key) && sym >= FcitxKey_F6 && sym <= FcitxKey_F10) {
         const auto kind = static_cast<uint8_t>(static_cast<uint32_t>(sym) -
                                                static_cast<uint32_t>(FcitxKey_F6));
+        state->setKatakana(kind == 1);
         finishView(this, state, keyEvent, ic,
                    FfiString(kotoha_session_convert_script(session, kind), &kotoha_string_free));
         return;
     }
 }
 
+void KotohaAddon::finishContext(fcitx::InputContext *ic, bool allowCommit) {
+    if (!ic) {
+        return;
+    }
+    if (auto *state = ic->propertyFor(&stateFactory_)) {
+        state->resetNotified();
+        if (state->session()) {
+            const bool sensitive =
+                ic->capabilityFlags().testAny(fcitx::CapabilityFlag::PasswordOrSensitive);
+            const std::string program = ic->program();
+            const std::string left = sensitive ? std::string() : surroundingLeft(ic);
+            kotoha_session_set_context(state->session(), program.c_str(), left.c_str(), sensitive);
+            const bool composing = kotoha_session_is_composing(state->session());
+            if (!composing) {
+                refreshRuntimePrefs(state);
+            }
+            const bool committed = allowCommit && !sensitive && composing &&
+                                   state->autoCommitOnFocusOut() &&
+                                   commitSession(ic, state, kotoha::NeuralCommitPolicy::ReadyOnly);
+            // A focus-out commit clears the panel but still retains the old field's context.
+            state->invalidateNeuralCompletion();
+            FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
+            if (committed) {
+                return;
+            }
+        }
+    }
+    clearUI(ic);
+}
+
 void KotohaAddon::deactivate(const fcitx::InputMethodEntry &entry,
                              fcitx::InputContextEvent &event) {
-    reset(entry, event);
+    FCITX_UNUSED(entry);
+    finishContext(event.inputContext(), event.type() != fcitx::EventType::InputContextReset);
 }
 
 void KotohaAddon::reset(const fcitx::InputMethodEntry &entry, fcitx::InputContextEvent &event) {
     FCITX_UNUSED(entry);
-    auto *ic = event.inputContext();
-    if (!ic) {
-        return;
-    }
-    if (auto *state = ic->propertyFor(&stateFactory_); state && state->session()) {
-        const bool composing = kotoha_session_is_composing(state->session());
-        if (!composing) {
-            refreshRuntimePrefs(state);
-        }
-        const bool committed = composing && state->autoCommitOnFocusOut() &&
-                               commitSession(ic, state, kotoha::NeuralCommitPolicy::ReadyOnly);
-        // A focus-out commit clears the panel but still retains the old field's context.
-        state->invalidateNeuralCompletion();
-        FfiString json(kotoha_session_reset(state->session()), &kotoha_string_free);
-        if (committed) {
-            return;
-        }
-    }
-    clearUI(ic);
+    // App-issued InputContextReset cancels composition instead of committing it.
+    finishContext(event.inputContext(), event.type() == fcitx::EventType::InputContextFocusOut);
 }
 
 fcitx::AddonInstance *KotohaEngineFactory::create(fcitx::AddonManager *manager) {

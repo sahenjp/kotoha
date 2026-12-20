@@ -479,6 +479,38 @@ int main(int argc, char **argv) {
         direct.valid = true;
         ok &= !kotoha::shouldAutoCommitOnPunctuation(direct, '.') ||
               fail("an empty preedit auto-committed");
+
+        // Numeric continuation only applies when the next key is an ASCII digit.
+        ok &= kotoha::numericTerminalContinuation("3。", '1') ||
+              fail("digit after 3。 did not continue the numeric literal");
+        ok &= !kotoha::numericTerminalContinuation("3。", 'k') ||
+              fail("non-digit after 3。 stayed in numeric continuation");
+        ok &= kotoha::numericTerminalContinuation("1、", '0') ||
+              fail("digit after 1、 did not continue the numeric literal");
+        ok &= !kotoha::numericTerminalContinuation("1、", 'a') ||
+              fail("non-digit after 1、 stayed in numeric continuation");
+
+        // Caret before the end must not trigger sentence-end auto-commit.
+        ok &= !kotoha::cursorAtEnd("か！", 0) ||
+              fail("cursorAtEnd treated Home caret as end of composition");
+        ok &= kotoha::cursorAtEnd("か！", 2) && kotoha::cursorAtEnd("か！", -1) ||
+              fail("cursorAtEnd rejected end caret");
+        kotoha::SessionViewData midCaret;
+        midCaret.valid = true;
+        midCaret.displayText = "きょうは。";
+        midCaret.cursorChar = 0;
+        ok &= !kotoha::shouldAutoCommitOnPunctuation(midCaret, '.') ||
+              fail("punctuation auto-committed while caret was not at the end");
+
+        // Tab completion hint avoids repeating the displayed prefix.
+        ok &= kotoha::formatTabCompletionHint("おはよう", "おはようございます") ==
+                  "Tab \xE2\x86\x92 \xE2\x80\xA6ございます" ||
+              fail("tab completion hint did not shorten matching prefix");
+        ok &= kotoha::formatTabCompletionHint("きょう", "今日は晴れ") ==
+                  "Tab \xE2\x86\x92 今日は晴れ" ||
+              fail("tab completion hint did not preserve non-prefix completion");
+        ok &= kotoha::formatTabCompletionHint("おはよう", "").empty() ||
+              fail("empty tab completion produced a hint");
     }
 
     kotoha_session_set_context(session, "test-app", "secret", true);

@@ -40,6 +40,7 @@ while (($#)); do
 done
 [[ $prefix == /* ]] || fail '--prefix must be absolute'
 [[ -z $dict || -f $dict ]] || fail "dictionary does not exist: $dict"
+{ ! "$no_model" || [[ -z $model ]]; } || fail '--no-model cannot be combined with --model'
 run() {
     if "$dry"; then printf ' %q' "$@"; printf '\n'; else "$@"; fi
 }
@@ -63,6 +64,12 @@ if "$arch"; then
     need pacman
     if (("${#packages[@]}")); then
         package=$(printf '%s\n' "${packages[@]}" | sort -V | tail -1)
+        if command -v git >/dev/null && head_ts=$(git -C "$root" log -1 --format=%ct HEAD 2>/dev/null); then
+            pkg_ts=$(stat -c %Y -- "$package" 2>/dev/null || echo 0)
+            if [[ $head_ts =~ ^[0-9]+$ && $pkg_ts =~ ^[0-9]+$ ]] && ((pkg_ts < head_ts)); then
+                echo "Warning: local package $package is older than HEAD; rebuild it or pass --prefix /usr/local to build from source." >&2
+            fi
+        fi
         run "${sudo_cmd[@]}" pacman -U "$package"
     else
         ! "$skip" || fail 'no prebuilt Arch package'
@@ -133,7 +140,9 @@ else
     if [[ ! $dict -ef $dest ]]; then run install -Dm644 -- "$dict" "$dest"; fi
 fi
 models=()
-if [[ -n $model ]]; then
+if "$no_model"; then
+    :
+elif [[ -n $model ]]; then
     if [[ -d $model ]]; then models=("$model"/*.gguf)
     elif [[ -f $model && $model == *.gguf ]]; then models=("$model")
     else fail "model must be a GGUF file or directory: $model"; fi
@@ -168,4 +177,13 @@ if ! "$arch"; then
 fi
 config="${XDG_CONFIG_HOME:-$HOME/.config}/kotoha/config.json"
 if [[ ! -e $config ]]; then run install -Dm644 "$root/packaging/config.json.example" "$config"; fi
+legacy_overrides=()
+local_addon_conf="${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5/addon/kotoha.conf"
+[[ -e $local_addon_conf ]] && legacy_overrides+=("$local_addon_conf")
+[[ -e $HOME/.local/lib/kotoha ]] && legacy_overrides+=("$HOME/.local/lib/kotoha")
+if ((${#legacy_overrides[@]})); then
+    echo 'Warning: legacy user-level override(s) may shadow the installed Kotoha addon:' >&2
+    for override in "${legacy_overrides[@]}"; do echo "  $override" >&2; done
+    echo "Remove them so Fcitx5 loads $prefix's kotoha.so." >&2
+fi
 if pgrep -u "$EUID" -x fcitx5 >/dev/null; then run fcitx5 -rd; fi

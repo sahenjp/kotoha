@@ -33,6 +33,15 @@ else
         if [[ -d $dir ]]; then run "${elevate[@]}" rmdir --ignore-fail-on-non-empty "$dir"; fi
     done
 fi
+local_addon_conf="${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5/addon/kotoha.conf"
+local_lib_dir="$HOME/.local/lib/kotoha"
 if "$purge"; then
-    run rm -rf -- "${XDG_CONFIG_HOME:-$HOME/.config}/kotoha" "${XDG_DATA_HOME:-$HOME/.local/share}/kotoha"
+    run rm -rf -- "${XDG_CONFIG_HOME:-$HOME/.config}/kotoha" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/kotoha" \
+        "$local_addon_conf" "$local_lib_dir"
+elif [[ -e $local_addon_conf || -e $local_lib_dir ]]; then
+    echo 'Warning: legacy user-level override(s) remain and may shadow a system Kotoha install:' >&2
+    [[ -e $local_addon_conf ]] && echo "  $local_addon_conf" >&2
+    [[ -e $local_lib_dir ]] && echo "  $local_lib_dir" >&2
+    echo 'Re-run with --remove-user-data or remove them manually.' >&2
 fi

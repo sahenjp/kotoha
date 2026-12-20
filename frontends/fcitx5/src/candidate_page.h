@@ -6,6 +6,7 @@
 
 namespace kotoha {
 
+// Fixed at 9 to match digit shortcuts 1-9 and max_candidates=9 (Fcitx5 defaults to 5).
 inline constexpr std::size_t kCandidatePageSize = 9;
 
 struct CandidatePage {
@@ -48,6 +49,19 @@ struct CandidatePage {
                              : 0;
         const CandidatePage next{count, forward ? number + 1 : number - 1};
         return next.first() + std::min(row, next.size() - 1);
+    }
+
+    /// Returns the landing index when stepping on a wheel-browsed page, or nullopt
+    /// when `currentIndex` already lies on this page.
+    constexpr std::optional<std::size_t> stepFromDisplayedPage(int currentIndex,
+                                                               bool reverse) const {
+        if (size() == 0) {
+            return std::nullopt;
+        }
+        if (currentIndex >= 0 && contains(static_cast<std::size_t>(currentIndex))) {
+            return std::nullopt;
+        }
+        return reverse ? first() + size() - 1 : first();
     }
 };
 

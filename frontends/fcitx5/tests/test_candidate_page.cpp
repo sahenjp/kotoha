@@ -2,6 +2,7 @@
 #include <string>
 
 #include <fcitx/candidatelist.h>
+#include <fcitx/text.h>
 
 #include "candidate_page.h"
 
@@ -58,6 +59,28 @@ int main() {
         visible.indexAt(4) != 22 || visible.indexAt(5) ||
         list.label(4).toString() != "5. " || list.candidate(4).text().toString() != "22") {
         std::cerr << "Fcitx rows did not match the last partial page after browsing\n";
+        return 1;
+    }
+
+    if (second.stepFromDisplayedPage(0, false) != 9 ||
+        second.stepFromDisplayedPage(0, true) != 17 ||
+        second.stepFromDisplayedPage(13, false) ||
+        second.stepFromDisplayedPage(13, true) ||
+        visible.stepFromDisplayedPage(0, false) != 18 ||
+        visible.stepFromDisplayedPage(0, true) != 22 ||
+        empty.stepFromDisplayedPage(-1, false)) {
+        std::cerr << "Stepping from a wheel-browsed page did not land on the displayed page\n";
+        return 1;
+    }
+
+    fcitx::Text preedit;
+    preedit.append("か", fcitx::TextFormatFlags(fcitx::TextFormatFlag::Underline) |
+                             fcitx::TextFormatFlag::DontCommit);
+    preedit.append("n", fcitx::TextFormatFlags(fcitx::TextFormatFlag::Underline) |
+                            fcitx::TextFormatFlag::DontCommit);
+    preedit = preedit.normalize();
+    if (preedit.toString() != "かn" || !preedit.toStringForCommit().empty()) {
+        std::cerr << "DontCommit preedit leaked text to toStringForCommit()\n";
         return 1;
     }
 }

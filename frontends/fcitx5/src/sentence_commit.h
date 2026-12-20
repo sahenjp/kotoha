@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 #include "json.h"
@@ -54,6 +56,25 @@ inline std::string_view textBeforeTerminal(std::string_view text,
     return text.substr(0, text.size() - terminal.size());
 }
 
+inline bool isAsciiDigit(uint8_t ascii) {
+    return ascii >= '0' && ascii <= '9';
+}
+
+inline std::size_t utf8CharCount(std::string_view text) {
+    std::size_t count = 0;
+    for (const unsigned char byte : text) {
+        if ((byte & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/// True when `cursorChar` is negative (implicit end) or at/past the end of `displayText`.
+inline bool cursorAtEnd(std::string_view displayText, int cursorChar) {
+    return cursorChar < 0 || static_cast<std::size_t>(cursorChar) >= utf8CharCount(displayText);
+}
+
 /// True when `displayText` ends with 、 or 。 closing a numeric literal, so the
 /// following key extends the number (3.14, 1,000) instead of committing it.
 inline bool numericTerminalContinuation(std::string_view displayText) {
@@ -63,6 +84,11 @@ inline bool numericTerminalContinuation(std::string_view displayText) {
         }
     }
     return false;
+}
+
+/// True when `displayText` ends with a numeric terminal and `nextAscii` continues it.
+inline bool numericTerminalContinuation(std::string_view displayText, uint8_t nextAscii) {
+    return isAsciiDigit(nextAscii) && numericTerminalContinuation(displayText);
 }
 
 /// True when the `、` / `。` the current key produced should be committed right
@@ -77,7 +103,8 @@ inline bool shouldAutoCommitOnPunctuation(const SessionViewData &view, uint8_t a
     if (terminal.empty()) {
         return false;
     }
-    if (view.passthrough || !view.valid || !view.pendingRomaji.empty()) {
+    if (view.passthrough || !view.valid || !view.pendingRomaji.empty() ||
+        !cursorAtEnd(view.displayText, view.cursorChar)) {
         return false;
     }
     if (!view.displayText.ends_with(terminal)) {
@@ -94,6 +121,20 @@ inline bool shouldAutoCommitOnPunctuation(const SessionViewData &view, uint8_t a
         return false;
     }
     return true;
+}
+
+/// Formats the AuxDown hint for a tab completion without repeating its prefix.
+inline std::string formatTabCompletionHint(std::string_view displayText,
+                                           std::string_view tabCompletion) {
+    if (tabCompletion.empty()) {
+        return {};
+    }
+    if (!displayText.empty() && tabCompletion.size() > displayText.size() &&
+        tabCompletion.starts_with(displayText)) {
+        return "Tab \xE2\x86\x92 \xE2\x80\xA6" +
+               std::string(tabCompletion.substr(displayText.size()));
+    }
+    return "Tab \xE2\x86\x92 " + std::string(tabCompletion);
 }
 
 } // namespace kotoha

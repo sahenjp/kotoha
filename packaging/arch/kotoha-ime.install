@@ -23,6 +23,25 @@ NOTE: /usr/share/kotoha/mozc.kdict is missing, so Kotoha will start in a
   # or put it in ~/.local/share/kotoha/mozc.kdict
 EOF
     fi
+    local -a checked_homes=(/home/*)
+    if [[ -d ${HOME:-} && ${HOME:-} != /home/* ]]; then
+        checked_homes+=("$HOME")
+    fi
+    local found=0 user_home
+    for user_home in "${checked_homes[@]}"; do
+        [[ -d $user_home ]] || continue
+        if [[ -e $user_home/.local/share/fcitx5/addon/kotoha.conf ]]; then
+            echo "WARNING: $user_home/.local/share/fcitx5/addon/kotoha.conf shadows /usr/lib/fcitx5/kotoha.so"
+            found=1
+        fi
+        if [[ -e $user_home/.local/lib/kotoha ]]; then
+            echo "WARNING: $user_home/.local/lib/kotoha shadows the packaged Kotoha libraries"
+            found=1
+        fi
+    done
+    if ((found)); then
+        echo "Remove those legacy user-level overrides so Fcitx5 loads /usr/lib/fcitx5/kotoha.so."
+    fi
 }
 
 post_upgrade() {

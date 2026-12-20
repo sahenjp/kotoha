@@ -126,6 +126,7 @@ public:
 
 private:
     void clearUI(fcitx::InputContext *ic);
+    void finishContext(fcitx::InputContext *ic, bool allowCommit);
     bool commitSession(fcitx::InputContext *ic, KotohaState *state,
                        kotoha::NeuralCommitPolicy neuralPolicy);
     bool applyNeuralSurface(fcitx::InputContext *ic, KotohaState *state, uint64_t revision,
