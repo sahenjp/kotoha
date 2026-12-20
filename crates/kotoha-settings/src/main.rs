@@ -44,6 +44,7 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("kotoha-settings")
             .with_title("こと葉 設定")
             .with_inner_size([980.0, 700.0])
             .with_min_inner_size([680.0, 480.0]),

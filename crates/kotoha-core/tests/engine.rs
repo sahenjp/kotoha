@@ -630,7 +630,7 @@ fn live_session_revises_guards_neural_results_and_learns_explicit_selection() {
     assert_eq!(erased.raw_ascii, "kyo");
     live.push_ascii('u', &lexicon);
     live.convert(&lexicon);
-    assert_eq!(live.prev_candidate().display_text, "キョウ");
+    assert_eq!(live.prev_candidate().display_text, "kyou");
     assert_eq!(live.next_candidate().display_text, "今日");
     assert_eq!(live.next_candidate().display_text, "京");
 
@@ -1243,6 +1243,85 @@ fn english_detected_words_also_offer_their_kana_candidates() {
         assert!(
             converted.candidates.iter().any(|item| item == candidate),
             "githubni misses {candidate}: {:?}",
+            converted.candidates
+        );
+    }
+}
+
+#[test]
+fn mid_preedit_cursor_keeps_reading_display_and_exact_caret() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("きょう", "今日", 1, 1, 0);
+    lexicon.insert("は", "は", 1, 1, 0);
+    lexicon.insert("あめ", "雨", 1, 1, 0);
+    lexicon.insert("きょ", "虚", 1, 1, 0);
+    lexicon.insert("う", "右", 1, 1, 0);
+    lexicon.insert("は", "派", 1, 1, 100);
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "kyouhaame");
+    assert_eq!(live.view().display_text, "今日は雨");
+    assert_eq!(live.view().cursor_char, 4);
+
+    let home = live.cursor_home(&lexicon);
+    assert_eq!(home.display_text, "きょうはあめ");
+    assert_eq!(home.cursor_char, 0);
+
+    let after_right = live.move_cursor(2, &lexicon);
+    assert_eq!(after_right.display_text, "きょうはあめ");
+    assert_eq!(after_right.cursor_char, 2);
+    assert_eq!(after_right.segments.len(), 1);
+    assert_eq!(after_right.segments[0].surface, "きょうはあめ");
+
+    let after_delete = live.delete_forward(&lexicon);
+    assert_eq!(after_delete.display_text, "きょはあめ");
+    assert_eq!(after_delete.cursor_char, 2);
+
+    let at_end = live.cursor_end(&lexicon);
+    assert_eq!(at_end.display_text, "虚は雨");
+    assert_eq!(at_end.cursor_char, 3);
+}
+
+#[test]
+fn hiragana_backspace_preserves_raw_ascii_for_palatal_and_multi_kana_units() {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "kya");
+    let erased = live.backspace(&lexicon);
+    assert_eq!(erased.reading, "き");
+    assert_eq!(erased.raw_ascii, "ki");
+
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "kyou");
+    let step1 = live.backspace(&lexicon);
+    assert_eq!(step1.reading, "きょ");
+    assert_eq!(step1.raw_ascii, "kyo");
+    let step2 = live.backspace(&lexicon);
+    assert_eq!(step2.reading, "き");
+    assert_eq!(step2.raw_ascii, "ki");
+    let step3 = live.backspace(&lexicon);
+    assert_eq!(step3.reading, "");
+    assert_eq!(step3.raw_ascii, "");
+    assert_eq!(step3.mode, SessionMode::Direct);
+}
+
+#[test]
+fn hex_literal_stays_single_segment_without_kana_candidates() {
+    let mut lexicon = MemoryLexicon::new();
+    lexicon.insert("0", "0", 1, 1, 0);
+    let paths = Lattice.convert_nbest(&lexicon, "0xff", 4, ConvertOptions::default());
+    assert_eq!(paths[0].surface, "0xff");
+    assert_eq!(paths[0].nodes.len(), 1);
+
+    let mut live = LiveSession::new();
+    type_ascii_runs(&mut live, &lexicon, "0xff");
+    let converted = live.convert(&lexicon);
+    assert_eq!(converted.segments.len(), 1);
+    assert_eq!(converted.segments[0].reading, "0xff");
+    assert_eq!(converted.candidates[0], "0xff");
+    for bogus in ["0xっf", "0xッf"] {
+        assert!(
+            !converted.candidates.iter().any(|item| item == bogus),
+            "unexpected bogus candidate {bogus} in {:?}",
             converted.candidates
         );
     }

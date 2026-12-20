@@ -486,8 +486,73 @@ pub fn load_config(explicit: Option<&Path>) -> (KotohaConfig, Option<PathBuf>, b
     (config, path, existed)
 }
 
+/// Loads the raw configuration file for interactive editing without baking
+/// transient `KOTOHA_*` environment overrides into saved state.
+pub fn try_load_config_file(
+    explicit: Option<&Path>,
+) -> (KotohaConfig, Option<PathBuf>, bool, Option<String>) {
+    let path = resolve_config_path(explicit);
+    let Some(path) = path else {
+        return (KotohaConfig::default(), None, false, None);
+    };
+    match KotohaConfig::try_load_file_from_path(&path) {
+        Ok(Some(config)) => (config, Some(path), true, None),
+        Ok(None) => (KotohaConfig::default(), Some(path), false, None),
+        Err(error) => (
+            KotohaConfig::default(),
+            Some(path.clone()),
+            path.is_file(),
+            Some(error),
+        ),
+    }
+}
+
+/// Parses Linux dark-theme hints from `gsettings` output and `GTK_THEME`.
+pub fn parse_system_dark_hint(
+    gsettings_stdout: Option<&str>,
+    gtk_theme: Option<&str>,
+) -> Option<bool> {
+    if let Some(output) = gsettings_stdout {
+        let normalized = output.trim().trim_matches('\'').to_ascii_lowercase();
+        if normalized.contains("prefer-dark") {
+            return Some(true);
+        }
+        if normalized.contains("prefer-light") {
+            return Some(false);
+        }
+    }
+    if let Some(theme) = gtk_theme {
+        let normalized = theme.trim().to_ascii_lowercase();
+        if !normalized.is_empty() {
+            return Some(normalized.contains("dark"));
+        }
+    }
+    None
+}
+
+/// Probes the desktop dark-mode preference on Linux when winit reports `None`.
+pub fn detect_system_dark_fallback() -> Option<bool> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let gsettings = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok());
+    let gtk_theme = std::env::var("GTK_THEME").ok();
+    parse_system_dark_hint(gsettings.as_deref(), gtk_theme.as_deref())
+}
+
+/// Returns whether user dictionary mutations may be persisted to disk.
+pub fn can_save_user_dict(has_path: bool, load_failed: bool) -> bool {
+    has_path && !load_failed
+}
+
 /// Recursively discovers files with an extension, bounded so model folders do
-/// not make startup expensive. Hidden directories and symlink loops are not followed.
+/// not make startup expensive. Symlinked files are followed, but symlinked
+/// directories are skipped to prevent loops.
 pub fn discover_files_with_ext(
     roots: &[PathBuf],
     extension: &str,
@@ -522,10 +587,12 @@ pub fn discover_files_with_ext(
             };
             if file_type.is_dir() && depth < max_depth {
                 visit(&path, extension, depth + 1, max_depth, out, max_files);
-            } else if file_type.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+                && (file_type.is_file()
+                    || (file_type.is_symlink()
+                        && std::fs::metadata(&path).is_ok_and(|meta| meta.is_file())))
             {
                 out.push(path);
             }
@@ -544,62 +611,88 @@ pub fn discover_files_with_ext(
     out
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
+fn non_empty_env(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<PathBuf> {
+    lookup(key)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+}
+
+fn push_unique_dir(roots: &mut Vec<PathBuf>, path: PathBuf) {
+    if !roots.contains(&path) {
+        roots.push(path);
+    }
+}
+
+pub fn model_search_roots_with(lookup: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let mut base_dirs = Vec::new();
+    let home = non_empty_env(&lookup, "HOME").or_else(|| non_empty_env(&lookup, "USERPROFILE"));
+    if cfg!(windows) {
+        if let Some(local) = non_empty_env(&lookup, "LOCALAPPDATA") {
+            push_unique_dir(&mut base_dirs, local.join("kotoha"));
+        }
+        if let Some(app_data) = non_empty_env(&lookup, "APPDATA") {
+            push_unique_dir(&mut base_dirs, app_data.join("kotoha"));
+        }
+        let program_data = non_empty_env(&lookup, "PROGRAMDATA")
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        push_unique_dir(&mut base_dirs, program_data.join("kotoha"));
+    } else if cfg!(target_os = "macos") {
+        if let Some(home) = &home {
+            push_unique_dir(&mut base_dirs, home.join("Library/Application Support/kotoha"));
+            push_unique_dir(&mut base_dirs, home.join("Library/Caches/kotoha"));
+        }
+        push_unique_dir(&mut base_dirs, PathBuf::from("/Library/Application Support/kotoha"));
+        push_unique_dir(&mut base_dirs, PathBuf::from("/usr/local/share/kotoha"));
+    } else {
+        if let Some(data) = non_empty_env(&lookup, "XDG_DATA_HOME") {
+            push_unique_dir(&mut base_dirs, data.join("kotoha"));
+        }
+        if let Some(cache) = non_empty_env(&lookup, "XDG_CACHE_HOME") {
+            push_unique_dir(&mut base_dirs, cache.join("kotoha"));
+        }
+        if let Some(home) = &home {
+            push_unique_dir(&mut base_dirs, home.join(".local/share/kotoha"));
+            push_unique_dir(&mut base_dirs, home.join(".cache/kotoha"));
+        }
+        push_unique_dir(&mut base_dirs, PathBuf::from("/usr/share/kotoha"));
+        push_unique_dir(&mut base_dirs, PathBuf::from("/usr/local/share/kotoha"));
+        push_unique_dir(&mut base_dirs, PathBuf::from("/opt/kotoha"));
+    }
+    let mut roots = Vec::new();
+    for dir in base_dirs {
+        push_unique_dir(&mut roots, dir.join("models"));
+        push_unique_dir(&mut roots, dir);
+    }
+    if let Some(home) = home {
+        push_unique_dir(&mut roots, home.join("models"));
+        if cfg!(windows) || !cfg!(target_os = "macos") {
+            push_unique_dir(&mut roots, home.join("Models"));
+        }
+    }
+    roots
 }
 
 pub fn model_search_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = home_dir() {
-        if cfg!(windows) {
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                roots.push(PathBuf::from(local).join("kotoha").join("models"));
-            }
-            roots.push(home.join("models"));
-            roots.push(home.join("Models"));
-        } else if cfg!(target_os = "macos") {
-            roots.push(
-                home.join("Library")
-                    .join("Application Support")
-                    .join("kotoha")
-                    .join("models"),
-            );
-            roots.push(home.join("models"));
-        } else {
-            roots.push(home.join(".local/share/kotoha/models"));
-            roots.push(home.join(".cache/kotoha/models"));
-            roots.push(home.join("models"));
-            roots.push(home.join("Models"));
-        }
-    }
-    if cfg!(windows) {
-        roots.push(PathBuf::from(r"C:\ProgramData\kotoha\models"));
-    } else if cfg!(target_os = "macos") {
-        roots.push(PathBuf::from("/usr/local/share/kotoha/models"));
-    } else {
-        roots.push(PathBuf::from("/usr/share/kotoha/models"));
-        roots.push(PathBuf::from("/opt/kotoha/models"));
-    }
-    roots
+    model_search_roots_with(env_lookup)
 }
 
 pub fn dict_search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(data) = kotoha_config::data_dir() {
-        roots.push(data);
+        push_unique_dir(&mut roots, data);
     }
     if cfg!(windows) {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            roots.push(PathBuf::from(local).join("kotoha"));
+            push_unique_dir(&mut roots, PathBuf::from(local).join("kotoha"));
         }
-        roots.push(PathBuf::from(r"C:\ProgramData\kotoha"));
+        push_unique_dir(&mut roots, PathBuf::from(r"C:\ProgramData\kotoha"));
     } else if cfg!(target_os = "macos") {
-        roots.push(PathBuf::from("/usr/local/share/kotoha"));
+        push_unique_dir(&mut roots, PathBuf::from("/Library/Application Support/kotoha"));
+        push_unique_dir(&mut roots, PathBuf::from("/usr/local/share/kotoha"));
     } else {
-        roots.push(PathBuf::from("/usr/share/kotoha"));
-        roots.push(PathBuf::from("/usr/local/share/kotoha"));
+        push_unique_dir(&mut roots, PathBuf::from("/usr/share/kotoha"));
+        push_unique_dir(&mut roots, PathBuf::from("/usr/local/share/kotoha"));
     }
     roots
 }
@@ -645,7 +738,7 @@ pub fn first_existing_font() -> Option<PathBuf> {
 fn configured_dict_candidates(config: &KotohaConfig) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path) = &config.dict_path {
-        candidates.push(path.clone());
+        candidates.push(kotoha_config::expand_tilde_with(path, env_lookup));
     } else {
         candidates.extend(config.dict_candidates());
         candidates.extend(discover_files_with_ext(&dict_search_roots(), "kdict", 1, 8));
@@ -902,5 +995,96 @@ mod tests {
     fn format_unix_jst_formats_zero_and_epoch() {
         assert_eq!(format_unix_jst(0), "内蔵カタログ（未取得）");
         assert_eq!(format_unix_jst(1_700_000_000), "2023/11/15 07:13:20 JST");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_files_with_ext_follows_symlinked_files() {
+        let root = std::env::temp_dir().join(format!(
+            "kotoha-settings-symlink-{}",
+            std::process::id()
+        ));
+        let dir = root.join("models");
+        std::fs::create_dir_all(&dir).expect("create fixture");
+        let target = root.join("target.bin");
+        std::fs::write(&target, b"fixture").expect("write target");
+        let link = dir.join("linked.gguf");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink file");
+
+        let found = discover_files_with_ext(std::slice::from_ref(&dir), "gguf", 2, 8);
+        assert_eq!(found, vec![link]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn model_search_roots_cover_direct_and_models_subdirs() {
+        if cfg!(windows) || cfg!(target_os = "macos") {
+            return;
+        }
+        let lookup = |key: &str| match key {
+            "HOME" => Some("/home/u".to_owned()),
+            "XDG_DATA_HOME" => Some("/xdg/data".to_owned()),
+            "XDG_CACHE_HOME" => Some("/xdg/cache".to_owned()),
+            _ => None,
+        };
+        let roots = model_search_roots_with(lookup);
+        for expected in [
+            "/xdg/data/kotoha",
+            "/xdg/data/kotoha/models",
+            "/xdg/cache/kotoha",
+            "/xdg/cache/kotoha/models",
+            "/home/u/.local/share/kotoha",
+            "/home/u/.local/share/kotoha/models",
+            "/home/u/.cache/kotoha",
+            "/home/u/.cache/kotoha/models",
+            "/usr/share/kotoha",
+            "/usr/share/kotoha/models",
+            "/usr/local/share/kotoha",
+            "/usr/local/share/kotoha/models",
+            "/opt/kotoha",
+            "/opt/kotoha/models",
+            "/home/u/models",
+        ] {
+            assert!(
+                roots.contains(&PathBuf::from(expected)),
+                "missing model root: {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_system_dark_hint_handles_gsettings_and_gtk_theme() {
+        assert_eq!(parse_system_dark_hint(Some("'prefer-dark'\n"), None), Some(true));
+        assert_eq!(
+            parse_system_dark_hint(Some("'prefer-light'\n"), Some("Adwaita-dark")),
+            Some(false)
+        );
+        assert_eq!(
+            parse_system_dark_hint(Some("'default'\n"), Some("Adwaita:dark")),
+            Some(true)
+        );
+        assert_eq!(parse_system_dark_hint(None, Some("Breeze")), Some(false));
+        assert_eq!(parse_system_dark_hint(None, None), None);
+    }
+
+    #[test]
+    fn load_user_dict_for_reports_error_on_corrupt_json_and_blocks_save() {
+        let root = std::env::temp_dir().join(format!(
+            "kotoha-settings-corrupt-dict-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let cfg_path = root.join("config.json");
+        let dict_path = root.join("user_dict.json");
+        std::fs::write(&dict_path, "{ broken").expect("write corrupt dict");
+
+        let config = KotohaConfig::default();
+        let (_, path, error) = load_user_dict_for(&config, &cfg_path);
+        assert_eq!(path, Some(dict_path.clone()));
+        assert!(error.is_some());
+        assert!(!can_save_user_dict(path.is_some(), error.is_some()));
+        assert!(can_save_user_dict(true, false));
+        assert!(!can_save_user_dict(false, false));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

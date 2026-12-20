@@ -118,6 +118,14 @@ impl PromptFormat {
                 "<ctx>",
                 "<in>",
                 "<out>",
+                "</app>",
+                "</rag>",
+                "</ctx>",
+                "</in>",
+                "</out>",
+                "<br>",
+                "<br/>",
+                "<br />",
             ],
         }
     }
@@ -289,7 +297,15 @@ mod tests {
                 "<rag:",
                 "<ctx>",
                 "<in>",
-                "<out>"
+                "<out>",
+                "</app>",
+                "</rag>",
+                "</ctx>",
+                "</in>",
+                "</out>",
+                "<br>",
+                "<br/>",
+                "<br />",
             ]
         );
         for stop in format.stop_strings() {

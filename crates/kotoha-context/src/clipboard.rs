@@ -120,28 +120,25 @@ fn has_jwt(text: &str) -> bool {
     false
 }
 
-/// Detects 13-19 digit runs, tolerating single spaces, dots or hyphens.
+/// Detects runs of 13 or more digits, tolerating repeated spaces, tabs, dots, or hyphens.
 fn has_card_number(text: &str) -> bool {
     let mut digits = 0usize;
-    let mut pending_separator = false;
     let mut active = false;
     for ch in text.chars() {
         if ch.is_ascii_digit() {
-            digits = (digits + 1).min(20);
-            pending_separator = false;
+            digits = digits.saturating_add(1);
             active = true;
-        } else if active && !pending_separator && matches!(ch, ' ' | '-' | '.') {
-            pending_separator = true;
-        } else {
-            if active && (13..=19).contains(&digits) {
+            if digits >= 13 {
                 return true;
             }
+        } else if active && matches!(ch, ' ' | '\t' | '-' | '.') {
+            continue;
+        } else {
             digits = 0;
-            pending_separator = false;
             active = false;
         }
     }
-    active && (13..=19).contains(&digits)
+    false
 }
 
 /// True when `raw` is a normal HTTP(S) URL token rather than a bare secret.
@@ -678,7 +675,9 @@ mod tests {
         ));
         assert!(PrivacyGuard::text_is_sensitive("4111111111111111"));
         assert!(PrivacyGuard::text_is_sensitive("4111 1111 1111 1111"));
+        assert!(PrivacyGuard::text_is_sensitive("4111  1111  1111  1111"));
         assert!(PrivacyGuard::text_is_sensitive("4111-1111-1111-1111"));
+        assert!(PrivacyGuard::text_is_sensitive("12345678901234567890"));
         assert!(!PrivacyGuard::text_is_sensitive("2024年1月1日の資料"));
         assert!(!PrivacyGuard::text_is_sensitive("1234"));
     }

@@ -551,7 +551,7 @@ impl EnglishDetector {
             ch.is_ascii_graphic() && !matches!(ch, ',' | '<' | '>' | '"')
         }) {
             // Avoid treating a partial name as a path with a Japanese suffix.
-            if is_romaji_name(token.trim_end_matches(['.', ';', '!', '?'])) {
+            if is_romaji_name_with_partial(token.trim_end_matches(['.', ';', '!', '?']), true) {
                 continue;
             }
             // A hyphen never separates romaji from romaji: `ime-ji` is いめーじ
@@ -668,6 +668,20 @@ impl EnglishDetector {
             after_span = true;
         }
     }
+}
+
+pub(crate) fn hex_literal_len(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
+    let digits = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_hexdigit())
+        .count();
+    (digits > 0 && rest.as_bytes().get(digits).is_none_or(|b| !b.is_ascii_alphanumeric()))
+        .then_some(2 + digits)
+}
+
+pub(crate) fn is_based_number_literal(word: &str) -> bool {
+    based_number_literal_len(word).is_some()
 }
 
 fn based_number_literal_len(word: &str) -> Option<usize> {
@@ -1670,6 +1684,10 @@ fn complete_romaji_segment(segment: &str) -> bool {
 }
 
 fn is_romaji_name(token: &str) -> bool {
+    is_romaji_name_with_partial(token, false)
+}
+
+fn is_romaji_name_with_partial(token: &str, allow_trailing_partial: bool) -> bool {
     // Validate the whole reading so doubled consonants, long vowels and
     // quotes can cross a z/ shortcut. Reject ordinary slashes and extensions
     // before composing, since the composer also accepts path punctuation.
@@ -1694,8 +1712,14 @@ fn is_romaji_name(token: &str) -> bool {
             continue;
         }
         non_empty += 1;
-        let is_trailing_pending =
-            parts.peek().is_none() && !TECH_WORDS.contains(&part) && is_pending_romaji(part);
+        // Allow committed-plus-pending trailing romaji only during top-level
+        // span checks so path prefixes like `foo/bar` in `foo/barwo` still match.
+        let is_trailing_pending = parts.peek().is_none()
+            && !TECH_WORDS.contains(&part)
+            && (is_pending_romaji(part)
+                || (allow_trailing_partial
+                    && part.bytes().all(|b| b.is_ascii_lowercase())
+                    && is_valid_romaji(part)));
         let is_single_vowel = part.len() == 1
             && matches!(part, "a" | "i" | "u" | "e" | "o")
             && parts.peek().is_some_and(|next| next.is_empty());
@@ -1832,7 +1856,10 @@ impl Composition {
         self.emit_with_visibility(text, range, false);
     }
 
-    pub(crate) fn input_units(&self, range: Range<usize>) -> Vec<(Range<usize>, Option<String>)> {
+    pub(crate) fn input_units_with_origin(
+        &self,
+        range: Range<usize>,
+    ) -> Vec<(Range<usize>, Option<String>, Option<&str>)> {
         self.pieces
             .iter()
             .filter_map(|piece| {
@@ -1841,12 +1868,13 @@ impl Composition {
                 if start >= end {
                     return None;
                 }
+                let full_raw = piece.raw.clone().map(|raw| &self.raw_ascii[raw]);
                 let raw = if start == piece.reading.start && end == piece.reading.end {
-                    piece.raw.clone().map(|raw| self.raw_ascii[raw].to_owned())
+                    full_raw.map(str::to_owned)
                 } else {
                     None
                 };
-                Some((start..end, raw))
+                Some((start..end, raw, full_raw))
             })
             .collect()
     }
@@ -1891,18 +1919,14 @@ impl Composition {
 }
 
 /// Converts a complete romaji string, flushing a trailing `n`.
-/// Preserve detected uppercase identifiers. Use `LiveSession` for incremental
-/// input and detection of lowercase English words.
+/// Applies English-mix detection when `auto_english_mix` is enabled.
 pub fn romaji_to_hiragana(raw: &str) -> String {
     romaji_to_hiragana_with_options(raw, RomajiOptions::default())
 }
 
 /// Converts a complete romaji string with explicit input behavior options.
 pub fn romaji_to_hiragana_with_options(raw: &str, options: RomajiOptions) -> String {
-    if options.auto_english_mix
-        && (raw.bytes().any(|byte| byte.is_ascii_uppercase())
-            || (raw.contains(['/', '\\', '.', '_', '-']) && !raw.starts_with("z/")))
-    {
+    if options.auto_english_mix && !raw.starts_with("z/") {
         let mut composition = Composition::default();
         composition.push_ascii_with_options(raw, true, true, options);
         return composition.reading;

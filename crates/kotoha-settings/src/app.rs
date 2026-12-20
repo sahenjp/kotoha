@@ -13,10 +13,11 @@ use kotoha_context::{
 };
 use kotoha_dict::CompiledDict;
 use kotoha_settings::{
-    MODEL_ALIAS_FAMILIES, SandboxResult, configured_dict_path, discovered_dicts, discovered_models,
+    MODEL_ALIAS_FAMILIES, SandboxResult, can_save_user_dict, configured_dict_path,
+    detect_system_dark_fallback, discovered_dicts, discovered_models,
     evaluate_sandbox_with_context, format_unix_jst, load_model_alias_state, load_user_dict_for,
     open_configured_dict, resolve_ai_models_cache_path, resolve_history_path,
-    resolve_user_dict_path, sync_context_options, try_load_config,
+    resolve_user_dict_path, sync_context_options, try_load_config_file,
 };
 
 use crate::ui::{
@@ -103,10 +104,10 @@ mod catalog {
         Prediction, CANDIDATES, "文節・候補表示", "";
         Prediction, ENABLE_DATETIME_CANDIDATES, "日付・時刻候補", "きょう、いま、ことしなどにローカルな日付表記を追加します。";
         Prediction, ENABLE_KOTOTOK_SEGMENTATION, "kototok 文節推定", "統計的な文節境界を辞書の品詞規則に併用します。";
-        Prediction, MAX_CANDIDATES, "候補数", "候補窓に並べる最大件数です（3〜18）。";
+        Prediction, MAX_CANDIDATES, "候補数", "候補窓に並べる件数上限です（3〜18）。9 以上のときは選択中にページ送りでさらに多くの候補を表示できます。";
         AutoCommit, TIMING, "確定タイミング", "";
         AutoCommit, AUTO_COMMIT_ON_CANDIDATE_PICK, "候補選択で確定", "最後の文節で候補を選んだとき、そのまま確定します。";
-        AutoCommit, AUTO_COMMIT_ON_SENTENCE_END, "文末の次の入力で確定", "。！？ の後に次の本文キーを打ったとき、前の文を確定します。";
+        AutoCommit, AUTO_COMMIT_ON_SENTENCE_END, "文末の次の入力で確定", "、 や 。 などの入力時に前の文節を即時確定、または次の本文入力時に確定します。";
         AutoCommit, AUTO_COMMIT_ON_FOCUS_OUT, "フォーカス移動で確定", "入力欄や IME のフォーカスが外れたとき、未確定文字列を確定します。";
         Neural, LOCAL_MODEL, "ローカル AI 変換 (GGUF)", "";
         Neural, ENABLE_NEURAL, "AI 変換を使う", "ローカル GGUF モデルで候補を検証します。モデル設定は IME 再起動後に反映されます。";
@@ -140,7 +141,7 @@ mod catalog {
         Sandbox, APPEARANCE, "外観", "";
         Sandbox, UI_THEME, "テーマ", "設定画面の配色です。変更はすぐこの画面に反映されます。";
         Sandbox, OUTPUT, "変換結果", "候補一覧 出力 文節";
-        Sandbox, TEST, "試打テスト", "候補一覧 再計測 ローマ字 入力 変換出力";
+        Sandbox, TEST, "試打テスト", "格子変換・ユーザー辞書・履歴・便利変換・モデルエイリアスを評価します（GGUF 推論は対象外）。";
     }
 }
 
@@ -160,13 +161,20 @@ pub struct SettingsApp {
     config_path: PathBuf,
     config_existed: bool,
     load_error: Option<String>,
+    saved_config_fingerprint: Option<(SystemTime, u64)>,
+    external_change_detected: bool,
+    env_override_keys: Vec<&'static str>,
     overwrite_armed: bool,
     undo: Option<KotohaConfig>,
+    edit_baseline: Option<KotohaConfig>,
+    pending_save_at: Option<f64>,
     confirm_reset: bool,
     search: String,
     tab: Tab,
     status: String,
     status_is_error: bool,
+    font_missing: bool,
+    linux_system_dark: Option<bool>,
 
     // Path text buffers and discovered local assets.
     model_text: String,
@@ -181,6 +189,7 @@ pub struct SettingsApp {
     loaded_history_path: Option<PathBuf>,
     history_file_exists: bool,
     history_error: Option<String>,
+    history_fallback: bool,
 
     // Tab 4: AI Model Aliases.
     model_cache_path: PathBuf,
@@ -194,6 +203,7 @@ pub struct SettingsApp {
     user_dict: UserDict,
     user_dict_path: Option<PathBuf>,
     user_dict_error: Option<String>,
+    user_dict_read_only: bool,
     user_dict_search: String,
     new_dict_reading: String,
     new_dict_surface: String,
@@ -202,6 +212,7 @@ pub struct SettingsApp {
     tsv_drawer_open: bool,
     tsv_text: String,
     tsv_file_path: String,
+    tsv_overwrite_path: Option<PathBuf>,
     user_dict_rev: u64,
 
     // Tab 6: History.
@@ -221,17 +232,26 @@ pub struct SettingsApp {
 
 impl SettingsApp {
     pub fn new(cc: &eframe::CreationContext<'_>, explicit_config: Option<PathBuf>) -> Self {
-        let _ = install_japanese_font(&cc.egui_ctx);
-        let (config, resolved, existed, load_error) = try_load_config(explicit_config.as_deref());
+        let font_missing = install_japanese_font(&cc.egui_ctx).is_none();
+        if font_missing {
+            eprintln!("kotoha-settings: warning: no Japanese fallback font found on system");
+        }
+        let (config, resolved, existed, load_error) =
+            try_load_config_file(explicit_config.as_deref());
         let config_path = resolved.unwrap_or_else(|| PathBuf::from("config.json"));
+        let saved_config_fingerprint = file_fingerprint(&config_path);
+        let env_override_keys = KotohaConfig::active_env_override_keys(kotoha_config::env_lookup);
+        let linux_system_dark = detect_system_dark_fallback();
 
         let model_cache_path = resolve_ai_models_cache_path();
         let (model_registry, model_fetched_at) = load_model_alias_state(&model_cache_path);
         let (user_dict, user_dict_path, user_dict_error) =
             load_user_dict_for(&config, &config_path);
+        let user_dict_read_only = user_dict_error.is_some();
 
         let (mut context, loaded_history_path, history_file_exists, history_error) =
             open_context_for_config(&config);
+        let history_fallback = history_error.is_some();
         configure_context_all(
             &mut context,
             &config,
@@ -250,13 +270,20 @@ impl SettingsApp {
             config_path,
             config_existed: existed,
             load_error,
+            saved_config_fingerprint,
+            external_change_detected: false,
+            env_override_keys,
             overwrite_armed: false,
             undo: None,
+            edit_baseline: None,
+            pending_save_at: None,
             confirm_reset: false,
             search: String::new(),
             tab: Tab::Input,
             status: String::new(),
             status_is_error: false,
+            font_missing,
+            linux_system_dark,
             models: discovered_models(),
             dicts: discovered_dicts(),
 
@@ -264,6 +291,7 @@ impl SettingsApp {
             loaded_history_path,
             history_file_exists,
             history_error,
+            history_fallback,
             model_cache_path,
             model_registry,
             model_fetched_at,
@@ -273,6 +301,7 @@ impl SettingsApp {
             user_dict,
             user_dict_path,
             user_dict_error,
+            user_dict_read_only,
             user_dict_search: String::new(),
             new_dict_reading: String::new(),
             new_dict_surface: String::new(),
@@ -281,6 +310,7 @@ impl SettingsApp {
             tsv_drawer_open: false,
             tsv_text: String::new(),
             tsv_file_path: String::new(),
+            tsv_overwrite_path: None,
             user_dict_rev: 0,
             history_search: String::new(),
             history_entries: Vec::new(),
@@ -295,8 +325,7 @@ impl SettingsApp {
         };
         app.refresh_history_list();
         let dark = app.dark_mode(&cc.egui_ctx);
-        let palette = if dark { Palette::DARK } else { Palette::LIGHT };
-        apply_theme(&cc.egui_ctx, palette);
+        apply_theme(&cc.egui_ctx, dark);
         app.applied_dark = Some(dark);
         app
     }
@@ -305,7 +334,11 @@ impl SettingsApp {
         match self.config.ui_theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
-            ThemeMode::System => matches!(ctx.system_theme(), Some(egui::Theme::Dark)),
+            ThemeMode::System => ctx
+                .system_theme()
+                .map(|theme| theme == egui::Theme::Dark)
+                .or(self.linux_system_dark)
+                .unwrap_or(false),
         }
     }
 
@@ -331,29 +364,55 @@ impl SettingsApp {
             self.set_status("読み込みエラーを解消するまで保存できません", true);
             return;
         }
+        let disk_fingerprint = file_fingerprint(&self.config_path);
+        if self.config_existed
+            && !self.overwrite_armed
+            && disk_fingerprint.is_some()
+            && disk_fingerprint != self.saved_config_fingerprint
+        {
+            self.external_change_detected = true;
+            self.pending_save_at = None;
+            self.set_status(
+                "設定ファイルが外部で変更されたため上書きを中断しました",
+                true,
+            );
+            return;
+        }
         self.config.sanitize();
+        let prior = self
+            .edit_baseline
+            .take()
+            .unwrap_or_else(|| self.saved_config.clone());
         match self.config.save_to(&self.config_path) {
             Ok(()) => {
                 self.config_existed = true;
                 self.overwrite_armed = false;
+                self.external_change_detected = false;
+                self.saved_config_fingerprint = file_fingerprint(&self.config_path);
+                self.pending_save_at = None;
                 if self.dirty() {
-                    self.undo = Some(self.saved_config.clone());
+                    self.undo = Some(prior);
                 }
                 self.saved_config = self.config.clone();
                 self.set_status("", false);
             }
             Err(error) => {
+                self.edit_baseline = Some(prior);
                 self.set_status(format!("保存に失敗しました: {error}"), true);
             }
         }
     }
 
     fn reload(&mut self) {
-        match KotohaConfig::try_load_from_path(&self.config_path) {
+        match KotohaConfig::try_load_file_from_path(&self.config_path) {
             Ok(Some(config)) => {
                 self.config = config;
                 self.undo = None;
+                self.edit_baseline = None;
+                self.pending_save_at = None;
                 self.saved_config = self.config.clone();
+                self.saved_config_fingerprint = file_fingerprint(&self.config_path);
+                self.external_change_detected = false;
                 self.sync_path_text();
                 self.config_existed = true;
                 self.load_error = None;
@@ -366,8 +425,12 @@ impl SettingsApp {
             }
             Ok(None) => {
                 self.undo = None;
-                self.config = KotohaConfig::load_from_path(&self.config_path);
+                self.edit_baseline = None;
+                self.pending_save_at = None;
+                self.config = KotohaConfig::default();
                 self.saved_config = self.config.clone();
+                self.saved_config_fingerprint = None;
+                self.external_change_detected = false;
                 self.sync_path_text();
                 self.config_existed = false;
                 self.load_error = None;
@@ -433,10 +496,12 @@ impl SettingsApp {
 
     fn reload_user_dict(&mut self) {
         let (dict, path, error) = load_user_dict_for(&self.config, &self.config_path);
+        let load_failed = error.is_some();
         self.user_dict = dict;
         self.user_dict_path = path.clone();
         self.user_dict_error = error;
-        if let Some(path) = path {
+        self.user_dict_read_only = load_failed;
+        if let Some(path) = path.filter(|_| !load_failed) {
             let _ = self.context.load_user_dict(&path);
         } else {
             self.context.set_user_dict(UserDict::default());
@@ -445,10 +510,17 @@ impl SettingsApp {
         self.sandbox_cache = None;
     }
 
-    fn save_user_dict_and_sync(&mut self, message: impl Into<String>) {
+    fn save_user_dict_and_sync(&mut self, message: impl Into<String>) -> bool {
         if self.user_dict_path.is_none() {
             self.set_status("ユーザー辞書の保存先パスを決定できません", true);
-            return;
+            return false;
+        }
+        if !can_save_user_dict(self.user_dict_path.is_some(), self.user_dict_read_only) {
+            self.set_status(
+                "ユーザー辞書の読み込みエラーを解消するまで保存できません",
+                true,
+            );
+            return false;
         }
         match self.user_dict.save() {
             Ok(()) => {
@@ -459,10 +531,12 @@ impl SettingsApp {
                 self.user_dict_rev = self.user_dict_rev.wrapping_add(1);
                 self.sandbox_cache = None;
                 self.set_status(message, false);
+                true
             }
             Err(error) => {
                 self.user_dict_error = Some(error.to_string());
                 self.set_status(format!("ユーザー辞書の保存に失敗しました: {error}"), true);
+                false
             }
         }
     }
@@ -474,11 +548,16 @@ impl SettingsApp {
             &self.config,
             &self.config_path,
             &self.model_cache_path,
-            self.user_dict_path.as_deref(),
+            if self.user_dict_read_only {
+                None
+            } else {
+                self.user_dict_path.as_deref()
+            },
         );
         self.context = context;
         self.loaded_history_path = loaded_path;
         self.history_file_exists = file_exists;
+        self.history_fallback = error.is_some();
         self.history_error = error;
         self.clear_history_armed = false;
         self.refresh_history_list();
@@ -487,6 +566,12 @@ impl SettingsApp {
     }
 
     fn refresh_history_list(&mut self) {
+        // Keep the open-time error visible instead of overwriting it with empty fallback data.
+        if self.history_fallback {
+            self.history_entries.clear();
+            self.history_total_count = 0;
+            return;
+        }
         if self.loaded_history_path.is_some() && !self.history_file_exists {
             self.history_entries.clear();
             self.history_total_count = 0;
@@ -658,11 +743,15 @@ impl SettingsApp {
                 .clicked()
             {
                 let previous = if self.dirty() {
-                    &self.saved_config
+                    self.edit_baseline
+                        .take()
+                        .unwrap_or_else(|| self.saved_config.clone())
                 } else {
-                    self.undo.as_ref().unwrap()
+                    self.undo.as_ref().unwrap().clone()
                 };
-                self.restore_config(previous.clone());
+                self.pending_save_at = None;
+                self.edit_baseline = None;
+                self.restore_config(previous);
                 self.set_status("", false);
                 if self.dirty() && self.load_error.is_none() {
                     self.save();
@@ -685,14 +774,17 @@ impl SettingsApp {
             {
                 self.save();
             }
-            let (state, color) =
-                if self.load_error.is_some() || self.dirty() || self.overwrite_armed {
-                    ("未保存", palette.warn)
-                } else if self.config_existed {
-                    ("保存済み", palette.ok)
-                } else {
-                    ("既定値を使用中", palette.muted)
-                };
+            let (state, color) = if self.load_error.is_some()
+                || self.external_change_detected
+                || self.dirty()
+                || self.overwrite_armed
+            {
+                ("未保存", palette.warn)
+            } else if self.config_existed {
+                ("保存済み", palette.ok)
+            } else {
+                ("既定値を使用中", palette.muted)
+            };
             ui.label(RichText::new(state).size(12.0).color(color))
                 .on_hover_text(self.config_path.display().to_string());
             if !self.status.is_empty() {
@@ -713,6 +805,51 @@ impl SettingsApp {
     fn central(&mut self, ui: &mut Ui, palette: Palette) {
         ui.heading(self.tab.label());
         hairline(ui, palette);
+        if self.font_missing {
+            warning_banner(
+                ui,
+                palette,
+                "日本語フォントがシステムで見つかりませんでした。文字が正しく表示されない場合があります。",
+            );
+            ui.add_space(6.0);
+        }
+        if !self.env_override_keys.is_empty() {
+            warning_banner(
+                ui,
+                palette,
+                &format!(
+                    "環境変数による一時上書きが有効です（保存値には反映されません）: {}",
+                    self.env_override_keys.join(", ")
+                ),
+            );
+            ui.add_space(6.0);
+        }
+        if self.external_change_detected {
+            Frame::default()
+                .fill(palette.inset)
+                .stroke(Stroke::new(1.0_f32, palette.warn))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(
+                                "設定ファイルが外部で変更されました。再読み込みするか、上書き保存してください。",
+                            )
+                            .color(palette.warn)
+                            .size(12.0),
+                        );
+                        if ui.button("再読み込み").clicked() {
+                            self.reload();
+                        }
+                        if ui.button("このまま上書き保存").clicked() {
+                            self.overwrite_armed = true;
+                            self.save();
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
         if let Some(error) = self.load_error.clone() {
             warning_banner(
                 ui,
@@ -930,20 +1067,28 @@ impl SettingsApp {
             &mut self.model_text,
         );
 
-        ui.collapsing("従来の llama.cpp モデルの設定", |ui| {
-            segmented_row(
-                ui,
-                palette,
-                catalog::PROMPT_FORMAT,
-                &[
-                    ("自動", PromptFormatSetting::Auto),
-                    ("Kotoha-Zenz", PromptFormatSetting::KotohaZenz),
-                    ("Kotoha v1", PromptFormatSetting::KotohaV1),
-                    ("Zenz v3", PromptFormatSetting::ZenzV3),
-                ],
-                &mut self.config.prompt_format,
-            );
-        });
+        let jump_to_prompt = ui
+            .data(|data| {
+                data.get_temp::<(&'static str, f64, bool)>(egui::Id::new("search_destination"))
+            })
+            .is_some_and(|(title, _, scroll)| scroll && title == catalog::PROMPT_FORMAT.title);
+        egui::CollapsingHeader::new("従来の llama.cpp モデルの設定")
+            .id_salt("legacy_llama_cpp")
+            .open(jump_to_prompt.then_some(true))
+            .show(ui, |ui| {
+                segmented_row(
+                    ui,
+                    palette,
+                    catalog::PROMPT_FORMAT,
+                    &[
+                        ("自動", PromptFormatSetting::Auto),
+                        ("Kotoha-Zenz", PromptFormatSetting::KotohaZenz),
+                        ("Kotoha v1", PromptFormatSetting::KotohaV1),
+                        ("Zenz v3", PromptFormatSetting::ZenzV3),
+                    ],
+                    &mut self.config.prompt_format,
+                );
+            });
         number_row(ui, palette, catalog::NGL, &mut self.config.ngl, 0..=99);
         number_row(
             ui,
@@ -1014,12 +1159,17 @@ impl SettingsApp {
                             .size(12.0)
                             .color(palette.ink),
                         );
-                        ui.label(
-                            RichText::new(self.model_cache_path.display().to_string())
-                                .monospace()
-                                .size(10.5)
-                                .color(palette.muted),
-                        );
+                        let cache_path = self.model_cache_path.display().to_string();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&cache_path)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(palette.muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(cache_path);
                     });
                 });
                 if !self.model_refresh_status.is_empty() {
@@ -1136,24 +1286,32 @@ impl SettingsApp {
                     });
                 let valid = !self.new_dict_reading.trim().is_empty()
                     && !self.new_dict_surface.trim().is_empty();
-                submit |= ui.add_enabled(valid, egui::Button::new("追加")).clicked();
+                submit |= ui
+                    .add_enabled(valid && !self.user_dict_read_only, egui::Button::new("追加"))
+                    .clicked();
                 if submit && valid {
-                    let entry = UserDictEntry {
-                        reading: self.new_dict_reading.trim().to_owned(),
-                        surface: self.new_dict_surface.trim().to_owned(),
-                        pos: self.new_dict_pos.clone(),
-                        comment: self.new_dict_comment.trim().to_owned(),
-                    };
-                    self.user_dict.add_or_update(entry);
-                    let count = self.user_dict.entries().len();
-                    self.save_user_dict_and_sync(format!(
-                        "ユーザー辞書に保存しました（全 {count} 件）"
-                    ));
-                    if !self.status_is_error {
-                        self.new_dict_reading.clear();
-                        self.new_dict_surface.clear();
-                        self.new_dict_comment.clear();
-                        ui.memory_mut(|m| m.request_focus(reading_id));
+                    if self.user_dict_read_only {
+                        self.set_status(
+                            "ユーザー辞書の読み込みエラーを解消するまで保存できません",
+                            true,
+                        );
+                    } else {
+                        let entry = UserDictEntry {
+                            reading: self.new_dict_reading.trim().to_owned(),
+                            surface: self.new_dict_surface.trim().to_owned(),
+                            pos: self.new_dict_pos.clone(),
+                            comment: self.new_dict_comment.trim().to_owned(),
+                        };
+                        self.user_dict.add_or_update(entry);
+                        let count = self.user_dict.entries().len();
+                        if self.save_user_dict_and_sync(format!(
+                            "ユーザー辞書に保存しました（全 {count} 件）"
+                        )) {
+                            self.new_dict_reading.clear();
+                            self.new_dict_surface.clear();
+                            self.new_dict_comment.clear();
+                            ui.memory_mut(|m| m.request_focus(reading_id));
+                        }
                     }
                 }
             });
@@ -1186,6 +1344,11 @@ impl SettingsApp {
             4,
             &mut self.dict_text,
         );
+        note(
+            ui,
+            palette,
+            "システム辞書 (.kdict) の変更は IME 再起動後に反映されます。",
+        );
     }
 
     fn dictionary_entries(&mut self, ui: &mut Ui, palette: Palette) {
@@ -1198,7 +1361,14 @@ impl SettingsApp {
             );
             if ui.button("再読み込み").clicked() {
                 self.reload_user_dict();
-                self.set_status("ユーザー辞書を再読み込みしました", false);
+                if let Some(error) = &self.user_dict_error {
+                    self.set_status(
+                        format!("ユーザー辞書の再読み込みに失敗しました: {error}"),
+                        true,
+                    );
+                } else {
+                    self.set_status("ユーザー辞書を再読み込みしました", false);
+                }
             }
             let tsv_label = if self.tsv_drawer_open {
                 "TSV を閉じる"
@@ -1207,7 +1377,8 @@ impl SettingsApp {
             };
             if ui.button(tsv_label).clicked() {
                 self.tsv_drawer_open = !self.tsv_drawer_open;
-                if self.tsv_drawer_open && self.tsv_text.is_empty() {
+                self.tsv_overwrite_path = None;
+                if self.tsv_drawer_open {
                     self.tsv_text = self.user_dict.export_mozc_tsv();
                 }
             }
@@ -1231,13 +1402,18 @@ impl SettingsApp {
                     .color(palette.muted),
             );
             if let Some(path) = &self.user_dict_path {
+                let path_text = path.display().to_string();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(path.display().to_string())
-                            .monospace()
-                            .size(10.5)
-                            .color(palette.muted),
-                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&path_text)
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.muted),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(path_text);
                 });
             }
         });
@@ -1257,17 +1433,21 @@ impl SettingsApp {
                     );
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(
+                        let path_edit = ui.add(
                             TextEdit::singleline(&mut self.tsv_file_path)
                                 .font(TextStyle::Monospace)
                                 .hint_text("任意の TSV ファイルパス（.txt / .tsv）")
-                                .desired_width(340.0),
+                                .desired_width((ui.available_width() - 220.0).max(160.0)),
                         );
+                        if path_edit.changed() {
+                            self.tsv_overwrite_path = None;
+                        }
                         if ui.button("ファイルから読込").clicked() {
                             let path = kotoha_config::expand_tilde(self.tsv_file_path.trim());
                             match std::fs::read_to_string(&path) {
                                 Ok(contents) => {
                                     self.tsv_text = contents;
+                                    self.tsv_overwrite_path = None;
                                     self.set_status(
                                         format!("TSV ファイルを読み込みました: {}", path.display()),
                                         false,
@@ -1282,36 +1462,106 @@ impl SettingsApp {
                             }
                         }
                         if ui.button("ファイルへ書出").clicked() {
-                            let path = kotoha_config::expand_tilde(self.tsv_file_path.trim());
-                            let exported = self.user_dict.export_mozc_tsv();
-                            self.tsv_text = exported.clone();
-                            match std::fs::write(&path, exported) {
-                                Ok(()) => {
-                                    self.set_status(
-                                        format!("TSV ファイルを書き出しました: {}", path.display()),
-                                        false,
-                                    );
-                                }
-                                Err(error) => {
-                                    self.set_status(
-                                        format!("TSV 書出失敗: {error}"),
-                                        true,
-                                    );
+                            let raw_path = self.tsv_file_path.trim();
+                            if raw_path.is_empty() {
+                                self.set_status("書き出し先のファイルパスを入力してください", true);
+                            } else {
+                                let path = kotoha_config::expand_tilde(raw_path);
+                                if path.exists() {
+                                    self.tsv_overwrite_path = Some(path);
+                                } else {
+                                    let exported = self.user_dict.export_mozc_tsv();
+                                    match std::fs::write(&path, &exported) {
+                                        Ok(()) => {
+                                            self.tsv_text = exported;
+                                            self.tsv_overwrite_path = None;
+                                            self.set_status(
+                                                format!(
+                                                    "TSV ファイルを書き出しました: {}",
+                                                    path.display()
+                                                ),
+                                                false,
+                                            );
+                                        }
+                                        Err(error) => {
+                                            self.set_status(
+                                                format!("TSV 書出失敗: {error}"),
+                                                true,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
                     });
+                    if let Some(target) = self.tsv_overwrite_path.clone() {
+                        ui.add_space(4.0);
+                        Frame::default()
+                            .fill(palette.danger_bg)
+                            .stroke(Stroke::new(1.0_f32, palette.danger_border))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "「{}」は既に存在します。上書きしますか？",
+                                            target.display()
+                                        ))
+                                        .size(11.5)
+                                        .color(palette.danger),
+                                    );
+                                    if danger_button(ui, palette, "上書き").clicked() {
+                                        let exported = self.user_dict.export_mozc_tsv();
+                                        match std::fs::write(&target, &exported) {
+                                            Ok(()) => {
+                                                self.tsv_text = exported;
+                                                self.tsv_overwrite_path = None;
+                                                self.set_status(
+                                                    format!(
+                                                        "TSV ファイルを書き出しました: {}",
+                                                        target.display()
+                                                    ),
+                                                    false,
+                                                );
+                                            }
+                                            Err(error) => {
+                                                self.tsv_overwrite_path = None;
+                                                self.set_status(
+                                                    format!("TSV 書出失敗: {error}"),
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if ui.button("キャンセル").clicked() {
+                                        self.tsv_overwrite_path = None;
+                                    }
+                                });
+                            });
+                    }
                     ui.add_space(6.0);
-                    ui.add(
-                        TextEdit::multiline(&mut self.tsv_text)
-                            .font(TextStyle::Monospace)
-                            .desired_rows(5)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("かなで\t奏\t固有名詞\tメモ"),
-                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("tsv_text_scroll")
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                TextEdit::multiline(&mut self.tsv_text)
+                                    .font(TextStyle::Monospace)
+                                    .desired_rows(5)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("かなで\t奏\t固有名詞\tメモ"),
+                            );
+                        });
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("TSV をインポート").clicked() {
+                        if ui
+                            .add_enabled(
+                                !self.user_dict_read_only,
+                                egui::Button::new("TSV をインポート"),
+                            )
+                            .clicked()
+                        {
                             let imported = self.user_dict.import_mozc_tsv(&self.tsv_text);
                             if imported > 0 {
                                 self.save_user_dict_and_sync(format!(
@@ -1375,7 +1625,13 @@ impl SettingsApp {
                                 false,
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("削除").clicked() {
+                                if ui
+                                    .add_enabled(
+                                        !self.user_dict_read_only,
+                                        egui::Button::new("削除"),
+                                    )
+                                    .clicked()
+                                {
                                     remove_target =
                                         Some((entry.reading.clone(), entry.surface.clone()));
                                 }
@@ -1386,7 +1642,8 @@ impl SettingsApp {
                         hairline(ui, palette);
                     }
                 }
-                if let Some((reading, surface)) = remove_target
+                if !self.user_dict_read_only
+                    && let Some((reading, surface)) = remove_target
                     && self.user_dict.remove(&reading, &surface)
                 {
                     self.save_user_dict_and_sync(format!(
@@ -1427,6 +1684,11 @@ impl SettingsApp {
             &mut self.history_text,
             PathStatus::Optional,
         );
+        note(
+            ui,
+            palette,
+            "履歴データベースのパス変更は IME 再起動後に反映されます。",
+        );
         toggle_row(
             ui,
             palette,
@@ -1453,16 +1715,25 @@ impl SettingsApp {
             }
             if ui.button("再読み込み").clicked() {
                 self.reopen_history_context();
-                self.set_status("学習履歴を再読み込みしました", false);
+                if let Some(error) = &self.history_error {
+                    self.set_status(format!("学習履歴の再読み込みに失敗しました: {error}"), true);
+                } else {
+                    self.set_status("学習履歴を再読み込みしました", false);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let count_text = if self.loaded_history_path.is_some() && !self.history_file_exists
-                {
+                let count_text = if self.history_fallback {
+                    "読込エラー".to_owned()
+                } else if self.loaded_history_path.is_some() && !self.history_file_exists {
                     "0 件（未作成）".to_owned()
                 } else {
                     format!("登録数: {} 件", self.history_total_count)
                 };
-                ui.label(RichText::new(count_text).size(11.5).color(palette.muted));
+                ui.label(RichText::new(count_text).size(11.5).color(if self.history_fallback {
+                    palette.warn
+                } else {
+                    palette.muted
+                }));
             });
         });
 
@@ -1471,12 +1742,17 @@ impl SettingsApp {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| ":memory:（メモリ内のみ）".to_owned());
-        ui.label(
-            RichText::new(format!("DB: {db_label}"))
-                .monospace()
-                .size(10.5)
-                .color(palette.muted),
-        );
+        let db_display = format!("DB: {db_label}");
+        ui.add(
+            egui::Label::new(
+                RichText::new(&db_display)
+                    .monospace()
+                    .size(10.5)
+                    .color(palette.muted),
+            )
+            .truncate(),
+        )
+        .on_hover_text(db_display);
         ui.add_space(6.0);
 
         ui.add_space(10.0);
@@ -1525,7 +1801,7 @@ impl SettingsApp {
                 });
         } else {
             ui.horizontal(|ui| {
-                let has_entries = self.history_total_count > 0;
+                let has_entries = !self.history_fallback && self.history_total_count > 0;
                 if ui
                     .add_enabled(
                         has_entries,
@@ -1687,15 +1963,24 @@ impl SettingsApp {
                 .iter()
                 .enumerate()
                 {
-                    ui.horizontal(|ui| {
-                        cell_text(
-                            ui,
-                            (ui.available_width() * 0.38).min(200.0),
-                            reading,
-                            palette.ink,
-                            true,
+                    ui.horizontal_top(|ui| {
+                        let key_width = (ui.available_width() * 0.36).clamp(110.0, 190.0);
+                        ui.add_sized(
+                            Vec2::new(key_width, 20.0),
+                            egui::Label::new(
+                                RichText::new(*reading)
+                                    .size(12.0)
+                                    .monospace()
+                                    .color(palette.ink),
+                            )
+                            .wrap(),
                         );
-                        ui.label(RichText::new(*output).size(12.0).color(palette.muted));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(*output).size(12.0).color(palette.muted),
+                            )
+                            .wrap(),
+                        );
                     });
                     if index < 6 {
                         hairline(ui, palette);
@@ -1722,7 +2007,7 @@ impl SettingsApp {
         note(
             ui,
             palette,
-            "編集中の設定・ユーザー辞書・モデルエイリアス・便利変換を同じ変換エンジンで即時評価します。",
+            "格子変換・ユーザー辞書・履歴・モデルエイリアス・便利変換を即時評価します（GGUF モデル推論は行いません）。",
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1899,8 +2184,7 @@ impl eframe::App for SettingsApp {
 
         let dark = self.dark_mode(ctx);
         if self.applied_dark != Some(dark) {
-            let palette = if dark { Palette::DARK } else { Palette::LIGHT };
-            apply_theme(ctx, palette);
+            apply_theme(ctx, dark);
             self.applied_dark = Some(dark);
         }
 
@@ -1909,12 +2193,16 @@ impl eframe::App for SettingsApp {
         if shortcuts_enabled && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("settings_search")));
         }
-        if shortcuts_enabled && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        let popup_or_drag_active =
+            ctx.memory(|m| m.any_popup_open()) || ctx.dragged_id().is_some();
+        if shortcuts_enabled && !popup_or_drag_active && ctx.input(|i| i.key_pressed(Key::Escape)) {
             if !self.search.is_empty()
                 || ctx.memory(|m| m.has_focus(egui::Id::new("settings_search")))
             {
                 self.search.clear();
                 ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("settings_search")));
+            } else if self.tsv_overwrite_path.is_some() {
+                self.tsv_overwrite_path = None;
             } else {
                 self.tsv_drawer_open = false;
                 self.clear_history_armed = false;
@@ -2001,15 +2289,28 @@ impl eframe::App for SettingsApp {
             }
         }
         self.commit_paths(ctx);
-        if (self.config != before || save_requested)
-            && save_enabled(
-                self.dirty(),
-                self.load_error.as_deref(),
-                self.overwrite_armed,
-            )
-        {
+        let now = ctx.input(|i| i.time);
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        let can_save = save_enabled(
+            self.dirty(),
+            self.load_error.as_deref(),
+            self.overwrite_armed,
+        );
+        if self.config != before {
+            if self.edit_baseline.is_none() {
+                self.edit_baseline = Some(self.saved_config.clone());
+            }
+            self.pending_save_at = Some(now + 0.30);
+        }
+        let debounce_ready = self
+            .pending_save_at
+            .is_some_and(|deadline| now >= deadline && ctx.dragged_id().is_none());
+        if can_save && (save_requested || closing || debounce_ready) {
             self.save();
             ctx.request_repaint();
+        } else if let Some(deadline) = self.pending_save_at {
+            let wait_ms = ((deadline - now).max(0.05) * 1000.0) as u64;
+            ctx.request_repaint_after(Duration::from_millis(wait_ms));
         }
     }
 }
@@ -2087,13 +2388,7 @@ fn result_list(ui: &mut Ui, palette: Palette, contents: impl FnOnce(&mut Ui)) {
         .corner_radius(4)
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            let height = ui.available_height().max(ui.clip_rect().height() * 0.45);
-            egui::ScrollArea::vertical()
-                .id_salt("result_list")
-                .min_scrolled_height(height)
-                .max_height(height)
-                .auto_shrink([false, false])
-                .show(ui, contents);
+            contents(ui);
         });
 }
 
@@ -2200,6 +2495,83 @@ fn save_enabled(dirty: bool, load_error: Option<&str>, overwrite_armed: bool) ->
 mod tests {
     use super::*;
 
+    fn test_app(config_path: PathBuf) -> SettingsApp {
+        let (config, resolved, existed, load_error) = try_load_config_file(Some(&config_path));
+        let config_path = resolved.unwrap_or(config_path);
+        let saved_config_fingerprint = file_fingerprint(&config_path);
+        let model_cache_path = config_path.with_file_name("latest_models.json");
+        let (user_dict, user_dict_path, user_dict_error) =
+            load_user_dict_for(&config, &config_path);
+        let user_dict_read_only = user_dict_error.is_some();
+        let (context, loaded_history_path, history_file_exists, history_error) =
+            open_context_for_config(&config);
+        let history_fallback = history_error.is_some();
+        let mut app = SettingsApp {
+            model_text: path_to_string(config.model_path.as_ref()),
+            dict_text: path_to_string(config.dict_path.as_ref()),
+            user_dict_text: path_to_string(config.user_dict_path.as_ref()),
+            history_text: config.history_db_path.clone().unwrap_or_default(),
+            saved_config: config.clone(),
+            config,
+            config_path,
+            config_existed: existed,
+            load_error,
+            saved_config_fingerprint,
+            external_change_detected: false,
+            env_override_keys: Vec::new(),
+            overwrite_armed: false,
+            undo: None,
+            edit_baseline: None,
+            pending_save_at: None,
+            confirm_reset: false,
+            search: String::new(),
+            tab: Tab::Input,
+            status: String::new(),
+            status_is_error: false,
+            font_missing: false,
+            linux_system_dark: None,
+            models: Vec::new(),
+            dicts: Vec::new(),
+            context,
+            loaded_history_path,
+            history_file_exists,
+            history_error,
+            history_fallback,
+            model_cache_path,
+            model_registry: ModelAliasRegistry::default(),
+            model_fetched_at: 0,
+            model_refresh_rx: None,
+            model_refresh_status: String::new(),
+            model_refresh_error: false,
+            user_dict,
+            user_dict_path,
+            user_dict_error,
+            user_dict_read_only,
+            user_dict_search: String::new(),
+            new_dict_reading: String::new(),
+            new_dict_surface: String::new(),
+            new_dict_pos: "名詞".to_owned(),
+            new_dict_comment: String::new(),
+            tsv_drawer_open: false,
+            tsv_text: String::new(),
+            tsv_file_path: String::new(),
+            tsv_overwrite_path: None,
+            user_dict_rev: 0,
+            history_search: String::new(),
+            history_entries: Vec::new(),
+            history_total_count: 0,
+            clear_history_armed: false,
+            history_rev: 0,
+            sandbox_input: String::new(),
+            sandbox_dict_key: None,
+            sandbox_dict: None,
+            sandbox_cache: None,
+            applied_dark: None,
+        };
+        app.refresh_history_list();
+        app
+    }
+
     #[test]
     fn corrupt_settings_load_disables_save_until_explicit_recovery() {
         let root =
@@ -2208,7 +2580,7 @@ mod tests {
         let path = root.join("config.json");
         std::fs::write(&path, "{ half-written").expect("write corrupt fixture");
 
-        let (_, resolved, existed, load_error) = try_load_config(Some(&path));
+        let (_, resolved, existed, load_error) = try_load_config_file(Some(&path));
         assert_eq!(resolved, Some(path.clone()));
         assert!(existed);
         assert!(load_error.is_some());
@@ -2227,5 +2599,140 @@ mod tests {
             "{ half-written"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_user_dict_blocks_save_and_keeps_error() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-app-corrupt-udict-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let cfg_path = root.join("config.json");
+        let dict_path = root.join("user_dict.json");
+        std::fs::write(&cfg_path, "{}").expect("write config");
+        std::fs::write(&dict_path, "{ broken").expect("write corrupt user dict");
+
+        let mut app = test_app(cfg_path);
+        assert!(app.user_dict_read_only);
+        assert!(app.user_dict_error.is_some());
+        let saved = app.save_user_dict_and_sync("保存しました");
+        assert!(!saved);
+        assert!(app.user_dict_error.is_some());
+        assert!(app.status_is_error);
+        assert_eq!(std::fs::read_to_string(&dict_path).unwrap(), "{ broken");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_history_db_preserves_error_across_refresh() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-app-corrupt-hist-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let cfg_path = root.join("config.json");
+        let db_path = root.join("history.db");
+        std::fs::write(&db_path, b"not a sqlite database").expect("write corrupt db");
+        std::fs::write(
+            &cfg_path,
+            serde_json::json!({"history_db_path": db_path.display().to_string()}).to_string(),
+        )
+        .expect("write config");
+
+        let mut app = test_app(cfg_path);
+        assert!(app.history_fallback);
+        assert!(app.history_error.is_some());
+        app.refresh_history_list();
+        assert!(
+            app.history_error.is_some(),
+            "refreshing the empty fallback DB must not clear the open error"
+        );
+        app.reopen_history_context();
+        assert!(app.history_fallback);
+        assert!(app.history_error.is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn external_config_edit_blocks_overwrite_until_armed() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-app-external-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let cfg_path = root.join("config.json");
+        std::fs::write(&cfg_path, r#"{"max_candidates": 9}"#).expect("write initial");
+
+        let mut app = test_app(cfg_path.clone());
+        // Change file length so (mtime, len) reliably detects the external edit.
+        std::fs::write(&cfg_path, r#"{"max_candidates": 15, "threads": 8}"#)
+            .expect("write external edit");
+
+        app.config.max_candidates = 12;
+        app.save();
+        assert!(app.external_change_detected);
+        assert!(app.status_is_error);
+        let disk = KotohaConfig::try_load_file_from_path(&cfg_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(disk.max_candidates, 15);
+        assert_eq!(disk.threads, 8);
+
+        app.overwrite_armed = true;
+        app.save();
+        assert!(!app.external_change_detected);
+        let disk = KotohaConfig::try_load_file_from_path(&cfg_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(disk.max_candidates, 12);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn undo_baseline_preserves_initial_value_across_rapid_edits() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-app-undo-baseline-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let cfg_path = root.join("config.json");
+        std::fs::write(&cfg_path, r#"{"max_candidates": 9}"#).expect("write initial");
+
+        let mut app = test_app(cfg_path);
+        app.edit_baseline = Some(app.saved_config.clone());
+        app.config.max_candidates = 10;
+        app.config.max_candidates = 14;
+        app.config.max_candidates = 15;
+        app.save();
+
+        let undo = app.undo.expect("undo snapshot captured");
+        assert_eq!(undo.max_candidates, 9);
+        assert_eq!(app.saved_config.max_candidates, 15);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn relative_luminance(c: Color32) -> f32 {
+        fn channel(v: u8) -> f32 {
+            let s = v as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn toggle_off_palette_meets_ui_contrast_minimum() {
+        for palette in [Palette::LIGHT, Palette::DARK] {
+            assert!(
+                contrast_ratio(palette.toggle_off, palette.surface) >= 3.0,
+                "toggle track vs surface contrast too low"
+            );
+            assert!(
+                contrast_ratio(palette.toggle_knob, palette.toggle_off) >= 3.0,
+                "toggle knob vs track contrast too low"
+            );
+        }
     }
 }

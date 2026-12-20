@@ -559,7 +559,9 @@ fn push_romaji_kana_candidates(
     context: Context,
 ) {
     let reading = segment.reading.as_str();
-    if !reading.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+    if !reading.bytes().any(|byte| byte.is_ascii_alphabetic())
+        || crate::romaji::is_based_number_literal(reading)
+    {
         return;
     }
     // An all-lowercase word is also a plausible acronym: `ime` -> `IME`.

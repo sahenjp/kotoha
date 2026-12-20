@@ -126,6 +126,8 @@ pub struct KotohaSession {
     surrounding_left: String,
     is_password: bool,
     script_override: Option<ScriptOverride>,
+    segment_script_overrides: Vec<SegmentScriptOverride>,
+    live_history: Vec<LiveInputOp>,
     neural_presentation: Option<NeuralPresentation>,
     initial_selection_surface: Option<String>,
     initial_selection_segments: Vec<(String, String)>,
@@ -250,6 +252,24 @@ struct ScriptOverride {
     scope: ScriptScope,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SegmentScriptOverride {
+    revision: u64,
+    start: usize,
+    end: usize,
+    kind: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveInputOp {
+    Ascii(char),
+    Backspace,
+    Delete,
+    MoveCursor(isize),
+    Home,
+    End,
+}
+
 impl KotohaEngine {
     fn open(
         path: &Path,
@@ -324,6 +344,8 @@ impl KotohaSession {
             surrounding_left: String::new(),
             is_password: false,
             script_override: None,
+            segment_script_overrides: Vec::new(),
+            live_history: Vec::new(),
             neural_presentation: None,
             initial_selection_surface: None,
             initial_selection_segments: Vec::new(),
@@ -441,6 +463,8 @@ impl KotohaSession {
     fn clear_composition_state(&mut self) {
         self.last_snapshot = None;
         self.script_override = None;
+        self.segment_script_overrides.clear();
+        self.live_history.clear();
         self.neural_presentation = None;
         self.initial_selection_surface = None;
         self.initial_selection_segments.clear();
@@ -455,13 +479,13 @@ impl KotohaSession {
     }
 
     /// Escape from selection returns to the live preedit instead of discarding
-    /// what the user typed. kotoha-core keeps the input runs private, so the
-    /// raw keystrokes are replayed into a fresh session, which re-derives the
-    /// live segments without an active selection.
+    /// what the user typed. Replays recorded edit ops when available so
+    /// mid-composition cursor and pending boundaries survive selection.
     fn revert_selection(&mut self, restore_reading: bool) {
         let options = self.live.options();
-        let raw = std::mem::take(&mut self.live).view().raw_ascii;
-        if raw.is_empty() {
+        let raw = self.live.view().raw_ascii;
+        let has_history = !self.live_history.is_empty();
+        if !has_history && raw.is_empty() {
             self.reset_live();
             return;
         }
@@ -472,16 +496,41 @@ impl KotohaSession {
             self.config.enable_datetime_candidates,
         );
         let mut live = LiveSession::with_options(options);
-        for character in raw.chars() {
-            if character.is_ascii() {
-                live.push_ascii(character, &lexicon);
-            } else {
-                let mut buffer = [0_u8; 4];
-                live.push_kana(character.encode_utf8(&mut buffer), &lexicon);
+        if has_history {
+            for op in &self.live_history {
+                match *op {
+                    LiveInputOp::Ascii(character) => {
+                        live.push_ascii(character, &lexicon);
+                    }
+                    LiveInputOp::Backspace => {
+                        live.backspace(&lexicon);
+                    }
+                    LiveInputOp::Delete => {
+                        live.delete_forward(&lexicon);
+                    }
+                    LiveInputOp::MoveCursor(delta) => {
+                        live.move_cursor(delta, &lexicon);
+                    }
+                    LiveInputOp::Home => {
+                        live.cursor_home(&lexicon);
+                    }
+                    LiveInputOp::End => {
+                        live.cursor_end(&lexicon);
+                    }
+                }
+            }
+        } else {
+            for character in raw.chars() {
+                if character.is_ascii() {
+                    live.push_ascii(character, &lexicon);
+                } else {
+                    let mut buffer = [0_u8; 4];
+                    live.push_kana(character.encode_utf8(&mut buffer), &lexicon);
+                }
             }
         }
         self.live = live;
-        self.script_override = None;
+        self.clear_script_overrides();
         self.neural_presentation = None;
         self.initial_selection_surface = None;
         self.initial_selection_segments.clear();
@@ -500,6 +549,57 @@ impl KotohaSession {
                 });
             }
         }
+    }
+
+    fn has_script_override(&self, revision: u64) -> bool {
+        self.script_override
+            .is_some_and(|script| script.revision == revision)
+            || self
+                .segment_script_overrides
+                .iter()
+                .any(|entry| entry.revision == revision)
+    }
+
+    fn clear_script_overrides(&mut self) {
+        self.script_override = None;
+        self.segment_script_overrides.clear();
+    }
+
+    fn clear_focused_script_override(&mut self, view: &SessionView) {
+        self.script_override = None;
+        if let Some(segment) = view.segments.get(view.focused_segment) {
+            self.segment_script_overrides.retain(|entry| {
+                entry.revision == view.revision
+                    && !(entry.start == segment.start && entry.end == segment.end)
+            });
+        }
+    }
+
+    fn record_live_op(&mut self, prev_mode: SessionMode, op: LiveInputOp) {
+        if prev_mode == SessionMode::Selecting {
+            self.live_history.clear();
+            return;
+        }
+        if self.live.view().mode == SessionMode::Direct {
+            self.live_history.clear();
+        } else {
+            self.live_history.push(op);
+        }
+    }
+
+    fn refresh_snapshot_for_context(&mut self) {
+        let reading = self.live.view().reading;
+        let lattice_special: Vec<DynamicEntry> = self
+            .special_candidates
+            .iter()
+            .filter(|entry| !is_based_number_key(&entry.reading))
+            .cloned()
+            .collect();
+        let mut snapshot = self.snapshot_for(&reading, &lattice_special);
+        if !self.dict.exact_lookup(&reading).is_empty() {
+            Self::remove_strict_substring_history(&mut snapshot, &reading);
+        }
+        self.last_snapshot = Some(Arc::new(snapshot));
     }
 
     fn note_live_input(&mut self) {
@@ -525,9 +625,7 @@ impl KotohaSession {
             || self.composition_style != CompositionStyle::Live
             || self.is_passthrough_focus()
             || !view.pending_romaji.is_empty()
-            || self
-                .script_override
-                .is_some_and(|script| script.revision == view.revision)
+            || self.has_script_override(view.revision)
             || self.active_presentation(view.revision).is_some()
         {
             return;
@@ -818,6 +916,7 @@ impl KotohaSession {
         if let Some(kana) = romaji_kana_form(reading, romaji_options_from_config(&self.config)) {
             push_kana_candidates(&lexicon, &mut candidates, &kana);
         }
+        candidates.retain(|candidate| !is_bogus_based_number_kana(reading, candidate));
         candidates
     }
 
@@ -1026,11 +1125,7 @@ impl KotohaSession {
 
     fn presentation_candidates(&self, presentation: &NeuralPresentation) -> Vec<String> {
         let view = self.live.view();
-        let cap = if view.mode == SessionMode::Selecting && self.config.max_candidates >= 9 {
-            self.config.max_candidates.max(64)
-        } else {
-            self.config.max_candidates
-        };
+        let cap = self.selection_candidate_cap();
         whole_presentation_candidates(presentation, &self.whole_candidates, &view.reading, cap)
     }
 
@@ -1261,7 +1356,8 @@ impl KotohaSession {
             }
         }
         suggestions.truncate(self.config.max_candidates);
-        if suggestions.len() < self.config.max_candidates && self.script_override.is_none() {
+        if suggestions.len() < self.config.max_candidates && !self.has_script_override(view.revision)
+        {
             let display_without_pending = active_display_text(view);
             for prediction in self.context_predictions(&reading, &display_without_pending) {
                 if suggestions
@@ -1322,15 +1418,12 @@ impl KotohaSession {
             suggestions.truncate(self.config.max_candidates);
         }
         self.prioritize_special(view, &mut suggestions, self.config.max_candidates);
+        suggestions.retain(|(surface, _)| !is_bogus_based_number_kana(&reading, surface));
         suggestions
     }
 
     fn selection_candidate_cap(&self) -> usize {
-        if self.config.max_candidates >= 9 {
-            self.config.max_candidates.max(64)
-        } else {
-            self.config.max_candidates
-        }
+        self.config.max_candidates
     }
 
     /// Keep exact options ahead of prefix completions and the bounded n-best
@@ -1384,20 +1477,6 @@ impl KotohaSession {
     }
 
     fn record_commit(&mut self, reading: &str, text: &str, was_corrected: bool) {
-        self.record_commit_with_left_context(reading, text, was_corrected, true);
-    }
-
-    fn record_segment_commit(&mut self, reading: &str, text: &str, was_corrected: bool) {
-        self.record_commit_with_left_context(reading, text, was_corrected, false);
-    }
-
-    fn record_commit_with_left_context(
-        &mut self,
-        reading: &str,
-        text: &str,
-        was_corrected: bool,
-        update_left_context: bool,
-    ) {
         if self.is_sensitive() {
             return;
         }
@@ -1438,10 +1517,37 @@ impl KotohaSession {
         } else {
             self.previous_transition_surface = None;
         }
-        if update_left_context
-            && !kotoha_context::convenience::is_generated_conversion(&reading, surface)
-        {
+        if !kotoha_context::convenience::is_generated_conversion(&reading, surface) {
             self.append_previous_committed_surface(surface);
+        }
+    }
+
+    // Write directly to HistoryDb so segment learning does not teach bogus
+    // transitions from the whole sentence or between adjacent segments.
+    fn record_segment_commit(
+        &mut self,
+        reading: &str,
+        text: &str,
+        left_context: &str,
+        was_corrected: bool,
+    ) {
+        if self.is_sensitive() || !self.config.enable_auto_learning {
+            return;
+        }
+        let Some(context) = self.context.as_mut() else {
+            return;
+        };
+        if !context.history_enabled()
+            || kotoha_context::convenience::is_generated_conversion(reading, text)
+        {
+            return;
+        }
+        let domain = context.app_domain();
+        if let Err(error) = context
+            .history_mut()
+            .record_commit(reading, text, domain, left_context, was_corrected)
+        {
+            warn_once(|| format!("history write failed ({error}); continuing without learning"));
         }
     }
 
@@ -1453,12 +1559,7 @@ impl KotohaSession {
     // appended to the focused segment's candidates during selection.
     fn candidate_view(&mut self) -> (SessionView, Vec<(String, String)>) {
         let mut view = self.live.view();
-        let candidate_cap =
-            if view.mode == SessionMode::Selecting && self.config.max_candidates >= 9 {
-                self.config.max_candidates.max(64)
-            } else {
-                self.config.max_candidates
-            };
+        let candidate_cap = self.selection_candidate_cap();
         let mut trusted = Vec::new();
         let mut predictions = self.build_live_suggestions(&view, &mut trusted);
         let source_cursor = view.cursor_char;
@@ -1490,21 +1591,28 @@ impl KotohaSession {
                 view.candidates = candidates;
             }
         }
+        let romaji_options = romaji_options_from_config(&self.config);
         if let Some(script) = self
             .script_override
             .filter(|script| script.revision == view.revision)
         {
             let rewritten_cursor = view.cursor_char;
-            apply_script_override(&mut view, script);
-            retarget_cursor_after_rewrite(&mut view, cursor_at_end, rewritten_cursor);
+            let cursor_changed = apply_script_override(&mut view, script, romaji_options);
+            if !cursor_changed {
+                retarget_cursor_after_rewrite(&mut view, cursor_at_end, rewritten_cursor);
+            }
+        } else if !self.segment_script_overrides.is_empty() {
+            apply_segment_script_overrides(&mut view, &self.segment_script_overrides);
         }
+        view.candidates
+            .retain(|candidate| !is_bogus_based_number_kana(&view.reading, candidate));
         view.candidates.truncate(candidate_cap);
         // Only offer a continuation of the complete reading. Selecting a live
         // candidate discards pending romaji, so Tab must leave those keys alone.
         view.tab_completion = if view.mode == SessionMode::LiveComposing
             && self.config.enable_tab_completion
             && !self.is_sensitive()
-            && self.script_override.is_none()
+            && !self.has_script_override(view.revision)
             && cursor_at_end
             && view.pending_romaji.is_empty()
             && !view.reading.is_empty()
@@ -1554,7 +1662,7 @@ impl KotohaSession {
             None
         };
         if view.mode == SessionMode::Selecting
-            && self.script_override.is_none()
+            && !self.has_script_override(view.revision)
             && view.candidates.len() < candidate_cap
             && self
                 .active_presentation(view.revision)
@@ -1586,6 +1694,20 @@ impl KotohaSession {
         }
         if view.mode == SessionMode::Selecting && self.active_presentation(view.revision).is_none()
         {
+            if !self.has_script_override(view.revision)
+                && let Some(surface) = view
+                    .segments
+                    .get(view.focused_segment)
+                    .map(|segment| segment.surface.as_str())
+                    .filter(|surface| {
+                        !surface.is_empty()
+                            && surface.is_ascii()
+                            && !view.candidates.iter().any(|candidate| candidate == surface)
+                    })
+            {
+                view.candidates.insert(0, surface.to_owned());
+                view.candidates.truncate(candidate_cap);
+            }
             let target_reading = view
                 .segments
                 .get(view.focused_segment)
@@ -1871,13 +1993,23 @@ impl Lexicon for ContextLexicon<'_> {
                 },
             );
         });
-        for entry in self
-            .snapshot
-            .dynamic_entries
-            .iter()
-            .chain(self.date_entries.iter())
-        {
+        for entry in &self.snapshot.dynamic_entries {
             if !entry.reading.is_empty() && reading.starts_with(entry.reading.as_str()) {
+                f(
+                    entry.reading.len(),
+                    kotoha_core::EntryRef {
+                        surface: &entry.surface,
+                        lid: entry.lid,
+                        rid: entry.rid,
+                        cost: entry.cost,
+                    },
+                );
+            }
+        }
+        // Only offer datetime values for standalone readings so particles do not
+        // get glued onto formatted dates (e.g. きょうは -> 2026/12/20は).
+        for entry in &self.date_entries {
+            if !entry.reading.is_empty() && reading == entry.reading.as_str() {
                 f(
                     entry.reading.len(),
                     kotoha_core::EntryRef {
@@ -2155,6 +2287,25 @@ fn is_based_number_key(key: &str) -> bool {
     key.starts_with("0x") || key.starts_with("0X") || key.starts_with("0b") || key.starts_with("0B")
 }
 
+fn is_valid_based_number(key: &str) -> bool {
+    if let Some(rest) = key.strip_prefix("0x").or_else(|| key.strip_prefix("0X")) {
+        !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    } else if let Some(rest) = key.strip_prefix("0b").or_else(|| key.strip_prefix("0B")) {
+        !rest.is_empty() && rest.bytes().all(|byte| byte == b'0' || byte == b'1')
+    } else {
+        false
+    }
+}
+
+fn is_bogus_based_number_kana(reading: &str, candidate: &str) -> bool {
+    is_valid_based_number(reading)
+        && candidate != reading
+        && is_based_number_key(candidate)
+        && candidate
+            .chars()
+            .any(|ch| ('\u{3041}'..='\u{30ff}').contains(&ch))
+}
+
 fn push_unique(candidates: &mut Vec<String>, candidate: String) {
     if !candidate.is_empty() && !candidates.iter().any(|existing| existing == &candidate) {
         candidates.push(candidate);
@@ -2164,7 +2315,7 @@ fn push_unique(candidates: &mut Vec<String>, candidate: String) {
 /// The kana reading of an ASCII composition, ignoring English-span detection,
 /// so `ime` still converts to いめ. `None` when nothing would change.
 fn romaji_kana_form(reading: &str, options: RomajiOptions) -> Option<String> {
-    if !reading.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+    if !reading.bytes().any(|byte| byte.is_ascii_alphabetic()) || is_valid_based_number(reading) {
         return None;
     }
     let kana = romaji_to_hiragana_with_options(
@@ -2323,22 +2474,144 @@ fn script_surface(kind: u8, segment: &kotoha_core::Segment) -> String {
     }
 }
 
-fn apply_script_override(view: &mut SessionView, script: ScriptOverride) {
-    if view.mode == SessionMode::Direct || view.reading.is_empty() {
-        return;
+fn script_text(kind: u8, text: &str) -> String {
+    match kind {
+        0 => kata_to_hira(text),
+        1 => hira_to_kata(text),
+        2 => to_halfwidth(&hira_to_kata(text)),
+        3 => to_fullwidth(text),
+        4 => to_halfwidth(text),
+        _ => text.to_owned(),
     }
+}
+
+fn pending_segment_position(view: &SessionView) -> Option<(usize, usize)> {
+    let pending_chars = view.pending_romaji.chars().count();
+    if pending_chars == 0 {
+        return None;
+    }
+    let before_pending = view.cursor_char.saturating_sub(pending_chars);
+    let mut consumed = 0;
+    for (index, segment) in view.segments.iter().enumerate() {
+        let len = segment.surface.chars().count();
+        if before_pending < consumed + len {
+            return Some((index, before_pending - consumed));
+        }
+        consumed += len;
+    }
+    Some((view.segments.len(), 0))
+}
+
+fn apply_script_override(
+    view: &mut SessionView,
+    script: ScriptOverride,
+    romaji_options: RomajiOptions,
+) -> bool {
+    if view.mode == SessionMode::Direct || (view.reading.is_empty() && view.raw_ascii.is_empty()) {
+        return false;
+    }
+    if matches!(script.kind, 3 | 4)
+        && (script.scope == ScriptScope::Whole || view.segments.len() == 1)
+        && !view.raw_ascii.is_empty()
+    {
+        let converted = script_text(script.kind, &view.raw_ascii);
+        view.segments = vec![kotoha_core::Segment {
+            start: 0,
+            end: view.reading.len(),
+            reading: view.reading.clone(),
+            surface: converted.clone(),
+        }];
+        view.focused_segment = 0;
+        view.pending_romaji.clear();
+        view.display_text = converted;
+        view.cursor_char = view.display_text.chars().count();
+        return true;
+    }
+    let pending_pos = pending_segment_position(view);
     for (index, segment) in view.segments.iter_mut().enumerate() {
         if script.scope == ScriptScope::Whole || index == view.focused_segment {
             segment.surface = script_surface(script.kind, segment);
         }
     }
-    let mut display: String = view
-        .segments
-        .iter()
-        .map(|segment| segment.surface.as_str())
-        .collect();
-    display.push_str(&view.pending_romaji);
+    let pending_raw = view.pending_romaji.clone();
+    let (pending_display, flushed) = if !pending_raw.is_empty() && script.kind <= 2 {
+        let kana = romaji_to_hiragana_with_options(&pending_raw, romaji_options);
+        if !kana.is_empty() && kana != pending_raw {
+            (script_text(script.kind, &kana), true)
+        } else {
+            (pending_raw.clone(), false)
+        }
+    } else {
+        (pending_raw.clone(), false)
+    };
+    let mut display = String::new();
+    let mut cursor_char = None;
+    for (index, segment) in view.segments.iter().enumerate() {
+        if let Some((seg_idx, within)) = pending_pos
+            && seg_idx == index
+        {
+            let byte_offset = segment
+                .surface
+                .char_indices()
+                .nth(within)
+                .map_or(segment.surface.len(), |(i, _)| i);
+            display.push_str(&segment.surface[..byte_offset]);
+            display.push_str(&pending_display);
+            cursor_char = Some(display.chars().count());
+            display.push_str(&segment.surface[byte_offset..]);
+        } else {
+            display.push_str(&segment.surface);
+        }
+    }
+    if let Some((seg_idx, _)) = pending_pos
+        && seg_idx >= view.segments.len()
+    {
+        display.push_str(&pending_display);
+        cursor_char = Some(display.chars().count());
+    }
+    if flushed {
+        view.pending_romaji.clear();
+    }
     view.display_text = display;
+    if let Some(cursor) = cursor_char {
+        view.cursor_char = cursor;
+        return true;
+    }
+    false
+}
+
+fn apply_segment_script_overrides(view: &mut SessionView, overrides: &[SegmentScriptOverride]) {
+    let mut applied = false;
+    for entry in overrides {
+        if entry.revision != view.revision {
+            continue;
+        }
+        if matches!(entry.kind, 3 | 4) && view.segments.len() == 1 && !view.raw_ascii.is_empty() {
+            let converted = script_text(entry.kind, &view.raw_ascii);
+            view.segments[0].surface = converted.clone();
+            view.pending_romaji.clear();
+            view.display_text = converted;
+            view.cursor_char = view.display_text.chars().count();
+            return;
+        }
+        if let Some(segment) = view
+            .segments
+            .iter_mut()
+            .find(|segment| segment.start == entry.start && segment.end == entry.end)
+        {
+            segment.surface = script_surface(entry.kind, segment);
+            applied = true;
+        }
+    }
+    if applied {
+        let mut display: String = view
+            .segments
+            .iter()
+            .map(|segment| segment.surface.as_str())
+            .collect();
+        display.push_str(&view.pending_romaji);
+        view.display_text = display;
+    }
 }
 
 /// Presents a differing whole-composition neural surface as one segment while
@@ -2636,6 +2909,7 @@ pub unsafe extern "C" fn kotoha_session_set_context(
         let program = c_string_lossy(app_program);
         let left = c_string_lossy(surrounding_left);
         let focus_changed = session.app_program != program;
+        let surrounding_changed = session.surrounding_left != left;
         let context_mismatch = !left.is_empty()
             && session
                 .previous_committed_surface
@@ -2670,6 +2944,16 @@ pub unsafe extern "C" fn kotoha_session_set_context(
         if session.is_sensitive() {
             session.clear_commit_context();
         }
+        if surrounding_changed {
+            session.pending_request = None;
+            session.cached_neural = None;
+            if session.last_snapshot.is_some()
+                && !session.is_passthrough_focus()
+                && session.live.view().mode != SessionMode::Direct
+            {
+                session.refresh_snapshot_for_context();
+            }
+        }
     });
 }
 
@@ -2686,7 +2970,34 @@ pub unsafe extern "C" fn kotoha_session_key_ascii(
             return passthrough_response(unsafe { &mut *session });
         }
         session_view_response(session, |session| {
-            session.script_override = None;
+            let punct = match ch {
+                b',' => Some("、"),
+                b'.' => Some("。"),
+                _ => None,
+            };
+            let prev_live = session.live.view();
+            if punct.is_some() {
+                session.maybe_apply_delayed_live_conversion();
+            }
+            let prev_script = session
+                .script_override
+                .filter(|script| script.revision == prev_live.revision);
+            let prev_has_seg_scripts = session
+                .segment_script_overrides
+                .iter()
+                .any(|entry| entry.revision == prev_live.revision);
+            let prev_presentation = session.active_presentation(prev_live.revision).cloned();
+            let preserve_candidate = punct.is_some()
+                && prev_live.mode != SessionMode::Direct
+                && prev_live.pending_romaji.is_empty()
+                && !prev_live.reading.is_empty()
+                && (prev_script.is_some() || prev_has_seg_scripts || prev_presentation.is_some());
+            let prev_display = if preserve_candidate {
+                Some(session.decorated_view().display_text)
+            } else {
+                None
+            };
+            session.clear_script_overrides();
             session.clear_selection_tracking();
             if ch.is_ascii_graphic() || ch == b' ' {
                 let character = char::from(ch);
@@ -2694,6 +3005,32 @@ pub unsafe extern "C" fn kotoha_session_key_ascii(
                 session.apply_edit(&reading, |live, lexicon| {
                     live.push_ascii(character, lexicon);
                 });
+                session.record_live_op(prev_live.mode, LiveInputOp::Ascii(character));
+                if let (Some(punct), Some(prev_display)) = (punct, prev_display) {
+                    let after = session.live.view();
+                    if after.mode != SessionMode::Direct
+                        && after.reading.strip_prefix(&prev_live.reading) == Some(punct)
+                    {
+                        if let Some(script) = prev_script
+                            && script.kind <= 2
+                        {
+                            session.script_override = Some(ScriptOverride {
+                                revision: after.revision,
+                                kind: script.kind,
+                                scope: ScriptScope::Whole,
+                            });
+                        } else {
+                            let surface = format!("{prev_display}{punct}");
+                            session.neural_presentation = Some(NeuralPresentation {
+                                revision: after.revision,
+                                neural_surface: surface.clone(),
+                                surface,
+                                selected: 0,
+                                live_suggestions: None,
+                            });
+                        }
+                    }
+                }
                 session.note_live_input();
             }
         })
@@ -2704,12 +3041,14 @@ pub unsafe extern "C" fn kotoha_session_key_ascii(
 pub unsafe extern "C" fn kotoha_session_backspace(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            session.script_override = None;
+            let prev_mode = session.live.view().mode;
+            session.clear_script_overrides();
             session.clear_selection_tracking();
             let reading = session.predicted_reading("");
             session.apply_edit(&reading, |live, lexicon| {
                 live.backspace(lexicon);
             });
+            session.record_live_op(prev_mode, LiveInputOp::Backspace);
             session.note_live_input();
         })
     })
@@ -2717,14 +3056,17 @@ pub unsafe extern "C" fn kotoha_session_backspace(session: *mut KotohaSession) -
 
 fn apply_cursor_edit(
     session: &mut KotohaSession,
+    op: LiveInputOp,
     operation: impl FnOnce(&mut LiveSession, &dyn Lexicon),
 ) {
-    session.script_override = None;
+    let prev_mode = session.live.view().mode;
+    session.clear_script_overrides();
     session.neural_presentation = None;
     session.pending_request = None;
     session.clear_selection_tracking();
     let reading = session.predicted_reading("");
     session.apply_edit(&reading, operation);
+    session.record_live_op(prev_mode, op);
 }
 
 #[unsafe(no_mangle)]
@@ -2734,9 +3076,13 @@ pub unsafe extern "C" fn kotoha_session_move_cursor(
 ) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            apply_cursor_edit(session, |live, lexicon| {
-                live.move_cursor(delta_chars as isize, lexicon);
-            });
+            apply_cursor_edit(
+                session,
+                LiveInputOp::MoveCursor(delta_chars as isize),
+                |live, lexicon| {
+                    live.move_cursor(delta_chars as isize, lexicon);
+                },
+            );
         })
     })
 }
@@ -2745,7 +3091,7 @@ pub unsafe extern "C" fn kotoha_session_move_cursor(
 pub unsafe extern "C" fn kotoha_session_cursor_home(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            apply_cursor_edit(session, |live, lexicon| {
+            apply_cursor_edit(session, LiveInputOp::Home, |live, lexicon| {
                 live.cursor_home(lexicon);
             });
         })
@@ -2756,7 +3102,7 @@ pub unsafe extern "C" fn kotoha_session_cursor_home(session: *mut KotohaSession)
 pub unsafe extern "C" fn kotoha_session_cursor_end(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            apply_cursor_edit(session, |live, lexicon| {
+            apply_cursor_edit(session, LiveInputOp::End, |live, lexicon| {
                 live.cursor_end(lexicon);
             });
         })
@@ -2767,7 +3113,7 @@ pub unsafe extern "C" fn kotoha_session_cursor_end(session: *mut KotohaSession) 
 pub unsafe extern "C" fn kotoha_session_delete(session: *mut KotohaSession) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            apply_cursor_edit(session, |live, lexicon| {
+            apply_cursor_edit(session, LiveInputOp::Delete, |live, lexicon| {
                 live.delete_forward(lexicon);
             });
             session.note_live_input();
@@ -2833,7 +3179,7 @@ fn select_visible_candidate(
         return false;
     }
     session.pending_request = None;
-    session.script_override = None;
+    session.clear_focused_script_override(view);
     session.selected_context_prediction = None;
     if view.mode == SessionMode::LiveComposing {
         let uses_pending = predictions
@@ -2864,19 +3210,28 @@ fn select_visible_candidate(
         }
     } else {
         let core_view = session.live.view();
+        let chosen = &view.candidates[index];
         // The capped popup may replace its last alternative with kana.
         // Resolve the visible surface before moving through the uncapped list.
-        let Some(target) = core_view
+        if let Some(target) = core_view
             .candidates
             .iter()
-            .position(|surface| surface == &view.candidates[index])
-        else {
+            .position(|surface| surface == chosen)
+        {
+            let current = candidate_index(&core_view).unwrap_or(0);
+            let steps =
+                (target + core_view.candidates.len() - current) % core_view.candidates.len();
+            for _ in 0..steps {
+                session.live.next_candidate();
+            }
+        } else if core_view
+            .segments
+            .get(core_view.focused_segment)
+            .is_some_and(|segment| &segment.surface == chosen)
+        {
+            // Keep an injected ASCII literal surface selectable when core omitted it.
+        } else {
             return false;
-        };
-        let current = candidate_index(&core_view).unwrap_or(0);
-        let steps = (target + core_view.candidates.len() - current) % core_view.candidates.len();
-        for _ in 0..steps {
-            session.live.next_candidate();
         }
     }
     session.selection_manual_choice = true;
@@ -2884,12 +3239,13 @@ fn select_visible_candidate(
 }
 
 fn convert_session(session: &mut KotohaSession, neural: bool) {
-    session.script_override = None;
     let live = session.live.view();
     if live.mode == SessionMode::Selecting {
+        session.clear_focused_script_override(&live);
         advance_candidate(session, true);
         return;
     }
+    session.clear_script_overrides();
     // A live preview replaced the draft surface while composing. Conversion must
     // start from the lattice again, otherwise the preedit would keep showing the
     // preview while candidate 0 comes from the lattice.
@@ -2971,19 +3327,25 @@ pub unsafe extern "C" fn kotoha_session_escape(session: *mut KotohaSession) -> *
                 session.cached_neural = None;
                 session.revert_selection(true);
             } else if live.mode == SessionMode::LiveComposing
-                && session.active_presentation(live.revision).is_some()
+                && (session.active_presentation(live.revision).is_some()
+                    || session
+                        .script_override
+                        .is_some_and(|script| script.revision == live.revision && script.kind != 0))
             {
-                // A live conversion is only a preview until Space. Escape reveals
-                // the typed reading rather than deleting the composition.
+                // Revert previews and script overrides to hiragana before
+                // discarding the composition on a second Escape.
                 session.neural_presentation = None;
                 session.live_input_started = None;
                 session.pending_request = None;
+                session.segment_script_overrides.clear();
                 if !live.reading.is_empty() {
                     session.script_override = Some(ScriptOverride {
                         revision: live.revision,
                         kind: 0,
                         scope: ScriptScope::Whole,
                     });
+                } else {
+                    session.script_override = None;
                 }
             } else {
                 session.reset_live();
@@ -3014,10 +3376,15 @@ pub unsafe extern "C" fn kotoha_session_select_candidate(
     index: usize,
 ) -> *mut c_char {
     guard_ptr(|| {
-        session_view_response(session, |session| {
-            let (view, predictions) = session.candidate_view();
-            select_visible_candidate(session, &view, predictions, index);
-        })
+        let Some(session) = (unsafe { session.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        session.maybe_reload_config();
+        let (view, predictions) = session.candidate_view();
+        if !select_visible_candidate(session, &view, predictions, index) {
+            return ptr::null_mut();
+        }
+        string_or_null(view_json(session, false))
     })
 }
 
@@ -3026,11 +3393,8 @@ pub unsafe extern "C" fn kotoha_session_next_segment(session: *mut KotohaSession
     guard_ptr(|| {
         session_view_response(session, |session| {
             let live_view = session.live.view();
-            let has_multi_segment = live_view.segments.len() > 1;
             let can_advance = live_view.mode == SessionMode::Selecting
-                && (live_view.focused_segment + 1 < live_view.segments.len()
-                    || (has_multi_segment
-                        && session.active_presentation(live_view.revision).is_some()));
+                && live_view.focused_segment + 1 < live_view.segments.len();
             if !can_advance {
                 return;
             }
@@ -3047,11 +3411,8 @@ pub unsafe extern "C" fn kotoha_session_prev_segment(session: *mut KotohaSession
     guard_ptr(|| {
         session_view_response(session, |session| {
             let live_view = session.live.view();
-            let has_multi_segment = live_view.segments.len() > 1;
-            let can_retreat = live_view.mode == SessionMode::Selecting
-                && (live_view.focused_segment > 0
-                    || (has_multi_segment
-                        && session.active_presentation(live_view.revision).is_some()));
+            let can_retreat =
+                live_view.mode == SessionMode::Selecting && live_view.focused_segment > 0;
             if !can_retreat {
                 return;
             }
@@ -3070,14 +3431,39 @@ pub unsafe extern "C" fn kotoha_session_resize_segment(
 ) -> *mut c_char {
     guard_ptr(|| {
         session_view_response(session, |session| {
-            session.script_override = None;
-            let was_selecting = session.live.view().mode == SessionMode::Selecting;
+            let before = session.live.view();
+            let was_selecting = before.mode == SessionMode::Selecting;
+            let saved_script_override = session.script_override;
+            let saved_segment_scripts = session.segment_script_overrides.clone();
+            let saved_presentation = session.neural_presentation.clone();
+            let saved_initial_surface = session.initial_selection_surface.clone();
+            let saved_initial_segments = session.initial_selection_segments.clone();
+            let saved_manual_choice = session.selection_manual_choice;
+            let saved_prediction_reading = session.selected_prediction_reading.clone();
+            let saved_context_prediction = session.selected_context_prediction.clone();
+            let saved_pending_request = session.pending_request;
+
+            session.clear_script_overrides();
             session.clear_selection_tracking();
             let reading = session.predicted_reading("");
             session.apply_edit(&reading, |live, lexicon| {
                 live.resize_segment(delta_chars as isize, lexicon);
             });
-            if !was_selecting {
+            let after = session.live.view();
+            if after.revision == before.revision
+                && after.mode == before.mode
+                && after.segments == before.segments
+            {
+                session.script_override = saved_script_override;
+                session.segment_script_overrides = saved_segment_scripts;
+                session.neural_presentation = saved_presentation;
+                session.initial_selection_surface = saved_initial_surface;
+                session.initial_selection_segments = saved_initial_segments;
+                session.selection_manual_choice = saved_manual_choice;
+                session.selected_prediction_reading = saved_prediction_reading;
+                session.selected_context_prediction = saved_context_prediction;
+                session.pending_request = saved_pending_request;
+            } else if !was_selecting {
                 session.capture_selection_baseline();
             }
         })
@@ -3096,7 +3482,33 @@ pub unsafe extern "C" fn kotoha_session_convert_script(
         session_view_response(session, |session| {
             session.pending_request = None;
             let view = session.live.view();
-            if view.mode != SessionMode::Direct && !view.reading.is_empty() {
+            if view.mode == SessionMode::Direct
+                || (view.reading.is_empty() && view.raw_ascii.is_empty())
+            {
+                return;
+            }
+            if view.mode == SessionMode::Selecting
+                && session.active_presentation(view.revision).is_none()
+                && let Some(segment) = view.segments.get(view.focused_segment)
+            {
+                session.script_override = None;
+                session
+                    .segment_script_overrides
+                    .retain(|entry| entry.revision == view.revision);
+                if let Some(existing) = session.segment_script_overrides.iter_mut().find(|entry| {
+                    entry.start == segment.start && entry.end == segment.end
+                }) {
+                    existing.kind = script_kind;
+                } else {
+                    session.segment_script_overrides.push(SegmentScriptOverride {
+                        revision: view.revision,
+                        start: segment.start,
+                        end: segment.end,
+                        kind: script_kind,
+                    });
+                }
+            } else {
+                session.segment_script_overrides.clear();
                 session.script_override = Some(ScriptOverride {
                     revision: view.revision,
                     kind: script_kind,
@@ -3132,10 +3544,16 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
             romaji_options_from_config(&session.config),
         );
         let text = replace_pending(&view, &pending);
-        let scripted = session
-            .script_override
-            .is_some_and(|script| script.revision == view.revision);
+        let scripted = session.has_script_override(view.revision);
         let had_neural_presentation = session.neural_presentation.is_some();
+        let segment_left_context = if session.surrounding_left.is_empty() {
+            session
+                .previous_committed_surface
+                .clone()
+                .unwrap_or_default()
+        } else {
+            session.surrounding_left.clone()
+        };
         let core_commit = session.live.commit();
         let initial_selection_surface = session.initial_selection_surface.take();
         let initial_selection_segments = std::mem::take(&mut session.initial_selection_segments);
@@ -3180,6 +3598,7 @@ pub unsafe extern "C" fn kotoha_session_commit(session: *mut KotohaSession) -> *
                         session.record_segment_commit(
                             &segment.reading,
                             &segment.surface,
+                            &segment_left_context,
                             segment_corrected,
                         );
                     }
@@ -3263,9 +3682,7 @@ pub unsafe extern "C" fn kotoha_session_prepare_neural(session: *mut KotohaSessi
                 return ptr::null_mut();
             }
         }
-        if session
-            .script_override
-            .is_some_and(|script| script.revision == view.revision)
+        if session.has_script_override(view.revision)
             || session.cached_neural_surface(&view.reading).is_some()
         {
             return ptr::null_mut();
@@ -6736,8 +7153,8 @@ mod tests {
         let session = session_for(engine);
         unsafe { type_text(session, "kyou") };
         unsafe { take_json(kotoha_session_convert_script(session, 1)) };
-        let clicked = unsafe { take_json(kotoha_session_select_candidate(session, 999)) };
-        assert_eq!(clicked["display_text"], "キョウ");
+        let clicked = unsafe { kotoha_session_select_candidate(session, 999) };
+        assert!(clicked.is_null(), "invalid index must return NULL");
         let commit = unsafe { take_json(kotoha_session_commit(session)) };
         assert_eq!(commit["text"], "キョウ");
         unsafe { kotoha_session_free(session) };
@@ -6746,7 +7163,8 @@ mod tests {
         unsafe { type_text(session, "kyouha") };
         let request = parse_neural_request(unsafe { kotoha_session_prepare_neural(session) });
         let id = request["revision"].as_u64().unwrap();
-        unsafe { take_json(kotoha_session_select_candidate(session, 999)) };
+        let clicked = unsafe { kotoha_session_select_candidate(session, 999) };
+        assert!(clicked.is_null(), "invalid index must return NULL");
         let surface = CString::new("今日は雨").unwrap();
         let applied = unsafe { kotoha_session_apply_neural(session, id, surface.as_ptr()) };
         assert!(
@@ -7745,6 +8163,473 @@ mod tests {
         assert!(result.matches.iter().all(|m| m.affinity == 0), "{result:?}");
         drop(history);
         let _ = fs::remove_file(history_path);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn escape_after_mid_composition_edit_preserves_kanna() {
+        let mut entries = fixture_entries();
+        entries.push(InputEntry::new("か", "か", 1, 1, 0));
+        entries.push(InputEntry::new("な", "な", 1, 1, 0));
+        entries.push(InputEntry::new("かん", "感", 1, 1, 0));
+        entries.push(InputEntry::new("かんな", "鉋", 1, 1, 0));
+        entries.push(InputEntry::new("あ", "あ", 1, 1, 0));
+        let path = fixture_with_entries(entries);
+        let engine = engine_for_style(&path, None, CompositionStyle::Mozc);
+        let session = session_for(engine);
+
+        unsafe {
+            type_text(session, "kana");
+            take_json(kotoha_session_move_cursor(session, -1));
+            type_text(session, "n");
+            take_json(kotoha_session_convert_fast(session));
+            let escaped = take_json(kotoha_session_escape(session));
+            assert_eq!(escaped["mode"], "LiveComposing", "{escaped}");
+            assert_eq!(escaped["display_text"], "かんな", "{escaped}");
+            let committed = take_json(kotoha_session_commit(session));
+            assert_eq!(committed["text"], "かんな", "{committed}");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn f6_and_f7_after_mid_composition_pending_n_flush_at_caret() {
+        let mut entries = fixture_entries();
+        entries.push(InputEntry::new("か", "か", 1, 1, 0));
+        entries.push(InputEntry::new("な", "な", 1, 1, 0));
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+
+        for (kind, expected) in [(0, "かんな"), (1, "カンナ"), (2, "ｶﾝﾅ")] {
+            let session = session_for(engine);
+            unsafe {
+                type_text(session, "kana");
+                take_json(kotoha_session_move_cursor(session, -1));
+                type_text(session, "n");
+                let scripted = take_json(kotoha_session_convert_script(session, kind));
+                assert_eq!(scripted["display_text"], expected, "kind={kind}: {scripted}");
+                assert_eq!(scripted["pending_romaji"], "", "kind={kind}: {scripted}");
+                let committed = take_json(kotoha_session_commit(session));
+                assert_eq!(committed["text"], expected, "kind={kind}: {committed}");
+                assert_eq!(committed["reading"], "かんな", "kind={kind}: {committed}");
+                kotoha_session_free(session);
+            }
+        }
+
+        let session = session_for(engine);
+        unsafe {
+            type_text(session, "kana");
+            take_json(kotoha_session_move_cursor(session, -1));
+            type_text(session, "k");
+            let scripted = take_json(kotoha_session_convert_script(session, 1));
+            assert_eq!(scripted["display_text"], "カkナ", "{scripted}");
+            assert_eq!(scripted["cursor_char"], 2, "{scripted}");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn segment_navigation_preserves_explicit_f7_script_override() {
+        let entries = vec![
+            InputEntry::new("きょうは", "今日は", 1, 1, 0),
+            InputEntry::new("てんきです", "天気です", 1, 1, 0),
+            InputEntry::new("てんきです", "転機です", 1, 1, 100),
+        ];
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        unsafe {
+            type_text(session, "kyouhatenkidesu");
+            let converted = take_json(kotoha_session_convert_fast(session));
+            assert!(
+                converted["segments"].as_array().unwrap().len() >= 2,
+                "{converted}"
+            );
+            let scripted = take_json(kotoha_session_convert_script(session, 1));
+            assert_eq!(scripted["display_text"], "キョウハ天気です", "{scripted}");
+            let moved = take_json(kotoha_session_next_segment(session));
+            assert_eq!(moved["focused_segment"], 1, "{moved}");
+            assert_eq!(moved["display_text"], "キョウハ天気です", "{moved}");
+            let committed = take_json(kotoha_session_commit(session));
+            assert_eq!(committed["text"], "キョウハ天気です", "{committed}");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn noop_resize_preserves_live_candidate_presentation_metadata() {
+        let entries = vec![
+            InputEntry::new("にほんご", "日本後", 1, 1, 0),
+            InputEntry::new("にほんご", "日本語", 1, 1, 100),
+        ];
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        unsafe {
+            let mut config = (*session).config.clone();
+            config.auto_commit_on_candidate_pick = false;
+            (*session).apply_runtime_config(config);
+            let live = type_text(session, "nihongo");
+            let wrong_idx = candidate_position(&live, "日本後").expect("日本後 candidate");
+            let picked = take_json(kotoha_session_select_candidate(session, wrong_idx));
+            assert_eq!(picked["display_text"], "日本後", "{picked}");
+            let right_idx = candidate_position(&picked, "日本語").expect("日本語 candidate");
+            let resized = take_json(kotoha_session_resize_segment(session, 1));
+            assert_eq!(resized["display_text"], "日本後", "{resized}");
+            assert_eq!(
+                candidate_position(&resized, "日本語"),
+                Some(right_idx),
+                "{resized}"
+            );
+            let reselected = take_json(kotoha_session_select_candidate(session, right_idx));
+            assert_eq!(reselected["display_text"], "日本語", "{reselected}");
+            let committed = take_json(kotoha_session_commit(session));
+            assert_eq!(committed["text"], "日本語", "{committed}");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn f9_and_f10_convert_japanese_readings_from_raw_ascii() {
+        let mut entries = fixture_entries();
+        entries.push(InputEntry::new("かな", "仮名", 1, 1, 0));
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+
+        for (kind, expected) in [(3, "ｋａｎａ"), (4, "kana")] {
+            let session = session_for(engine);
+            unsafe {
+                type_text(session, "kana");
+                let view = take_json(kotoha_session_convert_script(session, kind));
+                assert_eq!(view["display_text"], expected, "live kind={kind}: {view}");
+                let committed = take_json(kotoha_session_commit(session));
+                assert_eq!(committed["text"], expected, "live kind={kind}: {committed}");
+
+                type_text(session, "kana");
+                take_json(kotoha_session_convert_fast(session));
+                let sel_view = take_json(kotoha_session_convert_script(session, kind));
+                assert_eq!(
+                    sel_view["display_text"], expected,
+                    "selecting kind={kind}: {sel_view}"
+                );
+                let sel_committed = take_json(kotoha_session_commit(session));
+                assert_eq!(
+                    sel_committed["text"], expected,
+                    "selecting kind={kind}: {sel_committed}"
+                );
+                kotoha_session_free(session);
+            }
+        }
+        unsafe { kotoha_engine_free(engine) };
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn escape_after_f7_in_live_composing_reverts_to_hiragana_first() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        unsafe {
+            type_text(session, "kyou");
+            let f7 = take_json(kotoha_session_convert_script(session, 1));
+            assert_eq!(f7["display_text"], "キョウ", "{f7}");
+            let first = take_json(kotoha_session_escape(session));
+            assert_eq!(first["mode"], "LiveComposing", "{first}");
+            assert_eq!(first["display_text"], "きょう", "{first}");
+            let second = take_json(kotoha_session_escape(session));
+            assert_eq!(second["mode"], "Direct", "{second}");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn punctuation_preserves_script_override_and_delayed_live_preview() {
+        let mut entries = fixture_entries();
+        entries.push(InputEntry::new("にほんご", "日本語", 1, 1, 0));
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        unsafe {
+            type_text(session, "nihongo");
+            take_json(kotoha_session_convert_script(session, 1));
+            let comma = take_json(kotoha_session_key_ascii(session, b','));
+            assert_eq!(comma["display_text"], "ニホンゴ、", "{comma}");
+            let committed = take_json(kotoha_session_commit(session));
+            assert_eq!(committed["text"], "ニホンゴ、", "{committed}");
+
+            (*session).live_conversion_delay = Duration::from_millis(0);
+            type_text(session, "kyou");
+            let preview = take_json(view_json_ptr(session));
+            assert_eq!(preview["display_text"], "今日", "{preview}");
+            let period = take_json(kotoha_session_key_ascii(session, b'.'));
+            assert_eq!(period["display_text"], "今日。", "{period}");
+            let committed = take_json(kotoha_session_commit(session));
+            assert_eq!(committed["text"], "今日。", "{committed}");
+
+            type_text(session, "z");
+            let ellipsis = take_json(kotoha_session_key_ascii(session, b'.'));
+            assert_eq!(ellipsis["display_text"], "…", "{ellipsis}");
+            kotoha_session_reset(session);
+            type_text(session, "github");
+            let domain = take_json(kotoha_session_key_ascii(session, b'.'));
+            assert_eq!(domain["display_text"], "github.", "{domain}");
+
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    unsafe fn view_json_ptr(session: *mut KotohaSession) -> *mut c_char {
+        string_or_null(view_json(unsafe { &mut *session }, false))
+    }
+
+    #[test]
+    fn selection_candidate_cap_honors_max_candidates_9() {
+        let mut entries = Vec::new();
+        for i in 0..20 {
+            entries.push(InputEntry::new("きょう", format!("候{i}"), 1, 1, i as i16 * 10));
+        }
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        unsafe {
+            let mut config = (*session).config.clone();
+            config.max_candidates = 9;
+            (*session).apply_runtime_config(config);
+            type_text(session, "kyou");
+            let converted = take_json(kotoha_session_convert_fast(session));
+            let count = converted["candidates"].as_array().unwrap().len();
+            assert_eq!(count, 9, "{converted}");
+
+            let mut config = (*session).config.clone();
+            config.max_candidates = 12;
+            (*session).apply_runtime_config(config);
+            kotoha_session_reset(session);
+            type_text(session, "kyou");
+            let converted = take_json(kotoha_session_convert_fast(session));
+            let count = converted["candidates"].as_array().unwrap().len();
+            assert_eq!(count, 12, "{converted}");
+
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn prev_segment_noop_at_zero_preserves_live_selection_and_was_corrected() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        unsafe {
+            let live = type_text(session, "kyouha");
+            assert!(!live["candidates"].as_array().unwrap().is_empty());
+            let selected = take_json(kotoha_session_select_candidate(session, 0));
+            let surface = selected["display_text"].as_str().unwrap().to_owned();
+            assert!((*session).neural_presentation.is_some());
+            let after_left = take_json(kotoha_session_prev_segment(session));
+            assert_eq!(after_left["display_text"], surface, "{after_left}");
+            assert!((*session).neural_presentation.is_some());
+            let committed = take_json(kotoha_session_commit(session));
+            assert_eq!(committed["text"], surface, "{committed}");
+            assert_eq!(committed["was_corrected"], false, "{committed}");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn set_context_surrounding_change_invalidates_stale_neural_context() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = unsafe { neural_session(engine) };
+
+        unsafe {
+            let app = CString::new("editor").unwrap();
+            let old_ctx = CString::new("旧文脈").unwrap();
+            let new_ctx = CString::new("新文脈").unwrap();
+            kotoha_session_set_context(session, app.as_ptr(), old_ctx.as_ptr(), false);
+            type_text(session, "kyouha");
+            let req1 = parse_neural_request(kotoha_session_prepare_neural(session));
+            assert_eq!(req1["context"], "旧文脈", "{req1}");
+            let id1 = req1["revision"].as_u64().unwrap();
+
+            kotoha_session_set_context(session, app.as_ptr(), new_ctx.as_ptr(), false);
+            let old_surface = CString::new("旧結果").unwrap();
+            assert!(kotoha_session_apply_neural(session, id1, old_surface.as_ptr()).is_null());
+
+            let req2 = parse_neural_request(kotoha_session_prepare_neural(session));
+            assert_eq!(req2["context"], "新文脈", "{req2}");
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn multi_segment_commit_does_not_record_false_bigrams() {
+        let entries = vec![
+            InputEntry::new("きょう", "今日", 1, 1, 0),
+            InputEntry::new("は", "は", 2, 2, 0),
+            InputEntry::new("てんき", "天気", 1, 1, 0),
+        ];
+        let path = fixture_with_entries(entries);
+        let history_path = temp_path("multiseg-bigram", "sqlite");
+        let engine = engine_for(&path, Some(history_path.clone()));
+        let session = session_for(engine);
+
+        unsafe {
+            let mut config = (*session).config.clone();
+            config.enable_history = true;
+            config.enable_auto_learning = true;
+            (*session).apply_runtime_config(config);
+            set_app(session, "editor");
+            type_text(session, "kyouhatenki");
+            let converted = take_json(kotoha_session_convert_fast(session));
+            assert!(
+                converted["segments"].as_array().unwrap().len() >= 2,
+                "{converted}"
+            );
+            let committed = take_json(kotoha_session_commit(session));
+            assert_eq!(committed["text"], "今日は天気");
+            assert_eq!(
+                (*session).previous_transition_surface.as_deref(),
+                Some("今日は天気")
+            );
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+
+        let history = HistoryDb::open(&history_path).unwrap();
+        assert!(
+            history
+                .predict_next_words("今日は天気", "きょう", AppDomain::General, 8)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            history
+                .predict_next_words("今日", "てんき", AppDomain::General, 8)
+                .unwrap()
+                .is_empty()
+        );
+        drop(history);
+        let _ = fs::remove_file(history_path);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn www_stays_in_candidates_after_convert() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        unsafe {
+            type_text(session, "www");
+            let converted = take_json(kotoha_session_convert_fast(session));
+            assert_eq!(converted["display_text"], "www", "{converted}");
+            let idx = candidate_position(&converted, "www");
+            assert!(idx.is_some(), "www missing from candidates: {converted}");
+            assert!(!kotoha_session_select_candidate(session, idx.unwrap()).is_null());
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn hex_literal_candidates_exclude_kanaized_fallbacks() {
+        let path = fixture_path();
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        unsafe {
+            let mut config = (*session).config.clone();
+            config.enable_convenience_conversions = true;
+            (*session).apply_runtime_config(config);
+            let live = type_text(session, "0xff");
+            assert!(candidate_position(&live, "255").is_some(), "{live}");
+            for candidate in live["candidates"].as_array().unwrap() {
+                let s = candidate.as_str().unwrap();
+                assert!(
+                    !(s.starts_with("0x") && (s.contains('っ') || s.contains('ッ'))),
+                    "bogus hex kana candidate in live: {live}"
+                );
+            }
+            let converted = take_json(kotoha_session_convert_fast(session));
+            assert!(candidate_position(&converted, "255").is_some(), "{converted}");
+            assert!(candidate_position(&converted, "0xff").is_some(), "{converted}");
+            for candidate in converted["candidates"].as_array().unwrap() {
+                let s = candidate.as_str().unwrap();
+                assert!(
+                    !(s.starts_with("0x") && (s.contains('っ') || s.contains('ッ'))),
+                    "bogus hex kana candidate in selection: {converted}"
+                );
+            }
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn datetime_candidates_not_attached_to_particle_segment() {
+        let mut entries = fixture_entries();
+        entries.push(InputEntry::new("きょうは", "今日は", 1, 1, 0));
+        let path = fixture_with_entries(entries);
+        let engine = engine_for(&path, None);
+        let session = session_for(engine);
+
+        unsafe {
+            let mut config = (*session).config.clone();
+            config.enable_datetime_candidates = true;
+            (*session).apply_runtime_config(config);
+
+            type_text(session, "kyou");
+            let standalone = take_json(kotoha_session_convert_fast(session));
+            assert!(
+                standalone["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.as_str().is_some_and(|s| s.contains('/'))),
+                "standalone きょう should include date: {standalone}"
+            );
+
+            kotoha_session_reset(session);
+            let (year, month, day, hour, minute) = local_date_time(0).unwrap();
+            let date_strings = date_time_candidates_for("きょう", year, month, day, hour, minute);
+            let live = type_text(session, "kyouha");
+            for view in [live, take_json(kotoha_session_convert_fast(session))] {
+                for candidate in view["candidates"].as_array().unwrap() {
+                    let s = candidate.as_str().unwrap();
+                    assert!(
+                        !date_strings.iter().any(|date| s.contains(date)) && !s.contains('/'),
+                        "particle segment should not attach date: {view}"
+                    );
+                }
+            }
+            kotoha_session_free(session);
+            kotoha_engine_free(engine);
+        }
         let _ = fs::remove_file(path);
     }
 }

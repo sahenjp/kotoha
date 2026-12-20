@@ -65,6 +65,7 @@ pub struct AppDomainDetector;
 
 const CODE_PROGRAMS: &[&str] = &[
     "code",
+    "codeblocks",
     "vscode",
     "codium",
     "zed",
@@ -184,15 +185,12 @@ fn program_matches(base: &str, name: &str) -> bool {
     {
         return true;
     }
-    // Short aliases such as `hx` only match as a whole word.
-    let Some(rest) = base.strip_prefix(name) else {
-        return false;
-    };
-    name.len() >= 3
-        || rest
-            .chars()
+    // Match multi-word names like `gnome-terminal-server` only at a word boundary.
+    base.strip_prefix(name).is_some_and(|rest| {
+        rest.chars()
             .next()
             .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+    })
 }
 
 fn program_domain(base: &str) -> Option<AppDomain> {
@@ -386,6 +384,22 @@ mod tests {
         assert_eq!(
             AppDomainDetector::classify("hxro", None),
             AppDomain::General
+        );
+        assert_eq!(
+            AppDomainDetector::classify("linear", None),
+            AppDomain::General
+        );
+        assert_eq!(
+            AppDomainDetector::classify("zenity", None),
+            AppDomain::General
+        );
+        assert_eq!(
+            AppDomainDetector::classify("zen-browser", None),
+            AppDomain::Browser
+        );
+        assert_eq!(
+            AppDomainDetector::classify("gnome-terminal-server", None),
+            AppDomain::Terminal
         );
         assert_eq!(
             AppDomainDetector::classify("codeblocks", None),

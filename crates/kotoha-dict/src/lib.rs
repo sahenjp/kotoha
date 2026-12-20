@@ -336,8 +336,13 @@ impl CompiledDict {
         }
 
         let prefix_chars = prefix.chars().count();
+        let max_depth = prefix_chars.saturating_add(18);
         let mut queue = VecDeque::new();
         for edge_index in child_start..child_end {
+            // In FIFO BFS, children beyond `max_nodes` total can never be visited.
+            if queue.len() >= max_nodes {
+                break;
+            }
             let Some(edge) = self.edge(edge_index) else {
                 continue;
             };
@@ -362,7 +367,8 @@ impl CompiledDict {
             let Some(node) = self.node(index) else {
                 continue;
             };
-            if reading.chars().count() <= prefix_chars + 18 {
+            let reading_chars = reading.chars().count();
+            if reading_chars <= max_depth {
                 self.for_each_entry_at_node(node, |entry| {
                     if !entry.surface.is_empty() {
                         predictions.push(PrefixPrediction {
@@ -372,6 +378,9 @@ impl CompiledDict {
                         });
                     }
                 });
+            }
+            if reading_chars >= max_depth || visited.saturating_add(queue.len()) >= max_nodes {
+                continue;
             }
             let Some(start) = usize::try_from(node.child_start).ok() else {
                 continue;
@@ -386,6 +395,9 @@ impl CompiledDict {
                 continue;
             }
             for edge_index in start..end {
+                if visited.saturating_add(queue.len()) >= max_nodes {
+                    break;
+                }
                 let Some(edge) = self.edge(edge_index) else {
                     continue;
                 };
@@ -724,5 +736,36 @@ mod tests {
             ["宜しく"]
         );
         assert!(dict.predict_prefix("存在しない", 4, 384).is_empty());
+    }
+
+    #[test]
+    fn prefix_predictions_cap_bfs_queue_to_max_nodes() {
+        let mut entries = Vec::new();
+        for ch in 'あ'..='ん' {
+            entries.push(InputEntry::new(
+                format!("か{ch}"),
+                format!("候補{ch}"),
+                0,
+                0,
+                10,
+            ));
+            entries.push(InputEntry::new(
+                format!("か{ch}い"),
+                format!("深{ch}"),
+                0,
+                0,
+                1,
+            ));
+        }
+        let pos_size = 1;
+        let zeros = vec![0; pos_size];
+        let matrix = vec![0; pos_size * pos_size];
+        let segmenter = vec![true; pos_size * pos_size];
+        let bytes = compile_from_entries(&entries, pos_size, &matrix, &zeros, &zeros, &segmenter)
+            .expect("wide fixture compiles");
+        let dict = CompiledDict::from_bytes(bytes).expect("wide fixture opens");
+        let predictions = dict.predict_prefix("か", 100, 3);
+        assert_eq!(predictions.len(), 3);
+        assert!(predictions.iter().all(|p| p.reading.chars().count() == 2));
     }
 }

@@ -384,12 +384,11 @@ impl KotohaConfig {
         self
     }
 
-    /// Loads one explicit configuration file, then applies environment overrides.
+    /// Loads one configuration file and expands `~/`, without env overrides.
     ///
-    /// Returns `Ok(None)` when the file does not exist. I/O and JSON parse
-    /// failures are reported so callers can protect a corrupt user file instead
-    /// of silently replacing it with defaults.
-    pub fn try_load_from_path(path: &Path) -> Result<Option<Self>, String> {
+    /// Returns `Ok(None)` when the file does not exist so interactive editors
+    /// can save user changes without baking transient `KOTOHA_*` env vars.
+    pub fn try_load_file_from_path(path: &Path) -> Result<Option<Self>, String> {
         let contents = match std::fs::read_to_string(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -397,11 +396,47 @@ impl KotohaConfig {
         };
         let config =
             Self::from_json(&contents).map_err(|error| format!("{}: {error}", path.display()))?;
-        Ok(Some(
-            config
-                .with_env_overrides(env_lookup)
-                .expand_home(env_lookup),
-        ))
+        Ok(Some(config.expand_home(env_lookup)))
+    }
+
+    /// Loads one explicit configuration file, then applies environment overrides.
+    ///
+    /// Returns `Ok(None)` when the file does not exist. I/O and JSON parse
+    /// failures are reported so callers can protect a corrupt user file instead
+    /// of silently replacing it with defaults.
+    pub fn try_load_from_path(path: &Path) -> Result<Option<Self>, String> {
+        Ok(Self::try_load_file_from_path(path)?
+            .map(|config| config.with_env_overrides(env_lookup).expand_home(env_lookup)))
+    }
+
+    /// Lists `KOTOHA_*` environment variables currently overriding file values.
+    pub fn active_env_override_keys(lookup: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+        let mut active = Vec::new();
+        if lookup(DICT_PATH_ENV).and_then(trimmed_path).is_some() {
+            active.push(DICT_PATH_ENV);
+        }
+        if lookup(MODEL_PATH_ENV).and_then(trimmed_path).is_some() {
+            active.push(MODEL_PATH_ENV);
+        }
+        if lookup(NGL_ENV).and_then(parse_non_negative).is_some() {
+            active.push(NGL_ENV);
+        }
+        if lookup(THREADS_ENV).and_then(parse_non_negative).is_some() {
+            active.push(THREADS_ENV);
+        }
+        if lookup(HISTORY_DB_ENV).and_then(trimmed_string).is_some() {
+            active.push(HISTORY_DB_ENV);
+        }
+        if lookup(CLIPBOARD_ENV).and_then(trimmed_string).is_some() {
+            active.push(CLIPBOARD_ENV);
+        }
+        if lookup(COMPOSITION_STYLE_ENV)
+            .and_then(trimmed_string)
+            .is_some_and(|style| CompositionStyle::parse(&style).is_some())
+        {
+            active.push(COMPOSITION_STYLE_ENV);
+        }
+        active
     }
 
     /// Loads one explicit configuration file, then applies environment overrides.
@@ -681,44 +716,76 @@ impl KotohaConfig {
     pub fn history_path(&self, lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
         match self.history_db_path.as_deref() {
             Some(IN_MEMORY_HISTORY) => None,
-            Some(path) => Some(PathBuf::from(path)),
+            Some(path) => Some(expand_tilde_with(path, lookup)),
             None => data_dir_with(lookup).map(|dir| dir.join("history.db")),
         }
     }
 
     /// Model candidates in priority order, with user data before system data.
     pub fn model_candidates_with(&self, lookup: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
+        let push_unique = |out: &mut Vec<PathBuf>, path: PathBuf| {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        };
+        let mut base_dirs = Vec::new();
         if let Some(dir) = data_dir_with(&lookup) {
-            dirs.push(dir);
+            push_unique(&mut base_dirs, dir);
         }
+        let home = lookup("HOME")
+            .and_then(trimmed_path)
+            .or_else(|| lookup("USERPROFILE").and_then(trimmed_path));
         if cfg!(windows) {
+            if let Some(dir) = lookup("APPDATA").and_then(trimmed_path) {
+                push_unique(&mut base_dirs, dir.join("kotoha"));
+            }
             if let Some(dir) = lookup("PROGRAMDATA").and_then(trimmed_path) {
-                dirs.push(dir.join("kotoha"));
+                push_unique(&mut base_dirs, dir.join("kotoha"));
             }
             if let Some(dir) = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.parent().map(Path::to_path_buf))
             {
-                dirs.push(dir);
+                push_unique(&mut base_dirs, dir);
             }
         } else if cfg!(target_os = "macos") {
-            dirs.push(PathBuf::from("/Library/Application Support/kotoha"));
+            if let Some(home) = &home {
+                push_unique(&mut base_dirs, home.join("Library/Caches/kotoha"));
+            }
+            push_unique(&mut base_dirs, PathBuf::from("/Library/Application Support/kotoha"));
+            push_unique(&mut base_dirs, PathBuf::from("/usr/local/share/kotoha"));
         } else {
-            dirs.push(PathBuf::from("/usr/share/kotoha"));
-            dirs.push(PathBuf::from("/usr/local/share/kotoha"));
+            if let Some(cache) = lookup("XDG_CACHE_HOME").and_then(trimmed_path) {
+                push_unique(&mut base_dirs, cache.join("kotoha"));
+            }
+            if let Some(home) = &home {
+                push_unique(&mut base_dirs, home.join(".local/share/kotoha"));
+                push_unique(&mut base_dirs, home.join(".cache/kotoha"));
+            }
+            push_unique(&mut base_dirs, PathBuf::from("/usr/share/kotoha"));
+            push_unique(&mut base_dirs, PathBuf::from("/usr/local/share/kotoha"));
+            push_unique(&mut base_dirs, PathBuf::from("/opt/kotoha"));
         }
+        let model_names = [
+            "kotoha-ultra-90m-v1-Q8_0.gguf",
+            "kotoha-ultra-90m-v1-Q4_K_M.gguf",
+            "kotoha-ultra-310m-v1-s3-Q8_0.gguf",
+            "kotoha-standard.gguf",
+            "kotoha-lite.gguf",
+        ];
         let mut candidates = Vec::new();
-        for dir in dirs {
-            for name in [
-                "kotoha-ultra-90m-v1-Q8_0.gguf",
-                "kotoha-ultra-90m-v1-Q4_K_M.gguf",
-                "kotoha-ultra-310m-v1-s3-Q8_0.gguf",
-                "kotoha-standard.gguf",
-                "kotoha-lite.gguf",
-            ] {
-                candidates.push(dir.join(name));
-                candidates.push(dir.join("models").join(name));
+        for dir in base_dirs {
+            for name in model_names {
+                push_unique(&mut candidates, dir.join(name));
+                push_unique(&mut candidates, dir.join("models").join(name));
+            }
+        }
+        if let Some(home) = home {
+            for name in model_names {
+                push_unique(&mut candidates, home.join("models").join(name));
+                if cfg!(windows) || !cfg!(target_os = "macos") {
+                    push_unique(&mut candidates, home.join("Models").join(name));
+                }
             }
         }
         candidates
@@ -752,7 +819,8 @@ impl KotohaConfig {
                 .flatten()
                 .map(|entry| entry.path())
                 .filter(|path| {
-                    path.extension().is_some_and(|ext| ext == "gguf")
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
                         && path.is_file()
                         && std::fs::File::open(path).is_ok()
                 })
@@ -804,8 +872,10 @@ impl KotohaConfig {
             candidates.push(PathBuf::from(
                 "/Library/Application Support/kotoha/mozc.kdict",
             ));
+            candidates.push(PathBuf::from("/usr/local/share/kotoha/mozc.kdict"));
         } else {
             candidates.push(PathBuf::from("/usr/share/kotoha/mozc.kdict"));
+            candidates.push(PathBuf::from("/usr/local/share/kotoha/mozc.kdict"));
         }
         candidates
     }
@@ -1654,6 +1724,108 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn model_candidates_cover_direct_and_models_subdirs() {
+        if cfg!(windows) || cfg!(target_os = "macos") {
+            return;
+        }
+        let lookup = env(&[
+            ("HOME", "/test/home"),
+            ("XDG_DATA_HOME", "/test/xdg-data"),
+            ("XDG_CACHE_HOME", "/test/xdg-cache"),
+        ]);
+        let candidates = KotohaConfig::default().model_candidates_with(lookup);
+        let parents: Vec<_> = candidates
+            .iter()
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect();
+        for expected in [
+            "/test/xdg-data/kotoha",
+            "/test/xdg-data/kotoha/models",
+            "/test/home/.local/share/kotoha",
+            "/test/home/.local/share/kotoha/models",
+            "/test/xdg-cache/kotoha",
+            "/test/xdg-cache/kotoha/models",
+            "/test/home/.cache/kotoha",
+            "/test/home/.cache/kotoha/models",
+            "/usr/share/kotoha",
+            "/usr/share/kotoha/models",
+            "/usr/local/share/kotoha",
+            "/usr/local/share/kotoha/models",
+            "/opt/kotoha",
+            "/opt/kotoha/models",
+            "/test/home/models",
+        ] {
+            assert!(
+                parents.contains(&PathBuf::from(expected)),
+                "missing candidate dir: {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn dict_candidates_include_usr_local_share() {
+        if cfg!(windows) {
+            return;
+        }
+        let candidates = KotohaConfig::default().dict_candidates_with(env(&[("HOME", "/test/u")]));
+        assert!(candidates.contains(&PathBuf::from("/usr/local/share/kotoha/mozc.kdict")));
+    }
+
+    #[test]
+    fn history_path_expands_tilde() {
+        let mut config = KotohaConfig::default();
+        config.history_db_path = Some("~/custom/history.db".to_owned());
+        assert_eq!(
+            config.history_path(env(&[("HOME", "/test/user")])),
+            Some(PathBuf::from("/test/user/custom/history.db"))
+        );
+    }
+
+    #[test]
+    fn active_env_override_keys_reports_valid_overrides() {
+        let keys = KotohaConfig::active_env_override_keys(env(&[
+            (NGL_ENV, "0"),
+            (THREADS_ENV, "bad"),
+            (MODEL_PATH_ENV, "/m.gguf"),
+            (COMPOSITION_STYLE_ENV, "mozc"),
+        ]));
+        assert_eq!(keys, vec![MODEL_PATH_ENV, NGL_ENV, COMPOSITION_STYLE_ENV]);
+    }
+
+    #[test]
+    fn try_load_file_from_path_ignores_env_overrides() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-config-no-env-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("create fixture");
+        let path = root.join("config.json");
+        std::fs::write(&path, r#"{"ngl": 12, "max_candidates": 11}"#).expect("write fixture");
+
+        let loaded = KotohaConfig::try_load_file_from_path(&path)
+            .expect("loads")
+            .expect("exists");
+        assert_eq!(loaded.ngl, 12);
+        assert_eq!(loaded.max_candidates, 11);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_model_follows_gguf_symlinks() {
+        let root =
+            std::env::temp_dir().join(format!("kotoha-config-symlink-{}", std::process::id()));
+        let dir = root.join("models");
+        std::fs::create_dir_all(&dir).expect("create fixture");
+        let target = root.join("real-model.bin");
+        std::fs::write(&target, b"gguf").expect("write target");
+        let link = dir.join("kotoha-linked.gguf");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        let found = KotohaConfig::discover_model(vec![dir.join("missing.gguf")]);
+        assert_eq!(found, Some(link));
         let _ = std::fs::remove_dir_all(root);
     }
 }
