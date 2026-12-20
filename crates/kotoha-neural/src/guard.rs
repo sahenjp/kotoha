@@ -194,6 +194,36 @@ pub fn sanitize_with_context(
     Some(surface)
 }
 
+const LEAKED_TAGS: &[&str] = &[
+    "<|end_of_text|>",
+    "<|im_end|>",
+    "</s>",
+    "<s>",
+    "<app:",
+    "</app>",
+    "<rag:",
+    "</rag>",
+    "<ctx>",
+    "</ctx>",
+    "<in>",
+    "</in>",
+    "<out>",
+    "</out>",
+    "<br>",
+    "<br/>",
+    "<br />",
+    "</br>",
+];
+
+fn contains_leaked_tag(reading: &str, lattice_draft: &str, candidate: &str) -> bool {
+    let lowered = candidate.to_ascii_lowercase();
+    let reading_lower = reading.to_ascii_lowercase();
+    let draft_lower = lattice_draft.to_ascii_lowercase();
+    LEAKED_TAGS.iter().any(|tag| {
+        lowered.contains(tag) && !reading_lower.contains(tag) && !draft_lower.contains(tag)
+    })
+}
+
 /// Rejects corrupt or implausible neural output and removes trailing punctuation
 /// that the reading did not request.
 pub fn sanitize_neural_surface(
@@ -204,6 +234,7 @@ pub fn sanitize_neural_surface(
     if candidate
         .chars()
         .any(|ch| ch == '\u{FFFD}' || ('\u{E000}'..='\u{F8FF}').contains(&ch) || ch.is_control())
+        || contains_leaked_tag(reading, lattice_draft, candidate)
     {
         return None;
     }
@@ -347,5 +378,32 @@ mod tests {
                 Some(surface)
             );
         }
+    }
+
+    #[test]
+    fn rejects_leaked_prompt_and_html_tags() {
+        for surface in [
+            "雨</ctx>",
+            "今日は<br>雨",
+            "今日は<BR/>雨",
+            "今日は<br />雨",
+            "雨</in>",
+            "雨</out>",
+            "雨</app>",
+            "雨</rag>",
+            "雨<ctx>次",
+            "雨<app:chat>",
+            "雨<|im_end|>",
+        ] {
+            assert_eq!(
+                sanitize_neural_surface("あめ", "雨", surface),
+                None,
+                "must reject leaked tag in {surface:?}"
+            );
+        }
+        assert_eq!(
+            sanitize_neural_surface("<br>", "<br>", "<br>").as_deref(),
+            Some("<br>")
+        );
     }
 }

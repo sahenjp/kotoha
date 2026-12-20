@@ -571,6 +571,22 @@ impl<'a> Search<'a> {
                     is_unknown,
                 });
             };
+            if ch == '0'
+                && (start == 0
+                    || !reading[..start]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|prev| prev.is_ascii_alphanumeric()))
+                && let Some(len) = crate::romaji::hex_literal_len(suffix)
+                && len <= cut - start
+            {
+                let (lid, rid) = if mozc {
+                    (japanese::NUMBER, japanese::COUNTER)
+                } else {
+                    (0, 0)
+                };
+                variant(len, suffix[..len].to_owned(), lid, rid, 1_800, false);
+            }
             if mozc {
                 if matches!(
                     ch,

@@ -2162,3 +2162,37 @@ fn slash_nakaguro_stays_japanese_while_typing_without_breaking_paths() {
         assert_eq!(romaji_to_hiragana(path), path, "{path}");
     }
 }
+
+#[test]
+fn slash_nakaguro_does_not_flicker_on_trailing_partial_romaji() {
+    let lexicon = MemoryLexicon::new();
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, "nani/doko");
+    assert_eq!(steps["nani/do".len() - 1].reading, "なに・ど");
+    assert_eq!(steps["nani/dok".len() - 1].reading, "なに・ど");
+    assert_eq!(steps["nani/dok".len() - 1].pending_romaji, "k");
+    assert_eq!(steps["nani/doko".len() - 1].reading, "なに・どこ");
+
+    let mut live = LiveSession::new();
+    let steps = type_ascii_steps(&mut live, &lexicon, "kyou/ashita");
+    assert_eq!(steps["kyou/ashi".len() - 1].reading, "きょう・あし");
+    assert_eq!(steps["kyou/ashit".len() - 1].reading, "きょう・あし");
+    assert_eq!(steps["kyou/ashit".len() - 1].pending_romaji, "t");
+    assert_eq!(steps["kyou/ashita".len() - 1].reading, "きょう・あした");
+}
+
+#[test]
+fn one_shot_romaji_matches_live_for_pure_lowercase_english() {
+    let lexicon = MemoryLexicon::new();
+    for (typed, expected) in [
+        ("apino", "apiの"),
+        ("gitwo", "gitを"),
+        ("rustde", "rustで"),
+        ("0xff", "0xff"),
+    ] {
+        assert_eq!(romaji_to_hiragana(typed), expected, "{typed}");
+        let mut live = LiveSession::new();
+        type_ascii(&mut live, &lexicon, typed);
+        assert_eq!(live.view().reading, expected, "{typed}");
+    }
+}

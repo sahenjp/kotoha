@@ -215,13 +215,67 @@ fn select_natural_single_kana(choices: &mut [Choice], whole_reading: &str) {
     }
 }
 
+fn reconstruct_kana_raw(kept_kana: &str, orig_raw: &str) -> Option<String> {
+    if orig_raw.is_empty()
+        || !orig_raw.bytes().all(|b| b.is_ascii_lowercase())
+        || kept_kana.chars().count() != 1
+    {
+        return None;
+    }
+    let candidate = if orig_raw.starts_with("sh") {
+        "shi"
+    } else if orig_raw.starts_with("ch") {
+        "chi"
+    } else if orig_raw.starts_with("ts") {
+        "tsu"
+    } else if orig_raw.starts_with("wh") {
+        "u"
+    } else if orig_raw.starts_with("th") {
+        "te"
+    } else if orig_raw.starts_with("dh") {
+        "de"
+    } else if orig_raw.starts_with('j') {
+        "ji"
+    } else if orig_raw.starts_with('f') {
+        "fu"
+    } else if orig_raw.starts_with('v') {
+        "vu"
+    } else {
+        match orig_raw.as_bytes()[0] {
+            b'k' => "ki",
+            b'g' => "gi",
+            b's' => "si",
+            b'z' => "zi",
+            b't' => "ti",
+            b'd' => "di",
+            b'n' => "ni",
+            b'h' => "hi",
+            b'b' => "bi",
+            b'p' => "pi",
+            b'm' => "mi",
+            b'r' => "ri",
+            b'y' => "i",
+            b'w' => "u",
+            _ => return None,
+        }
+    };
+    let check = romaji_to_hiragana_with_options(
+        candidate,
+        RomajiOptions {
+            auto_english_mix: false,
+            ..RomajiOptions::default()
+        },
+    );
+    (check == kept_kana).then(|| candidate.to_owned())
+}
+
 fn input_for_reading_range(composition: &Composition, start: usize, end: usize) -> Vec<InputRun> {
     if start >= end {
         return Vec::new();
     }
 
     let mut input = Vec::new();
-    for (piece, raw) in composition.input_units(start..end) {
+    for (piece, raw, full_raw) in composition.input_units_with_origin(start..end) {
         let text = &composition.reading[piece.clone()];
         let english = composition
             .english_ranges
@@ -230,6 +284,7 @@ fn input_for_reading_range(composition: &Composition, start: usize, end: usize) 
         if english {
             push_input_run(&mut input, text, true, true, Some(text.to_owned()));
         } else {
+            let raw = raw.or_else(|| full_raw.and_then(|orig| reconstruct_kana_raw(text, orig)));
             push_input_run(&mut input, text, false, true, raw);
         }
     }
@@ -571,17 +626,7 @@ impl LiveSession {
 
     pub fn view(&self) -> SessionView {
         let editing_mid_preedit = !self.tail_input.is_empty();
-        let left_surface = self.active_surface();
-        let right_surface = if editing_mid_preedit {
-            self.tail_surface()
-        } else {
-            String::new()
-        };
         let pending = &self.composition.pending_romaji;
-        let cursor_char = left_surface.chars().count() + pending.chars().count();
-        let mut display_text = left_surface;
-        display_text.push_str(pending);
-        display_text.push_str(&right_surface);
 
         let mut raw_ascii = self.composition.raw_ascii.clone();
         let mut reading = self.composition.reading.clone();
@@ -589,26 +634,38 @@ impl LiveSession {
             raw_ascii.push_str(&self.tail_composition.raw_ascii);
             reading.push_str(&self.tail_composition.reading);
         }
-        let mut segments: Vec<_> = self
-            .segments
-            .iter()
-            .map(|choice| Segment {
-                surface: choice.surface().to_owned(),
-                ..choice.group.segment.clone()
-            })
-            .collect();
-        if editing_mid_preedit {
-            let shift = self.composition.reading.len();
-            segments.extend(self.tail_segments.iter().map(|choice| {
-                let mut segment = Segment {
+
+        // Show raw reading while editing mid-preedit so the caret moves
+        // 1:1 with characters without split-conversion artifacts.
+        let (display_text, cursor_char, mut segments) = if editing_mid_preedit {
+            let left = self.composition.reading.as_str();
+            let right = self.tail_composition.reading.as_str();
+            let mut text = String::with_capacity(left.len() + pending.len() + right.len());
+            text.push_str(left);
+            text.push_str(pending);
+            text.push_str(right);
+            let cursor = left.chars().count() + pending.chars().count();
+            let segment = Segment {
+                start: 0,
+                end: reading.len(),
+                reading: reading.clone(),
+                surface: reading.clone(),
+            };
+            (text, cursor, vec![segment])
+        } else {
+            let mut text = self.active_surface();
+            text.push_str(pending);
+            let cursor = text.chars().count();
+            let segments = self
+                .segments
+                .iter()
+                .map(|choice| Segment {
                     surface: choice.surface().to_owned(),
                     ..choice.group.segment.clone()
-                };
-                segment.start += shift;
-                segment.end += shift;
-                segment
-            }));
-        }
+                })
+                .collect();
+            (text, cursor, segments)
+        };
 
         if !pending.is_empty()
             && let Some(surface) = &self.neural_surface
@@ -634,11 +691,7 @@ impl LiveSession {
                 .get(self.focus)
                 .map(|choice| choice.group.candidates.clone())
                 .unwrap_or_default(),
-            cursor_char: if editing_mid_preedit {
-                cursor_char
-            } else {
-                display_text.chars().count()
-            },
+            cursor_char,
             display_text,
             tab_completion: self.tab_completion.clone(),
         }
@@ -725,9 +778,6 @@ impl LiveSession {
     }
 
     fn rewrite_backspace_as_raw_edit(&mut self, new_len: usize) -> bool {
-        if self.composition.english_ranges.is_empty() {
-            return false;
-        }
         let old_len = self.composition.reading.len();
         let deleted = &self.composition.reading[new_len..old_len];
         let raw_len = if deleted.is_ascii() {
