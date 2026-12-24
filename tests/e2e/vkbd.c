@@ -1,5 +1,6 @@
 // Types on a virtual keyboard. Reads commands from standard input:
 //   t TEXT     type ASCII text        k [S-|C-]NAME   press one key
+//   h MS NAME  hold a key
 //   w MS       wait                   r MS TEXT       type with MS between keys
 #define _GNU_SOURCE
 #include <linux/input-event-codes.h>
@@ -92,6 +93,18 @@ int main(void) {
             char *rest;
             int gap = strtol(arg, &rest, 10);
             type(map, rest + 1, gap);
+        }
+        if (line[0] == 'h') {
+            char *name;
+            int ms = strtol(arg, &name, 10);
+            for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++)
+                if (!strcmp(keys[i].name, name + 1)) {
+                    zwp_virtual_keyboard_v1_key(keyboard, now(), keys[i].code, 1);
+                    wl_display_roundtrip(display);
+                    nap(ms);
+                    zwp_virtual_keyboard_v1_key(keyboard, now(), keys[i].code, 0);
+                    wl_display_roundtrip(display);
+                }
         }
         if (line[0] == 'k') {
             int mods = strstr(arg, "S-") ? 1 : strstr(arg, "C-") ? 4 : 0;

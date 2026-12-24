@@ -1,6 +1,6 @@
 """End-to-end check in a private headless session.
 
-Starts its own compositor, D-Bus, Fcitx5 and text field, then types on a
+Starts its own compositor, D-Bus, input method and text field, then types on a
 virtual keyboard. Nothing here touches the running desktop.
 
 usage: run.py WORKDIR [labwc|hyprland]
@@ -17,6 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(sys.argv[1]).resolve()
 WM = sys.argv[2] if len(sys.argv) > 2 else "labwc"
+IME = ROOT / "target/front/kotoha-ime"
 procs = []
 
 
@@ -38,16 +39,10 @@ def wait(what, test, limit=10.0):
 def environment():
     shutil.rmtree(WORK, ignore_errors=True)
     home, run = WORK / "h", WORK / "r"
-    for d in (home / ".config/fcitx5", home / ".local/share/fcitx5/addon", home / ".local/share/fcitx5/inputmethod", run):
+    for d in (home / ".config/kotoha", home / ".local/share", run):
         d.mkdir(parents=True)
     run.chmod(0o700)
-    data = home / ".local/share/fcitx5"
-    shutil.copy(ROOT / "fcitx/addon.conf", data / "addon/kotoha.conf")
-    shutil.copy(ROOT / "fcitx/inputmethod.conf", data / "inputmethod/kotoha.conf")
-    (home / ".config/fcitx5/profile").write_text(
-        "[Groups/0]\nName=Default\nDefault Layout=us\nDefaultIM=kotoha\n"
-        "[Groups/0/Items/0]\nName=kotoha\nLayout=\n[GroupOrder]\n0=Default\n"
-    )
+    (home / ".config/kotoha/kotoha.conf").write_text("Active = true\n")
     # Inherit almost nothing, so no display or bus of the real session leaks in.
     env = {k: os.environ[k] for k in ("PATH", "LANG", "USER") if k in os.environ}
     env |= {
@@ -55,7 +50,7 @@ def environment():
         "XDG_RUNTIME_DIR": str(run),
         "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_DATA_HOME": str(home / ".local/share"),
-        "FCITX_ADDON_DIRS": f"{ROOT}/target/addon:/usr/lib/fcitx5",
+        "XMODIFIERS": "@im=kotoha",
         "KOTOHA_DICT": str(ROOT / "target/kotoha.dict"),
         "KOTOHA_PROGRAM": str(ROOT / "target/release/kotoha"),
         "WLR_BACKENDS": "headless",
@@ -96,12 +91,12 @@ def start():
     time.sleep(0.4)
     if (WORK / "x11").exists() and (x := (WORK / "x11").read_text().strip()):
         env["DISPLAY"] = x
-    spawn(["fcitx5", "--verbose", "default=4"], env | ({"WAYLAND_DEBUG": "client"} if os.environ.get("TRACE") else {}), "fcitx.log")
+    spawn([str(IME)], env | ({"WAYLAND_DEBUG": "client"} if os.environ.get("TRACE") else {}), "ime.log")
     time.sleep(1.2)
     spawn([sys.executable, str(ROOT / "tests/e2e/app.py"), str(WORK / "field.json")], env | {"GDK_BACKEND": "wayland"}, "app.log")
     wait("text field", (WORK / "field.json").exists)
     time.sleep(0.8)
-    kbd = subprocess.Popen([str(ROOT / "target/addon/vkbd")], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    kbd = subprocess.Popen([str(ROOT / "target/front/vkbd")], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     procs.append(kbd)
     return env, kbd, int(bus[1])
 
@@ -111,9 +106,8 @@ def xim(env, do, shot, check):
     if "DISPLAY" not in env:
         print("skip X11 (no Xwayland)")
         return
-    env = env | {"XMODIFIERS": "@im=fcitx"}
     out = WORK / "xim.log"
-    spawn([str(ROOT / "target/addon/xim")], env, "xim.log")
+    spawn([str(ROOT / "target/front/xim-client")], env, "xim.log")
     wait("X11 client", lambda: "ready" in out.read_text())
     time.sleep(1.2)
     do("t kikann", "k space", "w 250")
@@ -197,29 +191,36 @@ def main():
         before = s["text"]
         s = do("r 1 kyouhagakkouniikimashita", "k enter", "k enter")
         check("double enter keeps the commit", s["text"], before + "今日は学校に行きました\n")
+        base = s["text"]
+        s = do("k C-space", "w 100")
+        shot("6-off")
+        s = do("t abc", "k space")
+        check("off passes keys through", s, {"text": base + "abc ", "preedit": ""})
+        s = do("k C-space", "t aka", "h 1100 bs")
+        check("holding backspace clears the composition, then text", (s["preedit"], len(s["text"]) < len(base) + 4), ("", True))
         do("k enter", "t kisyanokisyahakisyadekisyasita", "w 300")
         do("k space", "w 200", "k right", "w 200")
         shot("4-phrases")
         do("k esc", "k esc")
 
-        fcitx = next(p for p in procs if p.args[0] == "fcitx5")
-        check("fcitx survived", fcitx.poll(), None)
+        ime = next(p for p in procs if p.args[0] == str(IME))
+        check("input method survived", ime.poll(), None)
         if env.get("KOTOHA_MODEL"):
-            out = subprocess.run(["pgrep", "-s", str(fcitx.pid), "-f", "kotoha brain"], capture_output=True, text=True).stdout
+            out = subprocess.run(["pgrep", "-s", str(ime.pid), "-f", "kotoha brain"], capture_output=True, text=True).stdout
             check("model process runs", bool(out.strip()), True)
             for pid in out.split():
                 os.kill(int(pid), signal.SIGKILL)
             time.sleep(0.2)
             s = do("k enter", "t tesuto", "k enter")
             check("typing survives a model crash", s["text"], lambda t: t.endswith("テスト"))
-            check("fcitx survived the crash", fcitx.poll(), None)
-            alive = lambda: subprocess.run(["pgrep", "-s", str(fcitx.pid), "-f", "kotoha brain"], capture_output=True).returncode == 0
+            check("input method survived the crash", ime.poll(), None)
+            alive = lambda: subprocess.run(["pgrep", "-s", str(ime.pid), "-f", "kotoha brain"], capture_output=True).returncode == 0
             check("the model comes back", alive(), True)
         xim(env, do, shot, check)
     finally:
         for p in reversed(procs):
             try:
-                os.killpg(p.pid, signal.SIGTERM) if p.args[0] not in (str(ROOT / "target/addon/vkbd"),) else p.kill()
+                os.killpg(p.pid, signal.SIGTERM) if p.args[0] not in (str(ROOT / "target/front/vkbd"),) else p.kill()
             except ProcessLookupError:
                 pass
         os.kill(bus, signal.SIGTERM)

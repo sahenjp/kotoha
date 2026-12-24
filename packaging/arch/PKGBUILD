@@ -1,18 +1,19 @@
 # Builds the checkout that contains this file: cd packaging/arch && makepkg -f
 #
-# Needs the Blood compiler (https://github.com/anomalyco/blood) in ~/.blood or
-# at $BLOOD, dictionary sources under data/, and a GGUF model in data/models/.
+# Needs dictionary sources under data/ and a GGUF model in data/models/.
 
 pkgname=kotoha-ime
-pkgver=1.2.0
+pkgver=2.0.0
 pkgrel=1
-pkgdesc='Japanese input method for Fcitx5 with live conversion and a local language model'
+pkgdesc='Japanese input method for Wayland with live conversion and a local language model'
 arch=('x86_64')
 url='https://github.com/sahenjp/kotoha'
-license=('MIT' 'BSD-3-Clause' 'Apache-2.0' 'LGPL-2.1-or-later')
-depends=('fcitx5' 'llama-cpp' 'ggml' 'pango' 'cairo' 'wayland' 'libxcb')
+license=('MIT' 'BSD-3-Clause' 'Apache-2.0')
+depends=('llama-cpp' 'ggml' 'pango' 'cairo' 'wayland' 'libxcb' 'xcb-imdkit' 'libxkbcommon' 'libxkbcommon-x11'
+         'systemd-libs')
 makedepends=('rust' 'clang' 'wayland-protocols')
-optdepends=('noto-fonts-cjk: default candidate font')
+optdepends=('python: import choices from 0.x'
+            'noto-fonts-cjk: default candidate font')
 install=kotoha-ime.install
 options=(!lto !debug)
 

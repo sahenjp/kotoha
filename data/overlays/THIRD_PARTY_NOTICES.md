@@ -44,7 +44,5 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## Other Components
 - Dictionary builds may include SudachiDict (Works Applications), licensed under
   the Apache License 2.0. Its legal notices ship with the SudachiDict sources.
-- `fcitx/third_party/waylandim_public.h` and `zwp_input_method_v2.h` come from
-  Fcitx5 and are licensed under LGPL-2.1-or-later.
-- `fcitx/third_party/input-method-unstable-v2.xml` and
-  `tests/e2e/virtual-keyboard-unstable-v1.xml` carry their own permissive notices.
+- The protocol descriptions in `front/protocols/` carry their own permissive
+  notices.

@@ -188,7 +188,7 @@ static Layout arrange(const KtView *v, const PanelStyle *s) {
         l.tall = 0;
         l.lead = 11 * u;
         for (int i = 0; i < l.rows; i++) l.text = fmax(l.text, width_of(v->cands[i].text, s, s->font, MAX_TEXT * u));
-        l.width = l.lead + l.text + 40 * u;
+        l.width = l.lead + l.text + (l.rows > 1 ? 40 : 11) * u;
     }
     for (int i = 0; i < l.rows && v->pick >= 0; i++) {
         double w = width_of(v->cands[i].text, s, s->font * (1 + growth(v->cands[i].text, s)), MAX_TEXT * u);

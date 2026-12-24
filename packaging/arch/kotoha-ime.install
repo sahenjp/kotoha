@@ -1,11 +1,13 @@
 post_install() {
-    echo 'Restart Fcitx5 (fcitx5 -rd), then run /usr/lib/kotoha/switch to replace Mozc.'
+    echo 'Start it with: kotoha-ime --replace'
+    echo 'Then start kotoha-ime instead of fcitx5 when your compositor starts.'
 }
 
 post_upgrade() {
-    echo 'Restart Fcitx5 to load the new version: fcitx5 -rd'
-    echo 'Replace Mozc with Kotoha: /usr/lib/kotoha/switch (undo with --undo)'
-    if (( $(vercmp "$2" 1.0.0) < 0 )); then
-        echo 'Bring over choices from an earlier version: /usr/lib/kotoha/import-history'
+    if (( $(vercmp "$2" 2.0.0) < 0 )); then
+        echo 'Kotoha no longer runs inside Fcitx5.'
+        post_install
+    else
+        echo 'Restart it with: kotoha-ime --replace'
     fi
 }

@@ -1,6 +1,6 @@
 # Kotoha（ことは）
 
-Kotoha は Linux の Fcitx5 で動く日本語入力です。入力しながら文全体が自動で変換され、変換はすべて端末の中で行われます。
+Kotoha は Linux の Wayland で動く日本語入力です。Fcitx5 や IBus は使わず、単体で動きます。入力しながら文全体が自動で変換され、変換はすべて端末の中で行われます。
 
 ![候補ウィンドウ](docs/window.png)
 
@@ -19,6 +19,7 @@ Kotoha は Linux の Fcitx5 で動く日本語入力です。入力しながら�
 
 | キー | 動作 |
 | --- | --- |
+| 半角/全角、Ctrl+Space | 日本語入力のオン・オフ |
 | Space / 変換 | 候補を開く、次の候補 |
 | Shift+Space / ↑ | 前の候補 |
 | 1〜9 | 候補を選んで次の文節へ |
@@ -31,20 +32,23 @@ Kotoha は Linux の Fcitx5 で動く日本語入力です。入力しながら�
 | Ctrl+Backspace | 直前の確定を取り消す |
 | Ctrl+Delete | 選択中の候補の学習を消す |
 
-配色、文字サイズ、候補ウィンドウの動き、ライブ変換や学習の有無は `fcitx5-configtool` の Kotoha の設定で変えられます。配色は既定でシステムの明暗に合わせます。
+設定は `~/.config/kotoha/kotoha.conf` に書きます。項目は [packaging/kotoha.conf](packaging/kotoha.conf) を参照してください。配色は既定でシステムの明暗に合わせます。
+
+## 対応環境
+
+input-method-v2 に対応したコンポジタで動きます。Hyprland と labwc で動作を確認しています。GNOME と KDE Plasma には対応していません。X11 アプリには XIM で入力します。
 
 ## インストール（Arch Linux）
 
-[Blood](https://github.com/anomalyco/blood) 0.0.22 と、`data/` に辞書データ、`data/models/` にモデルを用意します。
+`data/` に辞書データ、`data/models/` にモデルを用意します。
 
 ```sh
 cd packaging/arch
 makepkg -si
-fcitx5 -rd
-/usr/lib/kotoha/switch
+kotoha-ime --replace
 ```
 
-最後のコマンドは、Mozc 系の入力方式を Kotoha に置き換えます。`/usr/lib/kotoha/switch --undo` で元に戻せます。以前のバージョンで選び直した候補は、次のコマンドで引き継げます。
+`--replace` は、動いている Fcitx5 を終了して入れ替わります。ログイン時に起動するには、コンポジタの自動起動に `kotoha-ime` を加え、Fcitx5 の起動を外してください。0.x で選び直した候補は、次のコマンドで引き継げます。
 
 ```sh
 /usr/lib/kotoha/import-history
@@ -61,20 +65,19 @@ fcitx5 -rd
 ## 開発
 
 ```sh
-make            # アドオン、エンジン、辞書
+make            # 入力メソッド、エンジン、辞書
 make test       # 単体テストとキー操作のテスト
-make e2e        # 独立した画面で Fcitx5 を動かす通しテスト（labwc が必要）
+make e2e        # 独立した画面で動かす通しテスト（labwc が必要）
 ```
 
 | ディレクトリ | 言語 | 役割 |
 | --- | --- | --- |
-| `blood/` | Blood | ローマ字からかなへの変換 |
-| `engine/` | Rust、アセンブリ、C | 辞書、変換、学習、入力の状態管理 |
-| `panel/` | C | 候補ウィンドウ（Wayland、X11） |
-| `fcitx/` | C++ | Fcitx5 との接続 |
-
-`fcitx/kotoha.cpp` だけが C++ なのは、Fcitx5 のアドオンが C++ のクラスとして読み込まれるためです。
+| `front/` | C | Wayland と XIM の入力メソッド本体 |
+| `panel/` | C | 候補ウィンドウ |
+| `engine/` | Rust | ローマ字、辞書、変換、学習、入力の状態管理 |
+| `engine/asm/` | アセンブリ | 変換の最短経路計算（AVX2） |
+| `engine/csrc/` | C | 言語モデルの呼び出し |
 
 ## ライセンス
 
-MIT ライセンスです。辞書データと同梱した第三者のコードについては [data/overlays/THIRD_PARTY_NOTICES.md](data/overlays/THIRD_PARTY_NOTICES.md) と `fcitx/third_party/` の各ファイルを参照してください。
+MIT ライセンスです。辞書データと同梱した第三者のコードについては [data/overlays/THIRD_PARTY_NOTICES.md](data/overlays/THIRD_PARTY_NOTICES.md) と `front/protocols/` の各ファイルを参照してください。

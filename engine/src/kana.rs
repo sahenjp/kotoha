@@ -1,25 +1,34 @@
-//! Kana helpers and the binding to the Blood romaji engine.
+//! Romaji input and kana helpers.
 
-unsafe extern "C" {
-    fn kotoha_kana_step(keys: *const u8, len: usize, last: u32, out: *mut u8, cap: usize) -> u32;
-}
+/// `keys kana` lines.
+const TABLE: &str = include_str!("romaji.txt");
 
+#[derive(Debug, PartialEq)]
 pub enum Step {
     Wait,
     Emit { used: usize, kana: String },
 }
 
-/// Converts the first complete unit of `keys`. `last` flushes a trailing `n`.
+fn rows() -> impl Iterator<Item = (&'static [u8], &'static str)> {
+    TABLE.lines().filter_map(|l| l.split_once(' ')).map(|(k, v)| (k.as_bytes(), v))
+}
+
+/// Converts the first complete unit of `keys`, longest match first.
+/// `last` means no more keys are coming, which flushes a trailing `n`.
 pub fn step(keys: &[u8], last: bool) -> Step {
-    let mut out = [0u8; 32];
-    // SAFETY: both slices are valid for the call and do not overlap.
-    let r = unsafe {
-        kotoha_kana_step(keys.as_ptr(), keys.len(), last as u32, out.as_mut_ptr(), out.len())
-    };
-    let (used, len) = ((r >> 8) as usize, (r & 255) as usize);
-    match std::str::from_utf8(&out[..len]) {
-        Ok(s) if used > 0 && len > 0 => Step::Emit { used, kana: s.to_owned() },
-        _ => Step::Wait,
+    let Some(&first) = keys.first() else { return Step::Wait };
+    if !last && rows().any(|(k, _)| k.len() > keys.len() && k.starts_with(keys)) {
+        return Step::Wait;
+    }
+    let emit = |used, kana: &str| Step::Emit { used, kana: kana.to_owned() };
+    if let Some((k, v)) = rows().filter(|(k, _)| keys.starts_with(k)).max_by_key(|(k, _)| k.len()) {
+        return emit(k.len(), v);
+    }
+    let consonant = first.is_ascii_lowercase() && !b"aiueo".contains(&first);
+    match keys.get(1) {
+        _ if first == b'n' => emit(1, "ん"),
+        Some(&c) if consonant && (c == first || (first, c) == (b't', b'c')) => emit(1, "っ"),
+        _ => emit(1, &char::from(first).to_string()),
     }
 }
 
@@ -120,4 +129,35 @@ pub fn decode(k: &[u8]) -> String {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn romaji() {
+        for (keys, last, want) in [
+            ("kyouhaiitenki", false, "きょうはいいてんき"),
+            ("toukyouto", false, "とうきょうと"),
+            ("fairu", false, "ふぁいる"),
+            ("hon", false, "ほn"),
+            ("hon", true, "ほん"),
+            ("honnya", false, "ほんや"),
+            ("hon'ya", false, "ほんや"),
+            ("kinyou", false, "きにょう"),
+            ("kantan", true, "かんたん"),
+            ("kitte", false, "きって"),
+            ("matcha", false, "まっちゃ"),
+            ("zasshi", false, "ざっし"),
+            ("xtu", false, "っ"),
+            ("kak", false, "かk"),
+            ("kyouhak", true, "きょうはk"),
+            ("1ko", false, "1こ"),
+            ("a-,.", false, "あー、。"),
+            ("[a]", false, "「あ」"),
+        ] {
+            assert_eq!(spell(keys, last), want, "{keys}");
+        }
+    }
 }
