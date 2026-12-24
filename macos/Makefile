@@ -43,7 +43,7 @@ $(B)/%/libkotoha.a: $(RUST)
 
 $(B)/%/kotoha: $(RUST) $(B)/%/llama/lib/libllama.a
 	cd .. && LLAMA_LIB=$(abspath $(B)/$*/llama/lib) LLAMA_INCLUDE=$(abspath $(B)/$*/llama/include) \
-	    cargo rustc --locked --release --bin kotoha --target $(T_$*) --target-dir target/macos/model -- \
+	    cargo rustc --locked --release -p kotoha --bin kotoha --target $(T_$*) --target-dir target/macos/model -- \
 	    -C link-args="-lggml-cpu $(GPU_$*) -lc++ -framework Foundation -framework Accelerate"
 	cp $(B)/model/$(T_$*)/release/kotoha $@
 
@@ -58,7 +58,7 @@ $(B)/%/Kotoha.bin: $(SRC) $(HEADERS) $(B)/%/libkotoha.a
 	cd .. && cargo run --locked --release --no-default-features --bin kotoha -- build data target/kotoha.dict
 
 $(IN)/_CodeSignature/CodeResources: $(ARCHS:%=$(B)/%/Kotoha.bin) $(ARCHS:%=$(B)/%/kotoha) ../target/kotoha.dict Info.plist \
-    $(wildcard *.pdf *.icns *.lproj/*) ../packaging/kotoha.conf
+    $(wildcard *.pdf *.icns *.lproj/*) ../packaging/kotoha.conf $(MODEL) ../LICENSE ../data/overlays/THIRD_PARTY_NOTICES.md
 	rm -rf $(APP)
 	mkdir -p $(IN)/MacOS $(IN)/Helpers $(IN)/Resources
 	sed 's/@VERSION@/$(VERSION)/; s/@MINIMUM@/$(MACOSX_DEPLOYMENT_TARGET)/' Info.plist > $(IN)/Info.plist
@@ -83,7 +83,7 @@ desktop: $(B)/desktop
 
 $(B)/desktop: test/desktop.m
 	mkdir -p $(B)
-	clang $(FLAGS) -fobjc-arc $< -o $@ -framework Cocoa -framework Carbon
+	clang $(ARCHS:%=-arch %) $(FLAGS) -fobjc-arc $< -o $@ -framework Cocoa -framework Carbon
 
 .PHONY: all desktop
 .SECONDARY:

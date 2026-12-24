@@ -119,6 +119,10 @@ int main(void) {
         ok &= check("ax\b\r", @"あ");
 
         clear();
+        type("hashi \r");
+        NSString *first = [view.string copy];
+
+        clear();
         type("hashi");
         capture("typing");
         type(" ");
@@ -127,8 +131,8 @@ int main(void) {
         capture("second");
         type("\r");
         NSString *second = view.string;
-        bool other = [@[ @"橋", @"箸", @"端" ] containsObject:second] && !view.hasMarkedText;
-        printf("%s second candidate: [%s]\n", other ? "ok  " : "FAIL", second.UTF8String);
+        bool other = [@[ @"橋", @"箸", @"端" ] containsObject:second] && ![second isEqualToString:first] && !view.hasMarkedText;
+        printf("%s second candidate: [%s] -> [%s]\n", other ? "ok  " : "FAIL", first.UTF8String, second.UTF8String);
         ok &= other;
 
         clear();
@@ -141,6 +145,12 @@ int main(void) {
         press(kVK_ANSI_K, @"\x0b", NSEventModifierFlagControl, @"k");
         type("\r");
         ok &= expect("Control-K", @"ニホンゴ");
+
+        clear();
+        type("a");
+        press(kVK_ANSI_S, @"s", NSEventModifierFlagCommand, @"s");
+        pump(0.4);
+        ok &= expect("Command-S", @"あ");
 
         // Leaving Japanese input commits what is there.
         clear();

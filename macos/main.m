@@ -61,14 +61,17 @@ static int install(void) {
     }
     NSDictionary *mine = @{(__bridge NSString *)kTISPropertyBundleID : NSBundle.mainBundle.bundleIdentifier};
     NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)mine, true));
+    int enabled = 0;
     for (id source in sources) {
         TISInputSourceRef s = (__bridge TISInputSourceRef)source;
         if (TISGetInputSourceProperty(s, kTISPropertyInputSourceIsEnableCapable) != kCFBooleanTrue) continue;
         status = TISEnableInputSource(s);
         printf("%s: %d\n", [(__bridge NSString *)TISGetInputSourceProperty(s, kTISPropertyInputSourceID) UTF8String],
                (int)status);
+        if (status) return 1;
+        enabled++;
     }
-    return sources.count ? 0 : 1;
+    return enabled ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
@@ -82,7 +85,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         NSBundle *bundle = NSBundle.mainBundle;
-        static IMKServer *server;
+        static IMKServer *server __attribute__((unused));
         server = [[IMKServer alloc] initWithName:[bundle objectForInfoDictionaryKey:@"InputMethodConnectionName"]
                                 bundleIdentifier:bundle.bundleIdentifier];
         [NSApp run];

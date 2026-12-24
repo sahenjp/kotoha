@@ -108,6 +108,11 @@ static uint32_t shortcut(uint32_t sym) {
     }
     if (roman) return NO;
     uint32_t mods = modifiers(event), sym = symbol(event, mods);
+    // Menu shortcuts act on the finished text.
+    if (mods & COMMAND) {
+        [self commitComposition:client];
+        return NO;
+    }
     if (!kt_session_active(_session)) {
         [self look:client];
     } else if ((mods & ~SHIFT) == CONTROL && shortcut(sym)) {
