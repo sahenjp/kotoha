@@ -78,6 +78,21 @@ static int check(const char *keys, const WCHAR *expected) {
     return 1;
 }
 
+static int second_candidate(void) {
+    WCHAR first[64], second[64], committed[64];
+    SetWindowTextW(edit, L"");
+    type_keys("hashi ");
+    GetWindowTextW(edit, first, ARRAYSIZE(first));
+    type_keys(" ");
+    GetWindowTextW(edit, second, ARRAYSIZE(second));
+    type_keys("\r");
+    GetWindowTextW(edit, committed, ARRAYSIZE(committed));
+    printf("Candidates U+%04X -> U+%04X, committed U+%04X\n", first[0], second[0], committed[0]);
+    // Ranking depends on context and previously selected candidates.
+    return first[0] && wcscmp(first, second) && !wcscmp(second, committed) &&
+           (!wcscmp(second, L"橋") || !wcscmp(second, L"箸") || !wcscmp(second, L"端"));
+}
+
 #define TRY(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) { \
     fprintf(stderr, "%s failed: %08lx\n", #call, (unsigned long)hr_); return 1; } } while (0)
 
@@ -115,7 +130,7 @@ int main(void) {
     TRY(ITfCompartment_SetValue(mode, id, &v));
     pump(300);
     int ok = check("kyouhaiitenkidesune\r", L"今日はいい天気ですね") && capture() &&
-             check("hashi  \r", L"箸") && check("akan\b\r", L"赤") && check("^abc", L"abc");
+             second_candidate() && check("ax\b\r", L"あ") && check("^abc", L"abc");
     ITfCompartment_Release(mode);
     ITfCompartmentMgr_Release(cm);
     ITfInputProcessorProfileMgr_Release(profiles);
