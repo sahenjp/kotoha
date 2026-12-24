@@ -1,0 +1,95 @@
+name: Windows
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: google/mozc
+          ref: 3ad5dc3e78f4104d9ce24ab573eb0767ce87052d
+          sparse-checkout: |
+            src/data/dictionary_oss
+            src/data/rules
+          path: mozc
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: b13368
+          sparse-checkout: |
+            include
+            ggml/include
+          path: headers
+      - name: Prepare compiler and runtime
+        run: |
+          rustup target add x86_64-pc-windows-gnullvm
+          curl -fLsS --retry 3 -o llvm.tar.xz https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
+          echo '7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be  llvm.tar.xz' | sha256sum -c -
+          mkdir compiler
+          tar -xf llvm.tar.xz -C compiler --strip-components=1
+          curl -fLsS --retry 3 -o llama.zip https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-win-vulkan-x64.zip
+          echo '77549767d85ad0fa04d8c5823394baad7b24ee032e2f444b065c65d51e125a07  llama.zip' | sha256sum -c -
+          unzip -qj llama.zip '*.dll' -d runtime
+          cp headers/ggml/include/*.h headers/include/
+          curl -fLsS --retry 3 -o kotoha-ultra-90m-v1-Q8_0.gguf https://github.com/sahenjp/kotoha/releases/download/v0.1.0-14/kotoha-ultra-90m-v1-Q8_0.gguf
+          echo '221edf0a1546bb2471c6d6d74c5631b0883dca9338e3449537df44025984e0ee  kotoha-ultra-90m-v1-Q8_0.gguf' | sha256sum -c -
+      - name: Build dictionary and Windows binaries
+        run: |
+          mkdir data/mozc_oss
+          cp mozc/src/data/dictionary_oss/*.txt mozc/src/data/rules/*.def data/mozc_oss/
+          cargo run --locked --release --no-default-features --bin kotoha -- build data target/kotoha.dict
+          make -C windows stage desktop MINGW="$PWD/compiler" LLAMA="$PWD/runtime" LLAMA_INCLUDE="$PWD/headers/include" MODEL="$PWD/kotoha-ultra-90m-v1-Q8_0.gguf"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-test
+          retention-days: 1
+          path: |
+            target/windows/Kotoha/
+            target/windows/desktop*.exe
+
+  desktop:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-test
+      - name: Install and check both COM registrations
+        run: |
+          $p = Start-Process .\Kotoha\kotoha-ime.exe -ArgumentList '--install' -Verb RunAs -Wait -PassThru
+          if ($p.ExitCode) { throw "Install failed ($($p.ExitCode))" }
+          foreach ($bits in 64,32) {
+            reg query 'HKCR\CLSID\{2ce1c725-492e-4ddc-839c-684d64a2b381}\InprocServer32' /ve /reg:$bits
+            if ($LASTEXITCODE) { throw "Missing $bits-bit TIP" }
+          }
+      - name: Exercise both desktop clients
+        run: |
+          Start-Process "$env:ProgramFiles\Kotoha\kotoha-ime.exe"
+          Start-Sleep 3
+          $failed = @()
+          foreach ($bits in 64,32) {
+            & ".\desktop$bits.exe"
+            if ($LASTEXITCODE) { $failed += $bits }
+          }
+          if ($failed) { throw "Desktop failure ($failed)" }
+      - name: Uninstall
+        if: always()
+        run: |
+          $p = Start-Process .\Kotoha\kotoha-ime.exe -ArgumentList '--uninstall' -Verb RunAs -Wait -PassThru
+          if ($p.ExitCode) { throw "Uninstall failed ($($p.ExitCode))" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-screenshots
+          path: desktop*.bmp
+          if-no-files-found: error
