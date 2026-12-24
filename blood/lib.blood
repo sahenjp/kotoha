@@ -1,0 +1,437 @@
+/// Romaji to kana, one longest match at a time.
+namespace kana
+
+/// Sorted `key kana` lines. Bytes sort in key order.
+const TABLE: str = """
+! ！
+, 、
+- ー
+. 。
+/ ・
+? ？
+[ 「
+] 」
+a あ
+ba ば
+be べ
+bi び
+bo ぼ
+bu ぶ
+bya びゃ
+bye びぇ
+byi びぃ
+byo びょ
+byu びゅ
+ca か
+ce せ
+cha ちゃ
+che ちぇ
+chi ち
+cho ちょ
+chu ちゅ
+ci し
+co こ
+cu く
+cya ちゃ
+cye ちぇ
+cyi ちぃ
+cyo ちょ
+cyu ちゅ
+d'i でぃ
+d'u どぅ
+da だ
+de で
+dha でゃ
+dhe でぇ
+dhi でぃ
+dho でょ
+dhu でゅ
+di ぢ
+do ど
+du づ
+dwa どぁ
+dwe どぇ
+dwi どぃ
+dwo どぉ
+dwu どぅ
+dya ぢゃ
+dye ぢぇ
+dyi ぢぃ
+dyo ぢょ
+dyu ぢゅ
+e え
+fa ふぁ
+fe ふぇ
+fi ふぃ
+fo ふぉ
+fu ふ
+fwa ふぁ
+fwe ふぇ
+fwi ふぃ
+fwo ふぉ
+fwu ふぅ
+fya ふゃ
+fye ふぇ
+fyi ふぃ
+fyo ふょ
+fyu ふゅ
+ga が
+ge げ
+gi ぎ
+go ご
+gu ぐ
+gwa ぐぁ
+gwe ぐぇ
+gwi ぐぃ
+gwo ぐぉ
+gwu ぐぅ
+gya ぎゃ
+gye ぎぇ
+gyi ぎぃ
+gyo ぎょ
+gyu ぎゅ
+ha は
+he へ
+hi ひ
+ho ほ
+hu ふ
+hya ひゃ
+hye ひぇ
+hyi ひぃ
+hyo ひょ
+hyu ひゅ
+i い
+ja じゃ
+je じぇ
+ji じ
+jo じょ
+ju じゅ
+jya じゃ
+jye じぇ
+jyi じぃ
+jyo じょ
+jyu じゅ
+ka か
+ke け
+ki き
+ko こ
+ku く
+kwa くぁ
+kwe くぇ
+kwi くぃ
+kwo くぉ
+kwu くぅ
+kya きゃ
+kye きぇ
+kyi きぃ
+kyo きょ
+kyu きゅ
+la ぁ
+le ぇ
+li ぃ
+lka ゕ
+lke ゖ
+ln ん
+lo ぉ
+ltsu っ
+ltu っ
+lu ぅ
+lwa ゎ
+lya ゃ
+lye ぇ
+lyi ぃ
+lyo ょ
+lyu ゅ
+ma ま
+me め
+mi み
+mo も
+mu む
+mya みゃ
+mye みぇ
+myi みぃ
+myo みょ
+myu みゅ
+n' ん
+na な
+ne ね
+ni に
+nn ん
+no の
+nu ぬ
+nya にゃ
+nye にぇ
+nyi にぃ
+nyo にょ
+nyu にゅ
+o お
+pa ぱ
+pe ぺ
+pi ぴ
+po ぽ
+pu ぷ
+pya ぴゃ
+pye ぴぇ
+pyi ぴぃ
+pyo ぴょ
+pyu ぴゅ
+qa くぁ
+qe くぇ
+qi くぃ
+qo くぉ
+qu く
+ra ら
+re れ
+ri り
+ro ろ
+ru る
+rya りゃ
+rye りぇ
+ryi りぃ
+ryo りょ
+ryu りゅ
+sa さ
+se せ
+sha しゃ
+she しぇ
+shi し
+sho しょ
+shu しゅ
+si し
+so そ
+su す
+swa すぁ
+swe すぇ
+swi すぃ
+swo すぉ
+swu すぅ
+sya しゃ
+sye しぇ
+syi しぃ
+syo しょ
+syu しゅ
+t'i てぃ
+t'u とぅ
+ta た
+te て
+tha てゃ
+the てぇ
+thi てぃ
+tho てょ
+thu てゅ
+ti ち
+to と
+tsa つぁ
+tse つぇ
+tsi つぃ
+tso つぉ
+tsu つ
+tu つ
+twa とぁ
+twe とぇ
+twi とぃ
+two とぉ
+twu とぅ
+tya ちゃ
+tye ちぇ
+tyi ちぃ
+tyo ちょ
+tyu ちゅ
+u う
+va ゔぁ
+ve ゔぇ
+vi ゔぃ
+vo ゔぉ
+vu ゔ
+vya ゔゃ
+vye ゔぇ
+vyi ゔぃ
+vyo ゔょ
+vyu ゔゅ
+wa わ
+we うぇ
+wha うぁ
+whe うぇ
+whi うぃ
+who うぉ
+whu う
+wi うぃ
+wo を
+wu う
+wye ゑ
+wyi ゐ
+xa ぁ
+xe ぇ
+xi ぃ
+xka ゕ
+xke ゖ
+xn ん
+xo ぉ
+xtsu っ
+xtu っ
+xu ぅ
+xwa ゎ
+xya ゃ
+xye ぇ
+xyi ぃ
+xyo ょ
+xyu ゅ
+ya や
+ye いぇ
+yo よ
+yu ゆ
+z, ‥
+z- 〜
+z. …
+z/ ・
+z[ 『
+z] 』
+za ざ
+ze ぜ
+zh ←
+zi じ
+zj ↓
+zk ↑
+zl →
+zo ぞ
+zu ず
+zya じゃ
+zye じぇ
+zyi じぃ
+zyo じょ
+zyu じゅ
+~ 〜
+"""
+
+/// One conversion step over the unconverted keystrokes.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// More keys could still extend this input.
+    Wait
+    /// Replace `used` key bytes with the table bytes `from..to`.
+    Emit { used: u64, from: u64, to: u64 }
+    /// Pass one key through unchanged.
+    Raw
+}
+
+priv fn is_vowel(c: u8) -> bool { c == 'a' || c == 'i' || c == 'u' || c == 'e' || c == 'o' }
+
+priv fn is_consonant(c: u8) -> bool { c >= 'a' && c <= 'z' && !is_vowel(c) }
+
+/// Length of the common prefix of the key at `at` and `keys`.
+priv fn shared(t: str, at: u64, keys: [u8]) -> u64 {
+    let n: u64 = 0
+    while n < keys.len() && at + n < t.len() && t.byte(at + n) == keys[n] && t.byte(at + n) != ' ' { n += 1 }
+    n
+}
+
+/// Finds the longest kana match. `last` means no more keys are coming.
+pub fn step(keys: [u8], last: bool) -> Step {
+    if keys.len() == 0 { return .Wait }
+    let t = TABLE
+    let best = Step.Raw
+    let best_len: u64 = 0
+    let at: u64 = 0
+    while at < t.len() {
+        let n = shared(t, at, keys)
+        let sp = at
+        while sp < t.len() && t.byte(sp) != ' ' && t.byte(sp) != '\n' { sp += 1 }
+        let end = sp
+        while end < t.len() && t.byte(end) != '\n' { end += 1 }
+        if sp > at && n > 0 {
+            if n == keys.len() && at + n < sp && !last { return .Wait }
+            if at + n == sp && n > best_len {
+                best_len = n
+                best = .Emit { used: n, from: sp + 1, to: end }
+            }
+        }
+        at = end + 1
+    }
+    if best_len > 0 { return best }
+    if keys[0] == 'n' { return special(t, b"xn", 1) }
+    if keys.len() > 1 && is_consonant(keys[0]) {
+        if keys[0] == keys[1] || (keys[0] == 't' && keys[1] == 'c') { return special(t, b"xtu", 1) }
+    }
+    .Raw
+}
+
+/// Emits the kana stored under `key` while consuming `used` typed keys.
+priv fn special(t: str, key: [u8], used: u64) -> Step {
+    let at: u64 = 0
+    while at < t.len() {
+        let end = at
+        while end < t.len() && t.byte(end) != '\n' { end += 1 }
+        if shared(t, at, key) == key.len() && at + key.len() < end && t.byte(at + key.len()) == ' ' {
+            return .Emit { used: used, from: at + key.len() + 1, to: end }
+        }
+        at = end + 1
+    }
+    .Raw
+}
+
+/// C entry point. Returns `used << 8 | kana bytes`, or 0 to wait for more keys.
+@export("kotoha_kana_step")
+pub fn kana_step(keys: [u8], last: u32, mut out: [u8]) -> u32 {
+    match step(keys, last != 0) {
+        .Wait => 0
+        .Raw => {
+            if out.len() == 0 { return 0 }
+            out[0] = keys[0]
+            257
+        }
+        .Emit { used, from, to } => {
+            let t = TABLE
+            if to - from > out.len() { return 0 }
+            for i in 0..(to - from) { out[i] = t.byte(from + i) }
+            (used * 256 + (to - from)).to_u32()
+        }
+    }
+}
+
+priv fn spell(keys: str, last: bool) -> str {
+    let k = std.bytes.of_str(keys)
+    let t = TABLE
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < k.len() {
+        match step(k[at..k.len()], last) {
+            .Wait => { out.push_bytes(k[at..k.len()]); at = k.len() }
+            .Raw => { out.push_byte(k[at]); at += 1 }
+            .Emit { used, from, to } => { out.push_str(t[from..to]); at += used }
+        }
+    }
+    out.to_str() ?? "?"
+}
+
+test "plain words" {
+    assert spell("kyouhaiitenki", false) == "きょうはいいてんき"
+    assert spell("toukyouto", false) == "とうきょうと"
+    assert spell("fairu", false) == "ふぁいる"
+}
+
+test "n needs a following key unless input ended" {
+    assert spell("hon", false) == "ほn"
+    assert spell("hon", true) == "ほん"
+    assert spell("honnya", false) == "ほんや"
+    assert spell("hon'ya", false) == "ほんや"
+    assert spell("kinyou", false) == "きにょう"
+    assert spell("kantan", true) == "かんたん"
+}
+
+test "doubled consonants" {
+    assert spell("kitte", false) == "きって"
+    assert spell("matcha", false) == "まっちゃ"
+    assert spell("zasshi", false) == "ざっし"
+    assert spell("xtu", false) == "っ"
+}
+
+test "unfinished and unknown keys survive" {
+    assert spell("kak", false) == "かk"
+    assert spell("kyouhak", true) == "きょうはk"
+    assert spell("1ko", false) == "1こ"
+}
+
+test "punctuation" {
+    assert spell("a-,.", false) == "あー、。"
+    assert spell("[a]", false) == "「あ」"
+}

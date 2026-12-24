@@ -1,0 +1,317 @@
+//! Key-level tests against the real dictionary, without the language model.
+//!
+//! Build it first: `cargo run --release -- build data target/kotoha.dict`.
+
+use kotoha::{
+    dict::Dict,
+    learn::Memory,
+    session::{Config, Engine, Key, Mods, Session, Style, View},
+    worker::Worker,
+};
+
+struct Desk {
+    e: Engine,
+    s: Session,
+    /// Application text, as commits and deletions would leave it.
+    text: String,
+    passed: Vec<Key>,
+}
+
+impl Desk {
+    fn new() -> Self {
+        let path = std::env::var("KOTOHA_DICT").unwrap_or("../target/kotoha.dict".into());
+        let dict = Dict::open(path.as_ref()).expect("build target/kotoha.dict before testing");
+        let config = Config { neural: false, ..Config::default() };
+        let e = Engine { dict, memory: Memory::default(), worker: Worker::new(vec![]), config };
+        Self { e, s: Session::default(), text: String::new(), passed: vec![] }
+    }
+
+    /// Types literal characters and `<names>`; `S-` and `C-` add modifiers.
+    fn keys(&mut self, script: &str) -> &mut Self {
+        let mut rest = script;
+        while let Some(c) = rest.chars().next() {
+            let (key, mods);
+            if let Some((name, tail)) = rest.strip_prefix('<').and_then(|r| r.split_once('>')) {
+                rest = tail;
+                mods = Mods { shift: name.contains("S-"), ctrl: name.contains("C-"), other: false };
+                key = match name.trim_start_matches("C-").trim_start_matches("S-") {
+                    "sp" => Key::Space,
+                    "cr" => Key::Enter,
+                    "esc" => Key::Escape,
+                    "bs" => Key::Backspace,
+                    "del" => Key::Delete,
+                    "l" => Key::Left,
+                    "r" => Key::Right,
+                    "up" => Key::Up,
+                    "dn" => Key::Down,
+                    "tab" => Key::Tab,
+                    "home" => Key::Home,
+                    n if n.starts_with('F') => Key::F(n[1..].parse().unwrap()),
+                    n => Key::Char(n.chars().next().unwrap()),
+                };
+            } else {
+                rest = &rest[c.len_utf8()..];
+                (key, mods) = (Key::Char(c), Mods::default());
+            }
+            if !self.s.key(&mut self.e, key, mods) {
+                self.passed.push(key);
+            }
+            let v = self.view();
+            for _ in 0..v.delete {
+                self.text.pop();
+            }
+            self.text.push_str(&v.commit);
+        }
+        self
+    }
+
+    fn view(&self) -> View {
+        self.s.view(&self.e)
+    }
+
+    fn shown(&self) -> String {
+        self.view().spans.iter().map(|s| s.0.as_str()).collect()
+    }
+
+    fn focus(&self) -> String {
+        self.view().spans.iter().filter(|s| s.1 == Style::Focus).map(|s| s.0.as_str()).collect()
+    }
+}
+
+fn commit(keys: &str) -> String {
+    Desk::new().keys(keys).keys("<cr>").text.clone()
+}
+
+#[test]
+fn live_conversion_commits_what_is_shown() {
+    let mut d = Desk::new();
+    d.keys("kyouhaiitenkidesune");
+    let shown = d.shown();
+    assert_eq!(shown, "今日はいい天気ですね");
+    assert_eq!(d.keys("<cr>").text, shown);
+    assert!(!d.s.active());
+    assert!(d.view().spans.is_empty());
+}
+
+#[test]
+fn romaji_is_never_guessed_to_be_english() {
+    // These were mangled into Latin fragments by the previous engine.
+    assert_eq!(commit("madatukatteinai"), "まだ使っていない");
+    assert_eq!(commit("de-tasettoiru"), "データセットいる");
+    assert_eq!(commit("made"), "まで");
+    for word in ["are", "to", "no", "on", "same"] {
+        let t = commit(word);
+        assert!(!t.is_ascii(), "{word} became {t}");
+    }
+}
+
+#[test]
+fn unfinished_keys_stay_visible() {
+    let mut d = Desk::new();
+    d.keys("hon");
+    assert_eq!(d.shown(), "ほn");
+    d.keys("<cr>");
+    assert_eq!(d.text, "本");
+}
+
+#[test]
+fn english_words() {
+    assert_eq!(commit("github"), "GitHub");
+    assert_eq!(commit("kyouhaAPIwotsukau"), "今日はAPIを使う");
+    assert_eq!(commit("Rustdekaku"), "Rustで書く");
+    assert_eq!(commit("Hello"), "Hello");
+}
+
+#[test]
+fn numbers_keep_their_punctuation() {
+    assert_eq!(commit("3.14"), "3.14");
+    assert_eq!(commit("1,000"), "1,000");
+    assert_eq!(commit("10:30"), "10:30");
+}
+
+#[test]
+fn backspace_edits_kana_then_leaves() {
+    let mut d = Desk::new();
+    d.keys("kya<bs>");
+    assert_eq!(d.shown(), "き");
+    d.keys("<bs>");
+    assert!(!d.s.active());
+    d.keys("<bs>");
+    assert_eq!(d.passed, [Key::Backspace]);
+}
+
+#[test]
+fn caret_editing_inserts_in_the_middle() {
+    let mut d = Desk::new();
+    d.keys("aue<l><l>");
+    assert_eq!((d.shown().as_str(), d.view().caret), ("あうえ", 1));
+    d.keys("i");
+    assert_eq!((d.shown().as_str(), d.view().caret), ("あいうえ", 2));
+    d.keys("<bs>");
+    assert_eq!(d.shown(), "あうえ");
+}
+
+#[test]
+fn space_opens_candidates_without_changing_text() {
+    let mut d = Desk::new();
+    d.keys("kisha");
+    let before = d.shown();
+    d.keys("<sp>");
+    let v = d.view();
+    assert_eq!(d.focus(), before);
+    assert_eq!(v.pick, 0);
+    assert!(v.cands.len() > 3 && v.cands.len() <= 9, "{:?}", v.cands);
+    let second = v.cands[1].0.clone();
+    d.keys("<sp><cr>");
+    assert_eq!(d.text, second);
+}
+
+#[test]
+fn shift_space_and_escape_walk_back() {
+    let mut d = Desk::new();
+    d.keys("kisha<sp><sp><sp><S-sp>");
+    assert_eq!(d.view().pick, 1);
+    d.keys("<esc>");
+    assert!(d.view().cands.is_empty() && d.s.active());
+    d.keys("<esc>");
+    assert!(!d.s.active());
+    assert_eq!(d.text, "");
+}
+
+#[test]
+fn digits_pick_a_candidate() {
+    let mut d = Desk::new();
+    d.keys("kisha<sp>");
+    let third = d.view().cands[2].0.clone();
+    d.keys("3");
+    assert_eq!(d.text, third);
+}
+
+#[test]
+fn digits_type_when_no_window_is_open() {
+    assert_eq!(commit("dai3kai"), "第3回");
+}
+
+#[test]
+fn phrases_can_be_resized() {
+    let mut d = Desk::new();
+    d.keys("kyouhaisha<sp>");
+    let whole = d.shown();
+    let was = d.focus();
+    d.keys("<S-l>");
+    assert_ne!(d.focus(), was, "from {whole}");
+    let n = d.view().spans.len();
+    assert!(n >= 2);
+    d.keys("<r>");
+    assert_ne!(d.view().spans[0].1, Style::Focus);
+    d.keys("<cr>");
+    assert!(!d.text.is_empty());
+}
+
+#[test]
+fn function_keys_change_script() {
+    assert_eq!(commit("tesuto<F6>"), "てすと");
+    assert_eq!(commit("nihongo<F7>"), "ニホンゴ");
+    assert_eq!(commit("tesuto<F8>"), "ﾃｽﾄ");
+    assert_eq!(commit("abc<F9>"), "ａｂｃ");
+    assert_eq!(commit("abc<F10>"), "abc");
+    assert_eq!(commit("abc<F10><F10>"), "ABC");
+    assert_eq!(commit("abc<F10><F10><F10>"), "Abc");
+}
+
+#[test]
+fn typing_over_a_selection_commits_it() {
+    let mut d = Desk::new();
+    d.keys("ame<sp>");
+    let chosen = d.shown();
+    d.keys("ga");
+    assert_eq!(d.text, chosen);
+    assert_eq!(d.shown(), "が");
+}
+
+#[test]
+fn a_correction_is_remembered_once() {
+    let mut d = Desk::new();
+    d.keys("kisha<sp>");
+    let want = d.view().cands[2].0.clone();
+    d.keys("3");
+    d.text.clear();
+    d.s.forget_context();
+    d.keys("kisha<cr>");
+    assert_eq!(d.text, want);
+    d.text.clear();
+    d.keys("kisha<sp><C-del><esc><esc>");
+    d.keys("kisha<cr>");
+    assert_ne!(d.text, want);
+}
+
+#[test]
+fn accepting_a_conversion_teaches_nothing() {
+    let mut d = Desk::new();
+    d.keys("kyouhahare<cr>");
+    assert!(d.e.memory.hints("きょうははれ", "").is_empty());
+}
+
+#[test]
+fn private_fields_leave_no_trace() {
+    let mut d = Desk::new();
+    d.s.private = true;
+    d.keys("kisha<sp>3kisha<sp>3");
+    assert!(d.e.memory.hints("きしゃ", "").is_empty());
+    assert!(d.e.memory.predict("きし").is_none());
+}
+
+#[test]
+fn undo_restores_the_composition() {
+    let mut d = Desk::new();
+    d.keys("ohayou<cr>");
+    let t = d.text.clone();
+    assert!(!t.is_empty());
+    d.keys("<C-bs>");
+    assert_eq!(d.text, "");
+    assert_eq!(d.shown(), t);
+}
+
+#[test]
+fn tab_completes_a_repeated_phrase() {
+    let mut d = Desk::new();
+    d.keys("otsukaresamadesu<cr>otsukaresamadesu<cr>");
+    d.text.clear();
+    d.keys("otsuka");
+    let hint = d.view().hint;
+    assert!(!hint.is_empty());
+    d.keys("<tab><cr>");
+    assert_eq!(d.text, hint);
+}
+
+#[test]
+fn idle_keys_belong_to_the_application() {
+    let mut d = Desk::new();
+    d.keys("<cr><sp><esc><tab><C-c><l>");
+    assert_eq!(d.passed.len(), 6);
+    assert_eq!(d.text, "");
+}
+
+#[test]
+fn shortcuts_do_not_leak_while_composing() {
+    let mut d = Desk::new();
+    d.keys("ai<C-c>");
+    assert!(d.passed.is_empty() && d.s.active());
+}
+
+#[test]
+fn random_keys_never_panic() {
+    let mut d = Desk::new();
+    let names = "a i u k s t n y h A G 1 9 . , - / <sp> <S-sp> <cr> <esc> <bs> <C-bs> <del> <l> <r> <S-l> <S-r> \
+                 <up> <dn> <tab> <home> <F6> <F7> <F8> <F9> <F10> <C-del> <C-h> <C-n>";
+    let names: Vec<&str> = names.split_whitespace().collect();
+    let mut x = 11u64;
+    for _ in 0..6000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        d.keys(names[(x >> 33) as usize % names.len()]);
+        let v = d.view();
+        let n: usize = v.spans.iter().map(|s| s.0.chars().count()).sum();
+        assert!(v.caret <= n);
+        assert!(v.cands.is_empty() || v.pick < v.cands.len());
+    }
+}

@@ -1,58 +1,10 @@
 post_install() {
-    cat <<'EOF'
-Kotoha is installed, but Fcitx5 does not know about it yet:
-
-  1. Restart Fcitx5 so it loads /usr/lib/fcitx5/kotoha.so:
-       fcitx5 -rd
-  2. Add "Kotoha" in the Input Method tab of fcitx5-configtool.
-  3. For local AI conversion, enable it in kotoha-settings, select a model,
-     and restart Fcitx5.
-       kotoha-ultra-90m-v1-Q8_0.gguf (standard, ~99 MB)
-       kotoha-ultra-90m-v1-Q4_K_M.gguf (lightweight CPU model, ~62 MB)
-       kotoha-ultra-310m-v1-s3-Q8_0.gguf (high accuracy, ~333 MB)
-
-Conversion runs locally. Clipboard vocabulary is off by default.
-EOF
-    if [[ ! -f /usr/share/kotoha/mozc.kdict ]]; then
-        cat <<'EOF'
-
-NOTE: /usr/share/kotoha/mozc.kdict is missing, so Kotoha will start in a
-"dictionary not found" state. Generate or copy a compiled dictionary:
-
-  sudo install -Dm644 mozc.kdict /usr/share/kotoha/mozc.kdict
-  # or put it in ~/.local/share/kotoha/mozc.kdict
-EOF
-    fi
-    local -a checked_homes=(/home/*)
-    if [[ -d ${HOME:-} && ${HOME:-} != /home/* ]]; then
-        checked_homes+=("$HOME")
-    fi
-    local found=0 user_home
-    for user_home in "${checked_homes[@]}"; do
-        [[ -d $user_home ]] || continue
-        if [[ -e $user_home/.local/share/fcitx5/addon/kotoha.conf ]]; then
-            echo "WARNING: $user_home/.local/share/fcitx5/addon/kotoha.conf shadows /usr/lib/fcitx5/kotoha.so"
-            found=1
-        fi
-        if [[ -e $user_home/.local/lib/kotoha ]]; then
-            echo "WARNING: $user_home/.local/lib/kotoha shadows the packaged Kotoha libraries"
-            found=1
-        fi
-    done
-    if ((found)); then
-        echo "Remove those legacy user-level overrides so Fcitx5 loads /usr/lib/fcitx5/kotoha.so."
-    fi
+    echo 'Restart Fcitx5 (fcitx5 -rd), then add "Kotoha" in fcitx5-configtool.'
 }
 
 post_upgrade() {
-    post_install
-}
-
-post_remove() {
-    cat <<'EOF'
-Kotoha was removed. Your configuration and history were left in place:
-  ~/.config/kotoha/config.json
-  ~/.local/share/kotoha/history.db
-Delete them manually if you want a clean slate.
-EOF
+    echo 'Restart Fcitx5 to load the new version: fcitx5 -rd'
+    if (( $(vercmp "$2" 1.0.0) < 0 )); then
+        echo 'Bring over choices from an earlier version: /usr/lib/kotoha/import-history'
+    fi
 }

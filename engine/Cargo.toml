@@ -1,0 +1,24 @@
+[package]
+name = "kotoha"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Kotoha Japanese input engine"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "kotoha"
+path = "src/main.rs"
+
+[dependencies]
+memmap2 = "0.9"
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[features]
+default = ["neural"]
+neural = []

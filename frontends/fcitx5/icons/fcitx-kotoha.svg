@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <title>ことは あ</title>
-  <rect x="1" y="1" width="62" height="62" rx="14" fill="#164a69" stroke="#d9f4ff" stroke-width="2"/>
-  <path fill="none" stroke="white" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"
-        d="M13 19 Q31 20 48 15
-           M27 10 Q20 34 29 48
-           M41 23 C37 38 24 51 16 49 C6 46 15 29 34 28
-           C57 26 59 49 39 54"/>
-</svg>
