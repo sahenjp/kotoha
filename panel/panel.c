@@ -53,10 +53,9 @@ static PangoContext *context(void) {
         ctx = pango_font_map_create_context(pango_cairo_font_map_get_default());
         pango_context_set_language(ctx, pango_language_from_string("ja"));
         cairo_font_options_t *o = cairo_font_options_create();
-        // Popups move between scales, so whole-pixel hinting would jitter.
         cairo_font_options_set_antialias(o, CAIRO_ANTIALIAS_GRAY);
         cairo_font_options_set_hint_metrics(o, CAIRO_HINT_METRICS_OFF);
-        cairo_font_options_set_hint_style(o, CAIRO_HINT_STYLE_NONE);
+        cairo_font_options_set_hint_style(o, CAIRO_HINT_STYLE_SLIGHT);
         pango_cairo_context_set_font_options(ctx, o);
         cairo_font_options_destroy(o);
     }
@@ -128,7 +127,6 @@ static void clip(const char *text, int n, bool tail, char *out, size_t cap) {
     snprintf(out, cap, "%.*s", (int)(to - from), from);
 }
 
-#define NEAR 7
 #define WIDE 28
 #define NEAR_BYTES 256
 
@@ -162,16 +160,16 @@ static void preedit(const KtView *v, char *left, char *right, size_t cap) {
 }
 
 static Layout arrange(const KtView *v, const PanelStyle *s) {
-    double u = s->font / 16;
-    Layout l = {.unit = u, .row = 30 * u, .pad = 5 * u, .label = 27 * u, .gap = 22 * u, .list = v->n_cands > 0, .focus = -1};
+    double u = s->font / 14;
+    Layout l = {.unit = u, .row = 22 * u, .pad = 3 * u, .label = 20 * u, .gap = 14 * u, .list = v->n_cands > 0, .focus = -1};
     if (!l.list) {
-        l.row = 28 * u;
+        l.row = 24 * u;
         l.label = width_of("Tab", s, s->font * 0.69, 0) + 27 * u;
         bool hint = v->hint && *v->hint;
         if (s->compose) {
             char left[NEAR_BYTES], right[NEAR_BYTES];
             preedit(v, left, right, sizeof left);
-            l.row = 32 * u;
+            l.row = 26 * u;
             l.note = width_of(left, s, s->font, 0) + width_of(right, s, s->font, 0) + (hint ? 16 : 24) * u;
         }
         l.width = l.note + (hint ? l.label + width_of(v->hint, s, s->font * 0.94, MAX_TEXT * u) + 14 * u : 0);
@@ -184,16 +182,16 @@ static Layout arrange(const KtView *v, const PanelStyle *s) {
         text = fmax(text, width_of(v->cands[i].text, s, s->font, MAX_TEXT * u));
         l.note = fmax(l.note, width_of(v->cands[i].note, s, s->font * 0.72, 0));
     }
-    if (v->total > rows) l.foot = 21 * u;
-    for (int i = 0; i < v->n_spans && (v->n_spans > 1 || s->compose); i++)
+    if (v->total > rows) l.foot = 16 * u;
+    for (int i = 0; i < v->n_spans && s->compose; i++)
         if (v->spans[i].style == KT_FOCUS) l.focus = i;
-    l.width = l.pad * 2 + l.label + text + (l.note > 0 ? l.gap + l.note : 0) + 14 * u;
-    l.width = fmax(l.width, 128 * u);
+    l.width = l.pad * 2 + l.label + text + (l.note > 0 ? l.gap + l.note : 0) + 10 * u;
+    l.width = fmax(l.width, 76 * u);
     if (l.focus >= 0) {
         char left[NEAR_BYTES], right[NEAR_BYTES];
-        around(v, l.focus, s->compose ? WIDE : NEAR, left, right, sizeof left);
+        around(v, l.focus, WIDE, left, right, sizeof left);
         double size = s->font * 0.78;
-        l.head = 27 * u;
+        l.head = 22 * u;
         l.width = fmax(l.width, width_of(left, s, size, 0) + width_of(v->spans[l.focus].text, s, size, MAX_TEXT * u) +
                                     width_of(right, s, size, 0) + 38 * u);
     }
@@ -218,17 +216,17 @@ int panel_row_at(const KtView *v, const PanelStyle *s, double x, double y) {
 
 static void shadow(cairo_t *cr, const Layout *l, double r, bool dark) {
     // Stacked outlines fall off smoothly without a blur pass.
-    for (int i = PANEL_MARGIN - 2; i > 0; i--) {
+    for (int i = PANEL_MARGIN - 1; i > 0; i--) {
         double t = 1 - (double)i / PANEL_MARGIN;
-        box(cr, -i, -i + 3, l->width + 2 * i, l->height + 2 * i - 1, r + i);
-        fill(cr, (Color){0, 0, 0, (dark ? 0.075 : 0.028) * t * t});
+        box(cr, -i, -i + 1, l->width + 2 * i, l->height + 2 * i - 1, r + i);
+        fill(cr, (Color){0, 0, 0, (dark ? 0.10 : 0.045) * t * t});
     }
 }
 
 void panel_draw(cairo_t *cr, const KtView *v, const PanelStyle *s) {
     const Palette *p = s->dark ? &DARK : &LIGHT;
     Layout l = arrange(v, s);
-    double u = l.unit, r = (l.list ? 9 : 8) * u;
+    double u = l.unit, r = 6 * u;
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
     cairo_paint(cr);
@@ -258,7 +256,7 @@ void panel_draw(cairo_t *cr, const KtView *v, const PanelStyle *s) {
             cairo_restore(cr);
             return;
         }
-        box(cr, 8 * u, y - 8.5 * u, w, 17 * u, 4 * u);
+        box(cr, 8 * u, y - 7.5 * u, w, 15 * u, 3 * u);
         fill(cr, p->key);
         put(cr, "Tab", s, s->font * 0.69, PANGO_WEIGHT_MEDIUM, 0, p->dim, 13.5 * u, y, false);
         put(cr, v->hint, s, s->font * 0.94, PANGO_WEIGHT_NORMAL, MAX_TEXT * u, p->text, l.label, y, false);
@@ -267,13 +265,13 @@ void panel_draw(cairo_t *cr, const KtView *v, const PanelStyle *s) {
     }
     if (l.head > 0) {
         char left[NEAR_BYTES], right[NEAR_BYTES];
-        around(v, l.focus, s->compose ? WIDE : NEAR, left, right, sizeof left);
+        around(v, l.focus, WIDE, left, right, sizeof left);
         const char *now = v->spans[l.focus].text;
         double size = s->font * 0.78, y = l.head / 2 + 1 * u, x = 14 * u;
         put(cr, left, s, size, PANGO_WEIGHT_NORMAL, 0, p->dim, x, y, false);
         x += width_of(left, s, size, 0) + 5 * u;
         double w = width_of(now, s, size, MAX_TEXT * u);
-        box(cr, x - 4 * u, y - 9.5 * u, w + 8 * u, 19 * u, 4 * u);
+        box(cr, x - 4 * u, y - 8.5 * u, w + 8 * u, 17 * u, 3 * u);
         fill(cr, p->key);
         put(cr, now, s, size, PANGO_WEIGHT_NORMAL, MAX_TEXT * u, p->text, x, y, false);
         put(cr, right, s, size, PANGO_WEIGHT_NORMAL, 0, p->dim, x + w + 5 * u, y, false);
@@ -284,31 +282,22 @@ void panel_draw(cairo_t *cr, const KtView *v, const PanelStyle *s) {
         bool on = i == v->pick;
         double top = l.head + l.pad + i * l.row, y = top + l.row / 2;
         if (on) {
-            box(cr, l.pad, top, l.width - l.pad * 2, l.row, 5.5 * u);
+            box(cr, l.pad, top, l.width - l.pad * 2, l.row, 4 * u);
             fill(cr, p->pick);
         }
         char num[12];
         snprintf(num, sizeof num, "%d", i + 1);
-        put(cr, num, s, s->font * 0.72, PANGO_WEIGHT_MEDIUM, 0, on ? p->dim_on_pick : p->dim, l.pad + 17 * u, y, true);
+        put(cr, num, s, s->font * 0.72, PANGO_WEIGHT_MEDIUM, 0, on ? p->dim_on_pick : p->dim, l.pad + 13 * u, y, true);
         put(cr, v->cands[i].text, s, s->font, PANGO_WEIGHT_NORMAL, MAX_TEXT * u, on ? p->on_pick : p->text,
             l.pad + l.label, y, false);
         put(cr, v->cands[i].note, s, s->font * 0.72, PANGO_WEIGHT_NORMAL, 0, on ? p->dim_on_pick : p->dim,
-            l.width - l.pad - 10 * u, y, true);
+            l.width - l.pad - 7 * u, y, true);
     }
     if (l.foot > 0) {
-        double y = l.height - l.pad - l.foot / 2 + 1.5 * u, x0 = l.pad + 10 * u, x1 = l.width - l.pad - 10 * u;
         char pos[32];
-        snprintf(pos, sizeof pos, "%d / %d", v->offset + v->pick + 1, v->total);
-        double w = width_of(pos, s, s->font * 0.69, 0);
-        put(cr, pos, s, s->font * 0.69, PANGO_WEIGHT_NORMAL, 0, p->dim, x1, y, true);
-        // The bar shows which part of the list this page covers.
-        double len = x1 - w - 12 * u - x0, h = 2.5 * u;
-        box(cr, x0, y - h / 2, len, h, h / 2);
-        fill(cr, p->key);
-        double part = fmax(len * v->n_cands / v->total, 6 * u);
-        double at = v->total > v->n_cands ? (double)v->offset / (v->total - v->n_cands) : 0;
-        box(cr, x0 + (len - part) * at, y - h / 2, part, h, h / 2);
-        fill(cr, p->dim);
+        snprintf(pos, sizeof pos, "%d/%d", v->offset + v->pick + 1, v->total);
+        put(cr, pos, s, s->font * 0.72, PANGO_WEIGHT_NORMAL, 0, p->dim, l.width - l.pad - 7 * u,
+            l.height - l.pad - l.foot / 2 + 1 * u, true);
     }
     cairo_restore(cr);
 }

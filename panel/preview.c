@@ -15,7 +15,7 @@ static void render(KtEngine *e, const char *keys, bool dark, bool compose, const
     KtSession *s = kt_session_new();
     type(e, s, keys);
     const KtView *v = kt_session_view(e, s);
-    PanelStyle style = {.dark = dark, .font = 16, .family = "Noto Sans CJK JP", .compose = compose};
+    PanelStyle style = {.dark = dark, .font = 14, .family = "Noto Sans CJK JP", .compose = compose};
     int w, h;
     panel_measure(v, &style, &w, &h);
     cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w * 2, h * 2);

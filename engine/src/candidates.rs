@@ -34,7 +34,7 @@ pub fn list(dict: &Dict, reading: &str, left: u16, hints: &[Hint], keys: &str) -
     }
     let paths = Lattice::new(dict, reading, left, hints).nbest(30);
     let floor = paths.first().map_or(0, |p| p.cost);
-    for p in paths.iter().filter(|p| p.cost < floor + 7000) {
+    for p in paths.iter().filter(|p| p.cost < floor + 5000) {
         let text = p.text();
         if !mixed(&text) {
             l.add(text.clone(), note(&text), p.words.clone());

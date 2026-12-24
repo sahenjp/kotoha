@@ -88,6 +88,9 @@ fn rules(path: &Path) -> io::Result<Vec<Vec<String>>> {
 fn word(key: &str, surface: &str, lid: u16, rid: u16, cost: i32) -> Option<Word> {
     let key = kana::encode(key);
     let ok = !key.is_empty() && !key.contains(&0) && key.len() < 200 && !surface.is_empty() && surface.len() < 256;
+    // The particle に must not turn into 2; digits stay available for picking.
+    let digit = key.len() == 1 && key[0] <= 92 && surface.chars().all(|c| matches!(c, '0'..='9' | '０'..='９'));
+    let cost = if digit { cost + 9000 } else { cost };
     ok.then(|| Word { key, surface: surface.into(), lid, rid, cost: cost.clamp(-32000, 32000) as i16 })
 }
 

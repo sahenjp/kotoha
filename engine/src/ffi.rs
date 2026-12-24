@@ -226,8 +226,13 @@ pub unsafe extern "C" fn kt_session_poll(e: *mut Engine, s: *mut KtSession) -> b
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kt_session_holding(s: *const KtSession) -> bool {
-    unsafe { s.as_ref() }.is_some_and(|s| s.s.holding())
+pub unsafe extern "C" fn kt_session_wait(s: *const KtSession) -> i32 {
+    unsafe { s.as_ref() }.and_then(|s| s.s.wait()).map_or(0, |d| d.as_millis() as i32)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kt_session_tick(e: *mut Engine, s: *mut KtSession) -> bool {
+    unsafe { with(e, s, false, |e, s| s.tick(e)) }
 }
 
 #[unsafe(no_mangle)]

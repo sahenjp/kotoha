@@ -19,7 +19,7 @@ typedef struct {
 } PanelStyle;
 
 // Transparent border around the window that holds its shadow.
-#define PANEL_MARGIN 12
+#define PANEL_MARGIN 6
 
 // Whether `view` has anything to show.
 bool panel_wanted(const KtView *view, const PanelStyle *style);

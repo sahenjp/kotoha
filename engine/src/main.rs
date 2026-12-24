@@ -79,7 +79,7 @@ fn main() {
                 }
                 let t = Instant::now();
                 s.key(&mut e, Key::Enter, Mods::default());
-                if s.holding() {
+                if s.active() {
                     s.poll(&mut e, session::HOLD);
                     s.release(&mut e);
                 }

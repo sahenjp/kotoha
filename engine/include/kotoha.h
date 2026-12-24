@@ -63,11 +63,12 @@ bool kt_session_key(KtEngine *engine, KtSession *session, uint32_t sym, uint32_t
 // Picks a row of the visible page, as a click does.
 void kt_session_pick(KtEngine *engine, KtSession *session, int row);
 bool kt_session_poll(KtEngine *engine, KtSession *session);
-// Whether Enter or Space waits for a model reply. Call `kt_session_release`
-// after KT_HOLD_MS unless a poll completes it first; both return whether the
-// view changed.
-#define KT_HOLD_MS 50
-bool kt_session_holding(const KtSession *session);
+// Milliseconds to wait after a key before calling `kt_session_tick`, or 0.
+// A new key restarts the wait. Tick returns whether the view changed.
+int32_t kt_session_wait(const KtSession *session);
+bool kt_session_tick(KtEngine *engine, KtSession *session);
+// Carries out an Enter or Space that waits for the model. Call it before
+// handing over the next key; returns whether the view changed.
 bool kt_session_release(KtEngine *engine, KtSession *session);
 // Commits what is shown; read the text from the view.
 void kt_session_flush(KtEngine *engine, KtSession *session);

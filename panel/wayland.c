@@ -214,6 +214,11 @@ void panel_wayland_hide(PanelWayland *p) {
     p->stale = false;
     p->over = false;
     p->owner = NULL;
+    if (p->popup && p->surface) {
+        // Unmap first, so the compositor repaints what the window covered.
+        wl_surface_attach(p->surface, NULL, 0, 0);
+        wl_surface_commit(p->surface);
+    }
     if (p->popup) zwp_input_popup_surface_v2_destroy(p->popup);
     if (p->fraction) wp_fractional_scale_v1_destroy(p->fraction);
     if (p->viewport) wp_viewport_destroy(p->viewport);

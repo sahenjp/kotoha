@@ -72,7 +72,13 @@ impl Desk {
         self.s.view(&self.e)
     }
 
+    /// Text on screen once typing has paused.
     fn shown(&mut self) -> String {
+        self.s.tick(&mut self.e);
+        self.now()
+    }
+
+    fn now(&mut self) -> String {
         self.view().spans.iter().map(|s| s.0.as_str()).collect()
     }
 
@@ -94,6 +100,53 @@ fn live_conversion_commits_what_is_shown() {
     assert_eq!(d.keys("<cr>").text, shown);
     assert!(!d.s.active());
     assert!(d.view().spans.is_empty());
+}
+
+#[test]
+fn text_on_screen_never_churns_while_typing() {
+    for keys in ["kyouhaiitenkidesune", "ashitahagakkouniikukaramatanetteittanoni", "nihongonyuuryokuwotukurinaosu"] {
+        let mut d = Desk::new();
+        let mut settled = String::new();
+        for c in keys.chars() {
+            d.keys(&c.to_string());
+            let now = d.now();
+            assert!(now.starts_with(&settled), "{settled} became {now}");
+            assert!(!now.contains(|c: char| c.is_ascii_digit()), "digits nobody typed: {now}");
+            // Everything after the settled part must be plain kana or keys.
+            let kanji = now.char_indices().filter(|(_, c)| kotoha::kana::is_kanji(*c)).last();
+            settled = kanji.map_or(String::new(), |(i, c)| now[..i + c.len_utf8()].to_owned());
+        }
+        assert!(!settled.is_empty(), "closed phrases should convert during typing");
+    }
+}
+
+#[test]
+fn a_pause_converts_and_typing_on_keeps_it() {
+    let mut d = Desk::new();
+    d.keys("kyou");
+    assert_eq!(d.now(), "きょう");
+    assert_eq!(d.shown(), "今日");
+    d.keys("ha");
+    assert_eq!(d.now(), "今日は");
+    d.keys("<bs><bs>");
+    assert_eq!(d.now(), "きょ");
+}
+
+#[test]
+fn slow_typing_is_steady_too() {
+    let mut d = Desk::new();
+    let mut seen = vec![];
+    for c in "kyouhaiitenkidesune".chars() {
+        d.keys(&c.to_string());
+        seen.push(d.shown());
+    }
+    assert!(!seen.iter().any(|s| s.contains('向')), "{seen:?}");
+    assert_eq!(d.shown(), "今日はいい天気ですね");
+    let mut d = Desk::new();
+    d.keys("hasi");
+    d.shown();
+    d.keys("ru");
+    assert_eq!(d.shown(), "走る");
 }
 
 #[test]
@@ -281,6 +334,8 @@ fn tab_completes_a_repeated_phrase() {
     d.keys("otsukaresamadesu<cr>otsukaresamadesu<cr>");
     d.text.clear();
     d.keys("otsuka");
+    assert_eq!(d.view().hint, "", "no window while keys keep coming");
+    d.s.tick(&mut d.e);
     let hint = d.view().hint;
     assert!(!hint.is_empty());
     d.keys("<tab><cr>");

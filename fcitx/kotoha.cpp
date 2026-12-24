@@ -57,7 +57,7 @@ FCITX_CONFIGURATION(
     Option<bool> wideSpace{this, "WideSpace", "スペースキーで全角スペースを入力する", false};
     OptionWithAnnotation<PanelTheme, PanelThemeLabels> theme{this, "Theme", "候補ウィンドウの配色",
                                                                      PanelTheme::Auto};
-    Option<int, IntConstrain> size{this, "FontSize", "候補の文字サイズ（px）", 16, IntConstrain(12, 32)};
+    Option<int, IntConstrain> size{this, "FontSize", "候補の文字サイズ（px）", 14, IntConstrain(10, 32)};
     Option<std::string> font{this, "Font", "候補のフォント", "Noto Sans CJK JP"};
     Option<int, IntConstrain> page{this, "PageSize", "1ページの候補数", 9, IntConstrain(3, 9)};);
 
@@ -203,10 +203,11 @@ public:
             event.filterAndAccept();
             show(ic);
         }
-        if (kt_session_holding(s)) {
-            const auto due = now(CLOCK_MONOTONIC) + KT_HOLD_MS * 1000;
-            hold_ = instance_->eventLoop().addTimeEvent(CLOCK_MONOTONIC, due, 0, [this](EventSourceTime *, uint64_t) {
-                if (auto *held = focused_.get(); held && kt_session_release(engine_.get(), session(held))) {
+        timer_.reset();
+        if (const int wait = kt_session_wait(s); wait > 0) {
+            const auto due = now(CLOCK_MONOTONIC) + static_cast<uint64_t>(wait) * 1000;
+            timer_ = instance_->eventLoop().addTimeEvent(CLOCK_MONOTONIC, due, 1000, [this](EventSourceTime *, uint64_t) {
+                if (auto *held = focused_.get(); held && kt_session_tick(engine_.get(), session(held))) {
                     show(held);
                 }
                 return true;
@@ -308,7 +309,9 @@ private:
         Text preedit;
         for (int i = 0; i < v->n_spans; i++) {
             TextFormatFlags f = TextFormatFlag::Underline;
-            if (v->spans[i].style == KT_FOCUS) {
+            // A highlight makes Fcitx report a range, and browsers then place the
+            // window at its end. A plain cursor keeps it at the phrase start.
+            if (v->spans[i].style == KT_FOCUS && std::string_view(ic->frontendName()) != "wayland_v2") {
                 f |= TextFormatFlag::HighLight;
             }
             preedit.append(v->spans[i].text, f);
@@ -479,7 +482,7 @@ private:
     KotohaConfig config_;
     std::unique_ptr<KtEngine, EngineDeleter> engine_;
     std::unique_ptr<EventSourceIO> reply_;
-    std::unique_ptr<EventSourceTime> hold_;
+    std::unique_ptr<EventSourceTime> timer_;
     std::unordered_map<std::string, WaylandPanel> wayland_;
     std::unordered_map<std::string, X11Panel> x11_;
     std::vector<std::unique_ptr<HandlerTableEntryBase>> hooks_;

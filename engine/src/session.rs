@@ -149,6 +149,15 @@ pub struct Session {
     pending: String,
     latin: bool,
     live: Option<Path>,
+    /// Converted text on screen. It covers a prefix of `locked_for` and changes
+    /// only when a later phrase starts or typing pauses.
+    locked: Vec<Seg>,
+    locked_for: String,
+    /// Closed phrases seen after the previous key; two agreeing keys lock them.
+    closing: String,
+    /// The last locked phrase is a word plus a particle, so it is likely complete.
+    whole: bool,
+    paused: bool,
     /// Whether `live` came from the model.
     refined: bool,
     select: Option<Select>,
@@ -168,6 +177,8 @@ pub struct Session {
 
 /// How long Enter or Space may hold for a model reply that is on its way.
 pub const HOLD: Duration = Duration::from_millis(50);
+/// A gap in typing after which the phrase being typed is converted on screen.
+pub const PAUSE: Duration = Duration::from_millis(220);
 /// Later than this, reordering a visible list would confuse the reader.
 const RANK_LIMIT: Duration = Duration::from_millis(150);
 const RANKED: usize = 16;
@@ -176,6 +187,11 @@ const PARTICLES: &str =
 
 fn chars(s: &str) -> usize {
     s.chars().count()
+}
+
+/// Counts kana without small ya, yu and yo, so きょ stays one unit.
+fn moras(s: &str) -> usize {
+    s.chars().filter(|c| !matches!(c, 'ゃ' | 'ゅ' | 'ょ')).count()
 }
 
 fn slice(s: &str, start: usize, end: usize) -> String {
@@ -247,6 +263,7 @@ impl Session {
                     self.units = u.units;
                     self.caret = self.units.len();
                     self.refresh(e);
+                    self.tick(e);
                     true
                 }
                 None => false,
@@ -385,9 +402,92 @@ impl Session {
         }
     }
 
-    /// Whether a key is held back; the host must call `release` after `HOLD`.
-    pub fn holding(&self) -> bool {
-        self.held.is_some()
+    /// How long the host should wait before calling `tick`, if at all.
+    pub fn wait(&self) -> Option<Duration> {
+        match self.held {
+            Some(_) => Some(HOLD),
+            None => (self.active() && self.select.is_none() && !self.paused).then_some(PAUSE),
+        }
+    }
+
+    /// Handles the end of `wait`. Returns whether the view changed.
+    pub fn tick(&mut self, e: &mut Engine) -> bool {
+        if self.release(e) {
+            return true;
+        }
+        if !self.active() || self.select.is_some() || self.paused {
+            return false;
+        }
+        let before = self.display(e);
+        self.paused = true;
+        self.lock(e);
+        if e.config.predict && !self.private && self.caret == self.units.len() && self.pending.is_empty() {
+            self.hint = e.memory.predict(&self.reading());
+        }
+        self.hint.is_some() || before != self.display(e)
+    }
+
+    /// Moves converted text onto the screen: all of it in a pause, otherwise
+    /// only phrases that later input has closed and that extend what is shown.
+    fn lock(&mut self, e: &Engine) {
+        let reading = self.reading();
+        let common = reading.chars().zip(self.locked_for.chars()).take_while(|(a, b)| a == b).count();
+        while self.locked.last().is_some_and(|s| s.end > common) {
+            self.locked.pop();
+        }
+        let segs = self.result(e);
+        // One kana may still turn out to belong to the phrase before it.
+        let short = segs.last().is_some_and(|s| s.end - s.start < 2) as usize;
+        let closed = segs.iter().rev().nth(short).map_or(0, |s| s.start);
+        if self.paused {
+            // One more kana is too little to overturn a finished phrase on screen,
+            // as when 今日は would briefly turn into 向背.
+            let done = self.locked.last().map_or(0, |s| s.end);
+            let join = |v: &[Seg]| v.iter().map(|s| s.surface.as_str()).collect::<String>();
+            let keeps = join(&segs).starts_with(&join(&self.locked));
+            if keeps || !self.whole || chars(&reading) > done + 1 {
+                self.locked = segs;
+                let last = self.locked.last().map_or(0, |s| s.start);
+                let words = self.live.iter().flat_map(|l| &l.words).filter(|w| w.start >= last).count();
+                self.whole = words >= 2;
+            }
+        } else {
+            // Kana that merely stayed kana is not a visible decision to protect.
+            if self.locked.iter().all(|s| s.surface == slice(&reading, s.start, s.end)) {
+                self.locked.clear();
+            }
+            let done = self.locked.last().map_or(0, |s| s.end);
+            let text = |v: &[Seg], end: usize| -> String {
+                v.iter().filter(|s| s.end <= end).map(|s| s.surface.as_str()).collect()
+            };
+            let aligned = done == 0 || segs.iter().any(|s| s.end == done);
+            let now = text(&segs, closed);
+            let agreed = !self.closing.is_empty() && now.starts_with(&self.closing);
+            if closed > done && agreed && aligned && text(&segs, done) == text(&self.locked, done) {
+                let mut length = 0;
+                let limit = self.closing.len();
+                self.locked = segs
+                    .into_iter()
+                    .take_while(|s| {
+                        length += s.surface.len();
+                        length <= limit
+                    })
+                    .collect();
+            }
+            self.closing = now;
+        }
+        self.locked_for = reading;
+    }
+
+    /// Text on screen while typing: settled phrases, then plain kana.
+    fn display(&self, e: &Engine) -> String {
+        let reading = self.reading();
+        if !e.config.live || self.caret < self.units.len() {
+            return reading;
+        }
+        let done = self.locked.last().map_or(0, |s| s.end);
+        let head: String = self.locked.iter().map(|s| s.surface.as_str()).collect();
+        head + &slice(&reading, done, chars(&reading).max(done))
     }
 
     /// Carries out a held key with the best text so far. Returns whether there was one.
@@ -508,9 +608,11 @@ impl Session {
     fn refresh(&mut self, e: &mut Engine) {
         self.waiting = None;
         self.hint = None;
+        self.paused = false;
         let reading = self.reading();
         if reading.is_empty() {
             self.live = None;
+            self.locked.clear();
             return;
         }
         let hints = self.hints(e, &reading);
@@ -534,9 +636,7 @@ impl Session {
         if e.config.neural && chars(&reading) >= 2 {
             self.waiting = e.worker.send(&self.context, &reading, Job::Convert(hints));
         }
-        if e.config.predict && !self.private && self.caret == self.units.len() && self.pending.is_empty() {
-            self.hint = e.memory.predict(&reading);
-        }
+        self.lock(e);
     }
 
     fn spans_same(&self, old: &Path, h: &Hint) -> bool {
@@ -552,8 +652,11 @@ impl Session {
         let Some(id) = self.waiting else { return false };
         let Some(reply) = e.worker.take(id, wait) else { return false };
         self.waiting = None;
-        let changed = self.refine(reply);
-        self.release(e) || changed
+        let before = self.display(e);
+        if self.refine(reply) {
+            self.lock(e);
+        }
+        self.release(e) || before != self.display(e)
     }
 
     fn refine(&mut self, reply: Reply) -> bool {
@@ -568,8 +671,8 @@ impl Session {
         changed
     }
 
-    /// Segments to show while typing: `(text, start, end)`.
-    fn shown(&self, e: &Engine) -> Vec<Seg> {
+    /// The full conversion, which is what a commit produces.
+    fn result(&self, e: &Engine) -> Vec<Seg> {
         let reading = self.reading();
         let n = chars(&reading);
         let raw = vec![Seg { start: 0, end: n, surface: reading.clone() }];
@@ -580,7 +683,7 @@ impl Session {
             return vec![Seg { start: 0, end: n, surface: w }];
         }
         match &self.live {
-            Some(p) if n >= 2 => {
+            Some(p) if moras(&reading) >= 2 => {
                 let mut segs = p.segs.clone();
                 // A lone trailing kana is usually an unfinished word.
                 if let Some(s) = segs.last_mut().filter(|s| s.end - s.start == 1 && s.start > 0) {
@@ -637,7 +740,7 @@ impl Session {
     fn open(&mut self, e: &mut Engine) {
         self.waiting = None;
         let segs = match (&self.live, e.config.live) {
-            (_, true) => self.shown(e),
+            (_, true) => self.result(e),
             (Some(p), _) => p.segs.clone(),
             _ => vec![],
         };
@@ -843,6 +946,7 @@ impl Session {
     fn back(&mut self, e: &mut Engine) {
         self.select = None;
         self.refresh(e);
+        self.tick(e);
     }
 
     fn forget(&mut self, e: &mut Engine) {
@@ -875,7 +979,8 @@ impl Session {
                 }
                 out
             }
-            None => self.shown(e).iter().map(|s| s.surface.as_str()).collect(),
+            None if self.paused => self.display(e),
+            None => self.result(e).iter().map(|s| s.surface.as_str()).collect(),
         };
         let typed: bool = reading.chars().all(|c| kana::is_kana(c) || matches!(c, '、' | '。' | '！' | '？'));
         if remember && typed && chars(&reading) <= 40 {
@@ -956,9 +1061,8 @@ impl Session {
         if !self.active() {
             return v;
         }
-        let shown: Vec<Seg> = self.shown(e);
         if self.caret == self.units.len() {
-            v.spans = shown.into_iter().map(|s| (s.surface, Style::Plain)).collect();
+            v.spans = vec![(self.display(e), Style::Plain)];
             v.spans.push((self.pending.clone(), Style::Pending));
             v.caret = v.spans.iter().map(|x| chars(&x.0)).sum();
         } else {

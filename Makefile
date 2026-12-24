@@ -73,6 +73,7 @@ install:
 	install -Dm644 fcitx/addon.conf $(DESTDIR)$(DATADIR)/fcitx5/addon/kotoha.conf
 	install -Dm644 fcitx/inputmethod.conf $(DESTDIR)$(DATADIR)/fcitx5/inputmethod/kotoha.conf
 	install -Dm644 fcitx/kotoha.svg $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/fcitx-kotoha.svg
+	install -Dm755 packaging/switch $(DESTDIR)$(LIBDIR)/kotoha/switch
 	install -Dm755 packaging/import-history $(DESTDIR)$(LIBDIR)/kotoha/import-history
 	install -d $(DESTDIR)$(DATADIR)/fcitx5/themes/kotoha-dark
 	install -m644 fcitx/theme/kotoha-dark/* $(DESTDIR)$(DATADIR)/fcitx5/themes/kotoha-dark
