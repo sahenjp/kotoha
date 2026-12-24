@@ -1,7 +1,7 @@
+#include "canvas.h"
 #include "panel.h"
 
 #include <math.h>
-#include <pango/pangocairo.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -61,75 +61,18 @@ bool panel_motion_step(PanelMotion *m, double dt) {
 
 // Text
 
-static PangoContext *context(void) {
-    static PangoContext *ctx;
-    if (!ctx) {
-        ctx = pango_font_map_create_context(pango_cairo_font_map_get_default());
-        pango_context_set_language(ctx, pango_language_from_string("ja"));
-        cairo_font_options_t *o = cairo_font_options_create();
-        cairo_font_options_set_antialias(o, CAIRO_ANTIALIAS_GRAY);
-        cairo_font_options_set_hint_metrics(o, CAIRO_HINT_METRICS_OFF);
-        cairo_font_options_set_hint_style(o, CAIRO_HINT_STYLE_NONE);
-        pango_cairo_context_set_font_options(ctx, o);
-        cairo_font_options_destroy(o);
-    }
-    return ctx;
-}
-
-static PangoLayout *shape(const char *text, const PanelStyle *s, double size, double limit) {
-    PangoLayout *l = pango_layout_new(context());
-    PangoFontDescription *d = pango_font_description_from_string(s->family);
-    pango_font_description_set_absolute_size(d, size * PANGO_SCALE);
-    pango_font_description_set_weight(d, PANGO_WEIGHT_MEDIUM);
-    pango_layout_set_font_description(l, d);
-    pango_font_description_free(d);
-    pango_layout_set_single_paragraph_mode(l, true);
-    pango_layout_set_text(l, text, -1);
-    if (limit > 0) {
-        pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_MIDDLE);
-        int w;
-        pango_layout_get_size(l, &w, NULL);
-        if (w > limit * PANGO_SCALE) pango_layout_set_width(l, limit * PANGO_SCALE);
-    }
-    return l;
-}
-
-static double width_of(const char *text, const PanelStyle *s, double size, double limit) {
-    PangoLayout *l = shape(text, s, size, limit);
-    int w;
-    pango_layout_get_size(l, &w, NULL);
-    g_object_unref(l);
-    return (double)w / PANGO_SCALE;
-}
-
-// Draws text centred on `y` and returns its width. `right` aligns its end to `x`.
-static double put(cairo_t *cr, const char *text, const PanelStyle *s, double size, double limit, double ink,
-                  double alpha, double x, double y, bool right) {
-    PangoLayout *l = shape(text, s, size, limit);
-    int w, h;
-    pango_layout_get_size(l, &w, &h);
-    double width = (double)w / PANGO_SCALE;
-    cairo_set_source_rgba(cr, ink, ink, ink, alpha);
-    cairo_move_to(cr, right ? x - width : x, y - (double)h / PANGO_SCALE / 2);
-    pango_cairo_show_layout(cr, l);
-    g_object_unref(l);
-    return width;
-}
-
-static void box(cairo_t *cr, double x, double y, double w, double h, double r) {
-    cairo_new_sub_path(cr);
-    cairo_arc(cr, x + w - r, y + r, r, -M_PI / 2, 0);
-    cairo_arc(cr, x + w - r, y + h - r, r, 0, M_PI / 2);
-    cairo_arc(cr, x + r, y + h - r, r, M_PI / 2, M_PI);
-    cairo_arc(cr, x + r, y + r, r, M_PI, M_PI * 1.5);
-    cairo_close_path(cr);
-}
-
 // Up to `n` characters at the start or end of a string.
 static void clip(const char *text, int n, bool tail, char *out, size_t cap) {
-    glong len = g_utf8_strlen(text, -1);
-    const char *from = tail && len > n ? g_utf8_offset_to_pointer(text, len - n) : text;
-    const char *to = g_utf8_offset_to_pointer(from, len < n ? len : n);
+    int len = 0;
+    for (const char *p = text; *p; p++) len += (*p & 0xc0) != 0x80;
+    const char *from = text;
+    for (int skip = tail && len > n ? len - n : 0; skip > 0; skip--)
+        do from++;
+        while ((*from & 0xc0) == 0x80);
+    const char *to = from;
+    for (int i = 0; i < n && *to; i++)
+        do to++;
+        while ((*to & 0xc0) == 0x80);
     snprintf(out, cap, "%.*s", (int)(to - from), from);
 }
 
@@ -159,7 +102,7 @@ static void around(const KtView *v, int focus, char *left, char *right, size_t c
 // How much larger a chosen candidate is set. Long ones grow less, so that a
 // date does not double the width of the window.
 static double growth(const char *text, const PanelStyle *s) {
-    double room = s->font * 11 / fmax(width_of(text, s, s->font, 0), 1) - 1;
+    double room = s->font * 11 / fmax(canvas_width(text, s, s->font, 0), 1) - 1;
     return fmin(fmax(room, 0.14), 0.5);
 }
 
@@ -178,7 +121,7 @@ static Layout arrange(const KtView *v, const PanelStyle *s) {
         l.width = 11 * u;
         if (s->compose) {
             around(v, -1, left, right, sizeof left);
-            l.text = width_of(left, s, s->font, 0) + width_of(right, s, s->font, 0);
+            l.text = canvas_width(left, s, s->font, 0) + canvas_width(right, s, s->font, 0);
             l.width += l.text + 11 * u;
         }
         return l;
@@ -187,12 +130,12 @@ static Layout arrange(const KtView *v, const PanelStyle *s) {
     if (v->pick < 0) {
         l.tall = 0;
         l.lead = 11 * u;
-        for (int i = 0; i < l.rows; i++) l.text = fmax(l.text, width_of(v->cands[i].text, s, s->font, MAX_TEXT * u));
+        for (int i = 0; i < l.rows; i++) l.text = fmax(l.text, canvas_width(v->cands[i].text, s, s->font, MAX_TEXT * u));
         l.width = l.lead + l.text + (l.rows > 1 ? 40 : 11) * u;
     }
     for (int i = 0; i < l.rows && v->pick >= 0; i++) {
-        double w = width_of(v->cands[i].text, s, s->font * (1 + growth(v->cands[i].text, s)), MAX_TEXT * u);
-        if (*v->cands[i].note) w += 10 * u + width_of(v->cands[i].note, s, s->font * 0.72, 0);
+        double w = canvas_width(v->cands[i].text, s, s->font * (1 + growth(v->cands[i].text, s)), MAX_TEXT * u);
+        if (*v->cands[i].note) w += 10 * u + canvas_width(v->cands[i].note, s, s->font * 0.72, 0);
         l.text = fmax(l.text, w);
     }
     for (int i = 0; i < v->n_spans && s->compose && v->pick >= 0; i++)
@@ -201,13 +144,13 @@ static Layout arrange(const KtView *v, const PanelStyle *s) {
     if (s->compose && v->pick < 0) {
         around(v, -1, left, right, sizeof left);
         l.head = 25 * u;
-        l.width = fmax(l.width, width_of(left, s, s->font, 0) + width_of(right, s, s->font, 0) + 22 * u);
+        l.width = fmax(l.width, canvas_width(left, s, s->font, 0) + canvas_width(right, s, s->font, 0) + 22 * u);
     }
     if (l.focus >= 0) {
         around(v, l.focus, left, right, sizeof left);
         l.head = 24 * u;
-        l.width = fmax(l.width, width_of(left, s, s->font * 0.86, 0) + width_of(right, s, s->font * 0.86, 0) +
-                                    width_of(v->spans[l.focus].text, s, s->font * 0.86, MAX_TEXT * u) + 24 * u);
+        l.width = fmax(l.width, canvas_width(left, s, s->font * 0.86, 0) + canvas_width(right, s, s->font * 0.86, 0) +
+                                    canvas_width(v->spans[l.focus].text, s, s->font * 0.86, MAX_TEXT * u) + 24 * u);
     }
     l.height = l.head + l.pad * 2 + l.rows * l.row + l.tall;
     return l;
@@ -247,69 +190,56 @@ int panel_row_at(const KtView *v, const PanelStyle *s, double x, double y) {
 
 // Drawing
 
-static void beam(cairo_t *cr, double ink, double x, double y0, double y1, double w) {
-    box(cr, x, y0, w, fmax(y1 - y0, w), w / 2);
-    cairo_set_source_rgba(cr, ink, ink, ink, 1);
-    cairo_fill(cr);
+static void beam(Canvas *cr, double ink, double x, double y0, double y1, double w) {
+    canvas_round(cr, x, y0, w, fmax(y1 - y0, w), w / 2, ink, 1);
 }
 
-static void draw_line(cairo_t *cr, const KtView *v, const PanelStyle *s, const Layout *l, const Tone *t, double y) {
+static void draw_line(Canvas *cr, const KtView *v, const PanelStyle *s, const Layout *l, const Tone *t, double y) {
     char left[NEAR_BYTES], right[NEAR_BYTES];
     around(v, -1, left, right, sizeof left);
-    double u = l->unit, x = 11 * u, caret = x + put(cr, left, s, s->font, 0, t->ink, 1, x, y, false);
-    put(cr, right, s, s->font, 0, t->ink, 1, caret, y, false);
+    double u = l->unit, x = 11 * u, caret = x + canvas_text(cr, left, s, s->font, 0, t->ink, 1, x, y, false);
+    canvas_text(cr, right, s, s->font, 0, t->ink, 1, caret, y, false);
     beam(cr, t->ink, caret + 0.5 * u, y - 8.5 * u, y + 8.5 * u, 2 * u);
 }
 
-void panel_draw(cairo_t *cr, const KtView *v, const PanelStyle *s, const PanelMotion *m) {
+void panel_draw(Canvas *cr, const KtView *v, const PanelStyle *s, const PanelMotion *m) {
     const Tone *t = s->dark ? &DARK : &LIGHT;
     const PanelMotion rest = {.to = v->pick, .head = v->pick, .tail = v->pick, .open = 1};
     if (!m) m = &rest;
     Layout l = arrange(v, s);
     double u = l.unit, r = 6 * u, open = fmin(fmax(m->open, 0), 1);
-    cairo_save(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-    cairo_paint(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-    cairo_translate(cr, PANEL_MARGIN, PANEL_MARGIN);
+    canvas_begin(cr, PANEL_MARGIN, PANEL_MARGIN);
 
     // The list unrolls from the text; the chosen row is there from frame one.
     double first = l.rows ? top_of(&l, m->head, m->to + 1) + l.pad : l.height;
     double height = l.rows ? first + (l.height - first) * open : l.height;
-    box(cr, 0, 0, l.width, height, r);
-    cairo_set_source_rgba(cr, t->back, t->back, t->back, t->back_alpha);
-    cairo_fill(cr);
-    box(cr, 0.5, 0.5, l.width - 1, height - 1, r - 0.5);
-    cairo_set_source_rgba(cr, t->ink, t->ink, t->ink, t->edge);
-    cairo_set_line_width(cr, 1);
-    cairo_stroke(cr);
-    box(cr, 0, 0, l.width, height, r);
-    cairo_clip(cr);
+    canvas_round(cr, 0, 0, l.width, height, r, t->back, t->back_alpha);
+    canvas_outline(cr, 0.5, 0.5, l.width - 1, height - 1, r - 0.5, t->ink, t->edge);
+    canvas_clip(cr, 0, 0, l.width, height);
 
     if (!l.rows) {
         draw_line(cr, v, s, &l, t, l.height / 2);
-        cairo_restore(cr);
+        canvas_end(cr);
         return;
     }
     if (v->pick < 0) {
         if (l.head > 0) draw_line(cr, v, s, &l, t, l.head / 2 + 1 * u);
         for (int i = 0; i < l.rows; i++) {
             double y = l.head + l.pad + (i + 0.5) * l.row;
-            put(cr, v->cands[i].text, s, s->font, MAX_TEXT * u, t->ink, i ? 0.62 : 1, l.lead, y, false);
-            if (i == 1) put(cr, "Tab", s, s->font * 0.72, 0, t->ink, 0.42, l.width - 9 * u, y, true);
+            canvas_text(cr, v->cands[i].text, s, s->font, MAX_TEXT * u, t->ink, i ? 0.62 : 1, l.lead, y, false);
+            if (i == 1) canvas_text(cr, "Tab", s, s->font * 0.72, 0, t->ink, 0.42, l.width - 9 * u, y, true);
         }
-        cairo_restore(cr);
+        canvas_end(cr);
         return;
     }
     if (l.head > 0) {
         char left[NEAR_BYTES], right[NEAR_BYTES];
         around(v, l.focus, left, right, sizeof left);
         double size = s->font * 0.86, x = 10 * u, y = l.head / 2 + 2 * u;
-        x += put(cr, left, s, size, 0, t->ink, 0.45, x, y, false);
-        double w = put(cr, v->spans[l.focus].text, s, size, MAX_TEXT * u, t->ink, 1, x, y, false);
-        cairo_rectangle(cr, x, y + size * 0.72, w, 1);
-        cairo_fill(cr);
-        put(cr, right, s, size, 0, t->ink, 0.45, x + w, y, false);
+        x += canvas_text(cr, left, s, size, 0, t->ink, 0.45, x, y, false);
+        double w = canvas_text(cr, v->spans[l.focus].text, s, size, MAX_TEXT * u, t->ink, 1, x, y, false);
+        canvas_round(cr, x, y + size * 0.72, w, 1, 0, t->ink, 1);
+        canvas_text(cr, right, s, size, 0, t->ink, 0.45, x + w, y, false);
     }
     for (int i = 0; i < l.rows; i++) {
         double grow = swell(m->head, i, l.rows);
@@ -317,11 +247,11 @@ void panel_draw(cairo_t *cr, const KtView *v, const PanelStyle *s, const PanelMo
         double alpha = 0.62 + 0.38 * grow;
         char num[12];
         snprintf(num, sizeof num, "%d", i + 1);
-        put(cr, num, s, s->font * 0.72, 0, t->ink, 0.42 * (1 - fmin(grow * 2, 1)), 14 * u, y, true);
+        canvas_text(cr, num, s, s->font * 0.72, 0, t->ink, 0.42 * (1 - fmin(grow * 2, 1)), 14 * u, y, true);
         double x = l.lead, size = s->font * (1 + growth(v->cands[i].text, s) * grow);
-        x += put(cr, v->cands[i].text, s, size, MAX_TEXT * u, t->ink, alpha, x, y, false);
+        x += canvas_text(cr, v->cands[i].text, s, size, MAX_TEXT * u, t->ink, alpha, x, y, false);
         if (grow > 0.5) {
-            put(cr, v->cands[i].note, s, s->font * 0.72, 0, t->ink, 0.6 * (grow * 2 - 1), x + 10 * u, y + 2 * u, false);
+            canvas_text(cr, v->cands[i].note, s, s->font * 0.72, 0, t->ink, 0.6 * (grow * 2 - 1), x + 10 * u, y + 2 * u, false);
         }
     }
     // One bar marks the choice. It stretches between its two edges in flight.
@@ -332,9 +262,7 @@ void panel_draw(cairo_t *cr, const KtView *v, const PanelStyle *s, const PanelMo
         double span = l.height - l.head - l.pad * 4, len = fmax(span * v->n_cands / v->total, 8 * u);
         double at = fmin((double)v->offset / (v->total - v->n_cands), 1);
         double y = l.head + l.pad * 2 + (span - len) * at;
-        box(cr, l.width - 4 * u, y, 1.5 * u, len, 0.75 * u);
-        cairo_set_source_rgba(cr, t->ink, t->ink, t->ink, 0.3);
-        cairo_fill(cr);
+        canvas_round(cr, l.width - 4 * u, y, 1.5 * u, len, 0.75 * u, t->ink, 0.3);
     }
-    cairo_restore(cr);
+    canvas_end(cr);
 }

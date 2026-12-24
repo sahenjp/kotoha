@@ -1,13 +1,22 @@
-# Viterbi relaxation: minimum over predecessors of cost[i] + row[rid[i]].
-#
-# uint64_t kotoha_relax_avx2(const int32_t *cost, const int32_t *rid,
-#                            size_t n, const uint16_t *row)
-# rdi = cost, rsi = rid, rdx = n, rcx = row
-# Returns index << 32 | (uint32_t)minimum; the lowest index wins ties.
-# Requires n >= 1 and one readable uint16_t past the last row element.
+// Viterbi relaxation: minimum over predecessors of cost[i] + row[rid[i]].
+//
+// uint64_t kotoha_relax_avx2(const int32_t *cost, const int32_t *rid,
+//                            size_t n, const uint16_t *row)
+// rdi = cost, rsi = rid, rdx = n, rcx = row
+// Returns index << 32 | (uint32_t)minimum; the lowest index wins ties.
+// Requires n >= 1 and one readable uint16_t past the last row element.
 
     .intel_syntax noprefix
+#if defined(__ELF__)
+#define NAME kotoha_relax_avx2
     .section .rodata
+#elif defined(__APPLE__)
+#define NAME _kotoha_relax_avx2
+    .section __TEXT,__const
+#else
+#define NAME kotoha_relax_avx2
+    .section .rdata,"dr"
+#endif
     .p2align 5
 .Lstep: .long 0, 1, 2, 3, 4, 5, 6, 7
 .Lmask: .long 0xffff
@@ -15,10 +24,12 @@
 .Lmax: .long 0x7fffffff
 
     .text
-    .globl kotoha_relax_avx2
-    .type kotoha_relax_avx2, @function
+    .globl NAME
+#ifdef __ELF__
+    .type NAME, @function
+#endif
     .p2align 4
-kotoha_relax_avx2:
+NAME:
     .cfi_startproc
     xor     r8d, r8d
     mov     r9d, 0x7fffffff
@@ -48,7 +59,7 @@ kotoha_relax_avx2:
     cmp     r8, r11
     jb      .Lloop
 
-    # Reduce: broadcast the minimum, then take the smallest matching index.
+    // Reduce: broadcast the minimum, then take the smallest matching index.
     vextracti128 xmm5, ymm0, 1
     vpminsd xmm5, xmm5, xmm0
     vpshufd xmm6, xmm5, 0x4e
@@ -90,5 +101,7 @@ kotoha_relax_avx2:
     or      rax, r10
     ret
     .cfi_endproc
-    .size kotoha_relax_avx2, .-kotoha_relax_avx2
+#ifdef __ELF__
+    .size NAME, .-NAME
     .section .note.GNU-stack, "", @progbits
+#endif

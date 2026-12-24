@@ -46,3 +46,5 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   the Apache License 2.0. Its legal notices ship with the SudachiDict sources.
 - The protocol descriptions in `front/protocols/` carry their own permissive
   notices.
+- The Windows package includes llama.cpp and ggml (MIT, Copyright (c) 2023-2026
+  The ggml authors) and the LLVM OpenMP runtime (Apache-2.0 WITH LLVM-exception).

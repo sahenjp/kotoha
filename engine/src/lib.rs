@@ -8,4 +8,5 @@ pub mod learn;
 #[cfg(feature = "neural")]
 pub mod neural;
 pub mod session;
+pub mod signal;
 pub mod worker;

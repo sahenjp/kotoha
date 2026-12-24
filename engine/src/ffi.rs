@@ -124,7 +124,7 @@ pub unsafe extern "C" fn kt_engine_config(e: *mut Engine, c: *const KtConfig) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn kt_engine_event(e: *const Engine) -> i32 {
+pub unsafe extern "C" fn kt_engine_event(e: *const Engine) -> isize {
     unsafe { e.as_ref() }.map_or(-1, |e| e.worker.event())
 }
 

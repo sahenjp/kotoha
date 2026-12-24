@@ -51,8 +51,9 @@ typedef struct {
 KtEngine *kt_engine_new(const char *dict, const char *memory, const char *program, const char *model, bool gpu);
 void kt_engine_free(KtEngine *engine);
 void kt_engine_config(KtEngine *engine, const KtConfig *config);
-// Readable when a model reply is waiting; -1 when unavailable.
-int kt_engine_event(const KtEngine *engine);
+// Descriptor (Unix) or event handle (Windows) that wakes when a model reply is
+// waiting; -1 when unavailable.
+intptr_t kt_engine_event(const KtEngine *engine);
 void kt_engine_drain(KtEngine *engine);
 
 KtSession *kt_session_new(void);

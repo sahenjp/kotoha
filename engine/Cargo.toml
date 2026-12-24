@@ -1,6 +1,6 @@
 [package]
 name = "kotoha"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 license = "MIT"
 description = "Kotoha Japanese input engine"
@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 memmap2 = "0.9"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [build-dependencies]

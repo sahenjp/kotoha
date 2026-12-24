@@ -72,8 +72,9 @@ impl Path {
     }
 }
 
+// The kernel follows the System V convention on every platform.
 #[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
+unsafe extern "sysv64" {
     fn kotoha_relax_avx2(cost: *const i32, rid: *const i32, n: usize, row: *const u16) -> u64;
 }
 

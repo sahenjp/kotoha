@@ -1,0 +1,7 @@
+LIBRARY kotoha
+EXPORTS
+ DllMain
+ DllGetClassObject
+ DllCanUnloadNow
+ DllRegisterServer
+ DllUnregisterServer

@@ -1,15 +1,17 @@
 //! Neural conversion in a child process, so a driver fault cannot take down the host.
 
-use crate::lattice::{Hint, Path, Seg};
+use crate::{
+    lattice::{Hint, Path, Seg},
+    signal::Signal,
+};
 use std::{
-    io::{BufRead, BufReader},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::net::UnixStream,
-    },
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        mpsc::{SyncSender, sync_channel},
+    },
     time::{Duration, Instant},
 };
 
@@ -143,7 +145,6 @@ fn decode_reply(line: &str) -> Option<(u64, Reply)> {
 #[cfg(feature = "neural")]
 pub fn serve(dict: &crate::dict::Dict, mut brain: crate::neural::Brain) {
     use crate::lattice::Lattice;
-    use std::io::Write;
     let slot: Arc<(Mutex<(Option<Request>, bool)>, Condvar)> = Arc::default();
     let feed = slot.clone();
     std::thread::spawn(move || {
@@ -199,14 +200,12 @@ struct Inbox {
     last: Option<(u64, Reply)>,
 }
 
-static ONE: u64 = 1;
-
 /// Parent side of the conversion process.
 pub struct Worker {
     command: Vec<PathBuf>,
-    child: Option<(Child, UnixStream)>,
+    child: Option<(Child, SyncSender<String>)>,
     inbox: Arc<(Mutex<Inbox>, Condvar)>,
-    event: Option<Arc<OwnedFd>>,
+    event: Arc<Signal>,
     next: u64,
     started: Option<Instant>,
     failures: u32,
@@ -214,16 +213,12 @@ pub struct Worker {
 
 impl Worker {
     pub fn new(command: Vec<PathBuf>) -> Self {
-        // SAFETY: plain system call; a negative result is handled by users.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        // SAFETY: a non-negative result is a fresh descriptor owned by nobody else.
-        let event = (fd >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
-        Self { command, child: None, inbox: Arc::default(), event, next: 0, started: None, failures: 0 }
+        Self { command, child: None, inbox: Arc::default(), event: Arc::new(Signal::new()), next: 0, started: None, failures: 0 }
     }
 
-    /// Descriptor that becomes readable when a reply arrives.
-    pub fn event(&self) -> RawFd {
-        self.event.as_ref().map_or(-1, |e| e.as_raw_fd())
+    /// Object that becomes readable or signalled when a reply arrives.
+    pub fn event(&self) -> isize {
+        self.event.handle()
     }
 
     pub fn ready(&self) -> bool {
@@ -240,6 +235,10 @@ impl Worker {
             let _ = c.kill();
             let _ = c.wait();
             self.failures += 1;
+            // Drivers are the usual reason to die, so carry on without the GPU.
+            if let Some(device) = self.command.last_mut().filter(|d| d.as_os_str() == "gpu") {
+                *device = "cpu".into();
+            }
         }
         // Back off after crashes and give up when the model never stays alive.
         let wait = Duration::from_secs(5 * self.failures as u64);
@@ -247,20 +246,26 @@ impl Worker {
             return;
         }
         self.started = Some(Instant::now());
-        let Ok((ours, theirs)) = UnixStream::pair() else { return };
         // `KOTOHA_LOG=1` keeps driver and model errors visible.
         let log = if std::env::var_os("KOTOHA_LOG").is_some() { Stdio::inherit() } else { Stdio::null() };
-        let spawned = Command::new(&self.command[0])
-            .args(&self.command[1..])
-            .stdin(Stdio::from(OwnedFd::from(theirs)))
-            .stdout(Stdio::piped())
-            .stderr(log)
-            .spawn();
-        let Ok(mut child) = spawned else {
+        let mut command = Command::new(&self.command[0]);
+        command.args(&self.command[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+        let Ok(mut child) = command.spawn() else {
             self.failures += 1;
             return;
         };
-        let stdout = child.stdout.take().unwrap();
+        let (mut stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        // A stalled child fills this queue instead of blocking the host.
+        let (queue, lines) = sync_channel::<String>(16);
+        std::thread::spawn(move || {
+            for line in lines {
+                if stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()).is_err() {
+                    break;
+                }
+            }
+        });
         self.inbox = Arc::default();
         let (inbox, event) = (self.inbox.clone(), self.event.clone());
         std::thread::spawn(move || {
@@ -274,15 +279,12 @@ impl Worker {
                 }
                 drop(i);
                 inbox.1.notify_all();
-                if let Some(e) = &event {
-                    // SAFETY: writes eight bytes to a descriptor this thread keeps open.
-                    unsafe { libc::write(e.as_raw_fd(), (&raw const ONE).cast(), 8) };
-                }
+                event.set();
             }
             inbox.0.lock().unwrap().dead = true;
             inbox.1.notify_all();
         });
-        self.child = Some((child, ours));
+        self.child = Some((child, queue));
     }
 
     /// Queues work and returns its id, or `None` while the model is unavailable.
@@ -293,13 +295,7 @@ impl Worker {
         }
         self.next += 1;
         let r = Request { id: self.next, context: context.into(), reading: reading.into(), job };
-        let (_, pipe) = self.child.as_ref()?;
-        let line = r.encode();
-        // A dead or stalled child must neither signal nor block the host.
-        let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
-        // SAFETY: pointer and length describe `line`.
-        let sent = unsafe { libc::send(pipe.as_raw_fd(), line.as_ptr().cast(), line.len(), flags) };
-        (sent == line.len() as isize).then_some(r.id)
+        self.child.as_ref()?.1.try_send(r.encode()).ok().map(|()| r.id)
     }
 
     /// Takes the reply to `id`, waiting up to `limit` for it.
@@ -319,16 +315,14 @@ impl Worker {
     }
 
     pub fn drain_event(&self) {
-        let mut n = 0u64;
-        // SAFETY: reads eight bytes into a local from a non-blocking descriptor.
-        unsafe { libc::read(self.event(), (&mut n as *mut u64).cast(), 8) };
+        self.event.clear();
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Some((mut c, stdin)) = self.child.take() {
-            drop(stdin);
+        if let Some((mut c, queue)) = self.child.take() {
+            drop(queue);
             let _ = c.kill();
             let _ = c.wait();
         }

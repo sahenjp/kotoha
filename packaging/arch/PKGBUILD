@@ -3,7 +3,7 @@
 # Needs dictionary sources under data/ and a GGUF model in data/models/.
 
 pkgname=kotoha-ime
-pkgver=2.0.0
+pkgver=2.1.0
 pkgrel=1
 pkgdesc='Japanese input method for Wayland with live conversion and a local language model'
 arch=('x86_64')

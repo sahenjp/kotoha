@@ -13,7 +13,7 @@ DEFS = -DKOTOHA_DATA='"$(DATADIR)/kotoha"' -DKOTOHA_LIBEXEC='"$(LIBDIR)/kotoha"'
 PROTO = viewporter fractional-scale-v1 input-method-unstable-v2 virtual-keyboard-unstable-v1 text-input-unstable-v3
 VPATH = /usr/share/wayland-protocols/stable/viewporter:/usr/share/wayland-protocols/staging/fractional-scale:/usr/share/wayland-protocols/unstable/text-input:front/protocols
 HEADERS = $(PROTO:%=$(B)/%-client-protocol.h)
-OBJS = $(B)/main.o $(B)/xim.o $(B)/panel.o $(B)/wayland.o $(B)/x11.o $(PROTO:%=$(B)/%.o)
+OBJS = $(B)/main.o $(B)/settings.o $(B)/xim.o $(B)/panel.o $(B)/canvas_cairo.o $(B)/wayland.o $(B)/x11.o $(PROTO:%=$(B)/%.o)
 RUST = $(wildcard engine/src/* engine/asm/* engine/csrc/*) engine/build.rs engine/Cargo.toml
 
 all: $(B)/kotoha-ime target/release/kotoha target/kotoha.dict
@@ -39,17 +39,17 @@ $(B)/%.c: %.xml
 $(PROTO:%=$(B)/%.o): $(B)/%.o: $(B)/%.c
 	$(CC) $(FLAGS) -c $< -o $@
 
-$(B)/%.o: panel/%.c panel/panel.h engine/include/kotoha.h $(HEADERS)
+$(B)/%.o: panel/%.c panel/panel.h panel/canvas.h engine/include/kotoha.h $(HEADERS)
 	$(CC) $(FLAGS) -c $< -o $@
 
-$(B)/%.o: front/%.c front/app.h panel/panel.h engine/include/kotoha.h $(HEADERS)
+$(B)/%.o: front/%.c front/app.h front/settings.h panel/panel.h engine/include/kotoha.h $(HEADERS)
 	$(CC) $(FLAGS) -c $< -o $@
 
 $(B)/kotoha-ime: $(OBJS) $(B)/release/libkotoha.a
 	$(CC) -o $@ $^ -Wl,--gc-sections $(shell pkg-config --libs $(PKGS)) -lm -lpthread -ldl
 
-$(B)/preview: panel/preview.c panel/panel.c panel/panel.h $(B)/release/libkotoha.a
-	$(CC) $(FLAGS) panel/preview.c panel/panel.c $(B)/release/libkotoha.a -o $@ $(shell pkg-config --libs pangocairo) -lm -lpthread -ldl
+$(B)/preview: panel/preview.c panel/panel.c panel/canvas_cairo.c panel/panel.h $(B)/release/libkotoha.a
+	$(CC) $(FLAGS) panel/preview.c panel/panel.c panel/canvas_cairo.c $(B)/release/libkotoha.a -o $@ $(shell pkg-config --libs pangocairo) -lm -lpthread -ldl
 
 $(B)/vkbd: tests/e2e/vkbd.c $(B)/virtual-keyboard-unstable-v1.c $(B)/virtual-keyboard-unstable-v1-client-protocol.h
 	$(CC) $(FLAGS) $< $(B)/virtual-keyboard-unstable-v1.c -o $@ -lwayland-client -lxkbcommon

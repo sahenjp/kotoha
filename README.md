@@ -1,6 +1,6 @@
 # Kotoha（ことは）
 
-Kotoha は Linux の Wayland で動く日本語入力です。Fcitx5 や IBus は使わず、単体で動きます。入力しながら文全体が自動で変換され、変換はすべて端末の中で行われます。
+Kotoha は Linux の Wayland と Windows で動く日本語入力です。Linux では Fcitx5 や IBus を使わず、単体で動きます。入力しながら文全体が自動で変換され、変換はすべて端末の中で行われます。
 
 ![候補ウィンドウ](docs/window.png)
 
@@ -38,6 +38,12 @@ Kotoha は Linux の Wayland で動く日本語入力です。Fcitx5 や IBus �
 
 input-method-v2 に対応したコンポジタで動きます。Hyprland と labwc で動作を確認しています。GNOME と KDE Plasma には対応していません。X11 アプリには XIM で入力します。
 
+Windows 版は Windows 10（1903 以降）と Windows 11 の 64 ビット版が対象です。実機での動作はまだ確認していません。
+
+## インストール（Windows）
+
+zip を展開し、`install.cmd` を実行します。Windows キー＋スペースで Kotoha に切り替え、半角/全角キーか Ctrl+Space で日本語入力をオンにしてください。設定ファイルは `%APPDATA%\Kotoha\kotoha.conf` です。
+
 ## インストール（Arch Linux）
 
 `data/` に辞書データ、`data/models/` にモデルを用意します。
@@ -67,12 +73,15 @@ kotoha-ime --replace
 ```sh
 make            # 入力メソッド、エンジン、辞書
 make test       # 単体テストとキー操作のテスト
+make -C windows # Windows 版の zip（llvm-mingw と llama.cpp の Windows 版が必要）
 make e2e        # 独立した画面で動かす通しテスト（labwc が必要）
 ```
 
 | ディレクトリ | 言語 | 役割 |
 | --- | --- | --- |
 | `front/` | C | Wayland と XIM の入力メソッド本体 |
+| `windows/` | C | Windows の常駐プログラム、インストーラー |
+| `windows/tip/` | C | 各アプリに読み込まれる入力 DLL（TSF） |
 | `panel/` | C | 候補ウィンドウ |
 | `engine/` | Rust | ローマ字、辞書、変換、学習、入力の状態管理 |
 | `engine/asm/` | アセンブリ | 変換の最短経路計算（AVX2） |

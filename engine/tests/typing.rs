@@ -159,7 +159,9 @@ fn taking_a_suggestion_keeps_every_key() {
     }
 }
 
-/// A model that never answers must not freeze the list on old text.
+/// A model that never answers must not freeze the list on old text. A shell
+/// stands in for the model, hence Unix only.
+#[cfg(unix)]
 #[test]
 fn a_silent_model_does_not_freeze_the_list() {
     let mut d = Desk::new();

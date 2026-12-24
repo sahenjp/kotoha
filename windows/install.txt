@@ -1,0 +1,16 @@
+Kotoha 日本語入力（Windows 10 1903 以降、Windows 11、64 ビット）
+
+インストール
+  1. このフォルダーを zip から取り出します。
+  2. cmd で次を実行します。
+         kotoha-ime.exe --install
+     install.cmd をダブルクリックしても同じです。
+  3. Windows キー＋スペースで Kotoha に切り替えます。
+  4. 半角/全角キーか Ctrl＋スペースで日本語入力をオンにします。
+
+設定
+  kotoha.conf.example を %APPDATA%\Kotoha\kotoha.conf にコピーして書き換えます。
+  反映するには、サインインし直してください。
+
+アンインストール
+  「設定」の「インストールされているアプリ」から Kotoha を選びます。

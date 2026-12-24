@@ -1,5 +1,6 @@
 // Renders real candidate windows: panel_preview DICT OUTDIR
 // Writes stills for README and testing plus numbered frames of the motion.
+#include <cairo.h>
 #include <stdio.h>
 #include <string.h>
 

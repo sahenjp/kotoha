@@ -49,6 +49,16 @@ fn tail(s: &str) -> String {
     s.chars().skip(n.saturating_sub(2)).collect()
 }
 
+/// Options that create files only their owner can read. On Windows the profile
+/// directory already restricts access.
+fn private() -> fs::OpenOptions {
+    let mut o = fs::OpenOptions::new();
+    o.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
 fn clean(s: &str) -> bool {
     !s.is_empty() && !s.contains(['\t', '\n', '\r'])
 }
@@ -110,8 +120,7 @@ impl Memory {
         self.apply(t, kind, reading, surface, before);
         self.lines += 1;
         if let Some(f) = &self.file {
-            use std::os::unix::fs::OpenOptionsExt;
-            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(f) {
+            if let Ok(mut f) = private().append(true).open(f) {
                 // One write per line keeps concurrent sessions from interleaving.
                 let _ = f.write_all(format!("{t}\t{kind}\t{reading}\t{surface}\t{before}\n").as_bytes());
             }
@@ -210,12 +219,9 @@ impl Memory {
         lines.drain(..lines.len().saturating_sub(MAX_LINES * 2 / 3));
         let tmp = file.with_extension("tmp");
         let body: String = lines.iter().map(|l| l.1.as_str()).collect();
-        use std::os::unix::fs::OpenOptionsExt;
-        let written = fs::OpenOptions::new()
-            .create(true)
+        let written = private()
             .write(true)
             .truncate(true)
-            .mode(0o600)
             .open(&tmp)
             .and_then(|mut f| f.write_all(body.as_bytes()))
             .and_then(|()| fs::rename(&tmp, file));

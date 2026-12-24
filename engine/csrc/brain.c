@@ -1,9 +1,14 @@
 // Minimal scoring interface over llama.cpp for short conversion prompts.
+#include <ggml-backend.h>
 #include <ggml.h>
 #include <llama.h>
 #include <math.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #define MAX_CTX 2048
 #define MAX_BATCH 768
@@ -32,6 +37,20 @@ static void quiet(enum ggml_log_level level, const char *text, void *data) {
     (void)level, (void)text, (void)data;
 }
 
+#ifdef _WIN32
+// Each backend is a DLL. The GPU one sits in its own folder, because merely
+// loading it can crash on a broken driver, and CPU mode must avoid that.
+static void load_backends(bool gpu) {
+    WCHAR wide[MAX_PATH];
+    char path[MAX_PATH * 3 + 32];
+    ggml_backend_load_all();
+    if (!gpu || !GetModuleFileNameW(NULL, wide, MAX_PATH)) return;
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, path, MAX_PATH * 3, NULL, NULL);
+    strcpy(strrchr(path, '\\') + 1, "gpu\\ggml-vulkan.dll");
+    ggml_backend_load(path);
+}
+#endif
+
 void kb_close(kb *b) {
     if (!b) return;
     if (b->batch) llama_batch_ext_free(b->batch);
@@ -43,6 +62,9 @@ void kb_close(kb *b) {
 
 kb *kb_open(const char *path, int gpu_layers, int threads) {
     llama_log_set(quiet, NULL);
+#ifdef _WIN32
+    load_backends(gpu_layers > 0);
+#endif
     llama_backend_init();
     kb *b = calloc(1, sizeof *b);
     if (!b) return NULL;

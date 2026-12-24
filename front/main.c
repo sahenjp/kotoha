@@ -1,6 +1,7 @@
 // kotoha-ime: input method for compositors with input-method-v2.
 #define _GNU_SOURCE
 #include "app.h"
+#include "settings.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -9,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -75,8 +75,7 @@ static struct {
 } w = {.rate = 25, .delay = 600};
 
 App app;
-static char font[128] = "Noto Sans CJK JP";
-static enum { AUTO, LIGHT, DARK } theme;
+static Settings settings;
 
 int64_t now_ms(void) {
     struct timespec t;
@@ -429,41 +428,18 @@ static bool locate(const char *variable, const char *const *names, char *out, si
     return false;
 }
 
-static bool yes(const char *v) { return !strcasecmp(v, "true") || !strcasecmp(v, "yes") || !strcmp(v, "1"); }
-
-static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-
-static void configure(KtConfig *c, bool *gpu) {
-    *c = (KtConfig){.live = true, .predict = true, .learn = true, .neural = true, .page = 9};
-    app.style = (PanelStyle){.dark = true, .font = 14, .family = font, .motion = true};
+static void configure(Settings *c) {
     char path[600];
     const char *base = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
     if (base && *base) snprintf(path, sizeof path, "%s/kotoha/kotoha.conf", base);
     else snprintf(path, sizeof path, "%s/.config/kotoha/kotoha.conf", home ? home : "");
-    FILE *f = fopen(path, "re");
-    char line[256], key[32], v[128];
-    while (f && fgets(line, sizeof line, f)) {
-        if (*line == '#' || sscanf(line, " %31[A-Za-z] = %127[^\n]", key, v) != 2) continue;
-        for (size_t n = strlen(v); n && strchr(" \t\r", v[n - 1]);) v[--n] = 0;
-        if (!strcmp(key, "Active")) app.on = yes(v);
-        else if (!strcmp(key, "Live")) c->live = yes(v);
-        else if (!strcmp(key, "Predict")) c->predict = yes(v);
-        else if (!strcmp(key, "Learn")) c->learn = yes(v);
-        else if (!strcmp(key, "Neural")) c->neural = yes(v);
-        else if (!strcmp(key, "WideSpace")) c->wide_space = yes(v);
-        else if (!strcmp(key, "Gpu")) *gpu = yes(v);
-        else if (!strcmp(key, "Motion")) app.style.motion = yes(v);
-        else if (!strcmp(key, "PageSize")) c->page = clamp(atoi(v), 3, 9);
-        else if (!strcmp(key, "FontSize")) app.style.font = clamp(atoi(v), 10, 32);
-        else if (!strcmp(key, "Font")) snprintf(font, sizeof font, "%s", v);
-        else if (!strcmp(key, "Theme")) theme = !strcasecmp(v, "light") ? LIGHT : !strcasecmp(v, "dark") ? DARK : AUTO;
-        else fprintf(stderr, "kotoha-ime: unknown setting %s\n", key);
-    }
-    if (f) fclose(f);
-    if (theme != AUTO) app.style.dark = theme == DARK;
+    *c = (Settings){.font = "Noto Sans CJK JP"};
+    settings_load(c, path);
+    app.on = c->active;
+    app.style = settings_style(c, true);
 }
 
-static void open_engine(const KtConfig *c, bool gpu) {
+static void open_engine(void) {
     char dict[600], model[600], memory[600], dir[512];
     const char *program = getenv("KOTOHA_PROGRAM");
     if (!locate("KOTOHA_DICT", (const char *[]){"kotoha.dict", NULL}, dict, sizeof dict)) {
@@ -477,12 +453,12 @@ static void open_engine(const KtConfig *c, bool gpu) {
     mkdir(dir, 0700);
     snprintf(memory, sizeof memory, "%s/memory.tsv", dir);
     app.engine = kt_engine_new(dict, memory, program ? program : KOTOHA_LIBEXEC "/kotoha",
-                               found && c->neural ? model : NULL, gpu);
+                               found && settings.engine.neural ? model : NULL, settings.gpu);
     if (!app.engine) {
         fprintf(stderr, "kotoha-ime: cannot read %s\n", dict);
         exit(1);
     }
-    kt_engine_config(app.engine, c);
+    kt_engine_config(app.engine, &settings.engine);
 }
 
 // Desktop
@@ -491,7 +467,7 @@ static void open_engine(const KtConfig *c, bool gpu) {
 
 static void take_scheme(sd_bus_message *m) {
     uint32_t v;
-    if (theme == AUTO && sd_bus_message_read(m, "v", "u", &v) >= 0) app.style.dark = v == 1;
+    if (settings.theme == THEME_AUTO && sd_bus_message_read(m, "v", "u", &v) >= 0) app.style.dark = v == 1;
 }
 
 static int on_setting(sd_bus_message *m, void *data, sd_bus_error *e) {
@@ -580,9 +556,7 @@ int main(int argc, char **argv) {
         fputs("kotoha-ime: this compositor does not support input-method-v2\n", stderr);
         return 1;
     }
-    KtConfig config;
-    bool gpu = true;
-    configure(&config, &gpu);
+    configure(&settings);
     w.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     w.im = zwp_input_method_manager_v2_get_input_method(w.methods, w.seat);
     zwp_input_method_v2_add_listener(w.im, &im_listener, NULL);
@@ -590,7 +564,7 @@ int main(int argc, char **argv) {
     w.out = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(w.keyboards, w.seat);
     // Learns about a rival before the model is loaded for nothing.
     wl_display_roundtrip(w.display);
-    open_engine(&config, gpu);
+    open_engine();
     if (bus) follow_scheme(bus);
     w.panel = panel_wayland_new(w.display, on_click, NULL);
     Xim *xim = xim_new();

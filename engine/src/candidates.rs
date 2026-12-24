@@ -159,6 +159,7 @@ struct Now {
     minute: i64,
 }
 
+#[cfg(unix)]
 fn today() -> Now {
     // SAFETY: `tm` is plain data that localtime_r fills in.
     let tm = unsafe {
@@ -169,6 +170,18 @@ fn today() -> Now {
     };
     let days = days_from_civil(tm.tm_year as i64 + 1900, tm.tm_mon as i64 + 1, tm.tm_mday as i64);
     Now { days, hour: tm.tm_hour as i64, minute: tm.tm_min as i64 }
+}
+
+#[cfg(windows)]
+fn today() -> Now {
+    unsafe extern "system" {
+        fn GetLocalTime(out: *mut [u16; 8]);
+    }
+    let mut t = [0u16; 8];
+    // SAFETY: SYSTEMTIME is eight 16-bit fields.
+    unsafe { GetLocalTime(&mut t) };
+    let [year, month, _, day, hour, minute, ..] = t.map(i64::from);
+    Now { days: days_from_civil(year, month, day), hour, minute }
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {

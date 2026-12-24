@@ -2,13 +2,18 @@
 #ifndef KOTOHA_PANEL_H
 #define KOTOHA_PANEL_H
 
-#include <cairo.h>
 #include <stdbool.h>
 
 #include "kotoha.h"
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#ifdef _WIN32
+typedef struct Canvas Canvas;
+#else
+typedef struct _cairo Canvas;  // The same type as cairo_t.
 #endif
 
 typedef struct {
@@ -40,7 +45,7 @@ bool panel_wanted(const KtView *view, const PanelStyle *style);
 // Outer size in logical pixels, margin included.
 void panel_measure(const KtView *view, const PanelStyle *style, int *width, int *height);
 // `motion` may be NULL to draw the state at rest.
-void panel_draw(cairo_t *cr, const KtView *view, const PanelStyle *style, const PanelMotion *motion);
+void panel_draw(Canvas *cr, const KtView *view, const PanelStyle *style, const PanelMotion *motion);
 // Row under a point, or -1.
 int panel_row_at(const KtView *view, const PanelStyle *style, double x, double y);
 
