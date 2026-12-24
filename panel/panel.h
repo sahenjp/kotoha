@@ -10,8 +10,10 @@
 extern "C" {
 #endif
 
-#ifdef _WIN32
+#if defined(_WIN32)
 typedef struct Canvas Canvas;
+#elif defined(__APPLE__)
+typedef struct CGContext Canvas;  // What CGContextRef points to.
 #else
 typedef struct _cairo Canvas;  // The same type as cairo_t.
 #endif
