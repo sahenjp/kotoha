@@ -10,8 +10,14 @@ typedef struct {
     double back, back_alpha, ink, edge;
 } Tone;
 
-static const Tone LIGHT = {.back = 0.985, .back_alpha = 0.90, .ink = 0.04, .edge = 0.16};
-static const Tone DARK = {.back = 0.115, .back_alpha = 0.93, .ink = 1.0, .edge = 0.30};
+// Windows draws no blur behind the panel, so text underneath would show through.
+#ifdef _WIN32
+#define GLASS(alpha) 1.0
+#else
+#define GLASS(alpha) (alpha)
+#endif
+static const Tone LIGHT = {.back = 0.985, .back_alpha = GLASS(0.90), .ink = 0.04, .edge = 0.16};
+static const Tone DARK = {.back = 0.115, .back_alpha = GLASS(0.93), .ink = 1.0, .edge = 0.30};
 
 #define MAX_ROWS 9
 #define MAX_TEXT 420.0
