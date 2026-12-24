@@ -45,7 +45,7 @@ jobs:
       - name: Build dictionary and Windows binaries
         run: |
           mkdir data/mozc_oss
-          cp mozc/src/data/dictionary_oss/*.txt mozc/src/data/rules/*.def data/mozc_oss/
+          cp mozc/src/data/dictionary_oss/{*.txt,id.def} mozc/src/data/rules/*.def data/mozc_oss/
           cargo run --locked --release --no-default-features --bin kotoha -- build data target/kotoha.dict
           make -C windows stage desktop MINGW="$PWD/compiler" LLAMA="$PWD/runtime" LLAMA_INCLUDE="$PWD/headers/include" MODEL="$PWD/kotoha-ultra-90m-v1-Q8_0.gguf"
       - uses: actions/upload-artifact@v4
