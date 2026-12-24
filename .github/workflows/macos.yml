@@ -74,13 +74,15 @@ jobs:
           app="/Library/Input Methods/Kotoha.app/Contents"
           model=$(ls "$app"/Resources/*.gguf)
           for device in CPU GPU; do
-            # Only the context tells these two apart.
-            out=$(printf '川にかかる\thashiwowatatta\nご飯を食べるときの\thashiwokatta\n' |
-              env KOTOHA_LOG=1 $device=1 "$app/Helpers/kotoha" type "$app/Resources/kotoha.dict" "$model" 60)
+            # Only the context tells these two apart. Without a typist's deadline,
+            # a slow virtual machine cannot hide a wrong answer.
+            out=$(printf '川にかかる\tはしをわたった\nご飯を食べるときの\tはしをかった\n' |
+              env $device=1 "$app/Helpers/kotoha" convert "$app/Resources/kotoha.dict" "$model")
             echo "$device: $out"
             [[ "$out" == $'橋を渡った\n箸を買った' ]]
           done
       - name: Type into a text view
+        if: '!cancelled()'
         run: |
           file=$(find . -name desktop -type f)
           chmod +x "$file"
