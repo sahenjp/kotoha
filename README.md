@@ -30,7 +30,7 @@ Kotoha は Linux の Fcitx5 で動く日本語入力です。入力しながら�
 | Ctrl+Backspace | 直前の確定を取り消す |
 | Ctrl+Delete | 選択中の候補の学習を消す |
 
-配色、文字サイズ、ライブ変換や学習の有無は `fcitx5-configtool` の Kotoha の設定で変えられます。配色は既定でシステムの明暗に合わせます。
+配色、文字サイズ、候補ウィンドウの動き、ライブ変換や学習の有無は `fcitx5-configtool` の Kotoha の設定で変えられます。配色は既定でシステムの明暗に合わせます。
 
 ## インストール（Arch Linux）
 

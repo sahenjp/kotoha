@@ -4,6 +4,6 @@
       <rect width="12" height="12" rx="4"/>
     </clipPath>
   </defs>
-  <rect width="12" height="12" rx="4" fill="#3d6c9b"/>
+  <rect width="12" height="12" rx="4" fill="#2e2e34"/>
   <rect x="0" y="10" width="12" height="2" fill="#7aa2f7" clip-path="url(#kotoha-highlight-accent)"/>
 </svg>

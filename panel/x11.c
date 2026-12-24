@@ -89,7 +89,7 @@ bool panel_x11_show(PanelX11 *p, int x, int y, int h, double scale, const KtView
     cairo_t *cr = cairo_create(p->surface);
     cairo_push_group(cr);
     cairo_scale(cr, scale, scale);
-    panel_draw(cr, view, style);
+    panel_draw(cr, view, style, NULL);
     cairo_pop_group_to_source(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_paint(cr);

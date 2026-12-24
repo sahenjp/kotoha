@@ -16,16 +16,31 @@ typedef struct {
     double font;  // Candidate size in pixels.
     const char *family;
     bool compose;  // The app cannot show the preedit, so the window does.
+    bool motion;
 } PanelStyle;
 
-// Transparent border around the window that holds its shadow.
-#define PANEL_MARGIN 6
+// Where the selection is on its way to `to`, in rows. Zero-initialise it.
+typedef struct {
+    bool live;
+    double to;
+    double head, head_v, tail, tail_v;
+    double open, open_v;
+} PanelMotion;
+
+// Points the motion at the current choice; a fresh one starts by unrolling.
+void panel_motion_aim(PanelMotion *motion, const KtView *view, bool animate);
+// Advances by `dt` seconds. Returns whether another frame is needed.
+bool panel_motion_step(PanelMotion *motion, double dt);
+
+// Transparent border that separates the window from the text line.
+#define PANEL_MARGIN 4
 
 // Whether `view` has anything to show.
 bool panel_wanted(const KtView *view, const PanelStyle *style);
 // Outer size in logical pixels, margin included.
 void panel_measure(const KtView *view, const PanelStyle *style, int *width, int *height);
-void panel_draw(cairo_t *cr, const KtView *view, const PanelStyle *style);
+// `motion` may be NULL to draw the state at rest.
+void panel_draw(cairo_t *cr, const KtView *view, const PanelStyle *style, const PanelMotion *motion);
 // Row under a point, or -1.
 int panel_row_at(const KtView *view, const PanelStyle *style, double x, double y);
 

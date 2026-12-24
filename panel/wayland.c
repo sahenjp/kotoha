@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 
@@ -39,6 +40,10 @@ struct PanelWayland {
     struct zwp_input_popup_surface_v2 *popup;
     struct zwp_input_method_v2 *owner;
     Buffer buffers[3];
+    struct wl_callback *frame;
+    PanelMotion motion;
+    double clock;
+    int total;  // Size of the list last shown, to spot a new one.
 
     double scale;
     bool stale;  // The view changed but no buffer was free to draw it.
@@ -52,6 +57,22 @@ struct PanelWayland {
 };
 
 static void draw(PanelWayland *p);
+
+static double seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static void on_frame(void *data, struct wl_callback *callback, uint32_t time) {
+    (void)time;
+    PanelWayland *p = data;
+    wl_callback_destroy(callback);
+    p->frame = NULL;
+    draw(p);
+}
+
+static const struct wl_callback_listener frame_listener = {.done = on_frame};
 
 static void buffer_free(Buffer *b) {
     if (b->buffer) wl_buffer_destroy(b->buffer);
@@ -214,6 +235,9 @@ void panel_wayland_hide(PanelWayland *p) {
     p->stale = false;
     p->over = false;
     p->owner = NULL;
+    p->motion = (PanelMotion){0};
+    if (p->frame) wl_callback_destroy(p->frame);
+    p->frame = NULL;
     if (p->popup && p->surface) {
         // Unmap first, so the compositor repaints what the window covered.
         wl_surface_attach(p->surface, NULL, 0, 0);
@@ -246,6 +270,9 @@ void panel_wayland_free(PanelWayland *p) {
 
 static void draw(PanelWayland *p) {
     if (!p->view || !p->surface) return;
+    double now = seconds();
+    bool moving = panel_motion_step(&p->motion, now - p->clock);
+    p->clock = now;
     int w, h;
     panel_measure(p->view, &p->style, &w, &h);
     double scale = p->viewport ? p->scale : 1;
@@ -255,13 +282,17 @@ static void draw(PanelWayland *p) {
     cairo_surface_t *img = cairo_image_surface_create_for_data(b->data, CAIRO_FORMAT_ARGB32, b->w, b->h, b->w * 4);
     cairo_t *cr = cairo_create(img);
     cairo_scale(cr, (double)b->w / w, (double)b->h / h);
-    panel_draw(cr, p->view, &p->style);
+    panel_draw(cr, p->view, &p->style, &p->motion);
     cairo_destroy(cr);
     cairo_surface_destroy(img);
     if (p->viewport) wp_viewport_set_destination(p->viewport, w, h);
     b->busy = true;
     wl_surface_attach(p->surface, b->buffer, 0, 0);
     wl_surface_damage(p->surface, 0, 0, w, h);
+    if (moving && !p->frame) {
+        p->frame = wl_surface_frame(p->surface);
+        wl_callback_add_listener(p->frame, &frame_listener, p);
+    }
     wl_surface_commit(p->surface);
     wl_display_flush(p->display);
 }
@@ -283,8 +314,13 @@ bool panel_wayland_show(PanelWayland *p, struct zwp_input_method_v2 *im, const K
             wp_fractional_scale_v1_add_listener(p->fraction, &scale_listener, p);
         }
     }
+    // A new list of another phrase starts afresh; paging lets the bar sweep.
+    if (view->total != p->total && view->offset == 0 && view->pick == 0) p->motion.live = false;
+    p->total = view->total;
     p->view = view;
     p->style = *style;
+    if (!p->frame) p->clock = seconds() - 1.0 / 120;
+    panel_motion_aim(&p->motion, view, style->motion);
     draw(p);
     return true;
 }

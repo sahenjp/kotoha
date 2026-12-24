@@ -57,6 +57,7 @@ FCITX_CONFIGURATION(
     Option<bool> wideSpace{this, "WideSpace", "スペースキーで全角スペースを入力する", false};
     OptionWithAnnotation<PanelTheme, PanelThemeLabels> theme{this, "Theme", "候補ウィンドウの配色",
                                                                      PanelTheme::Auto};
+    Option<bool> motion{this, "Motion", "候補ウィンドウを動かす", true};
     Option<int, IntConstrain> size{this, "FontSize", "候補の文字サイズ（px）", 14, IntConstrain(10, 32)};
     Option<std::string> font{this, "Font", "候補のフォント", "Noto Sans CJK JP"};
     Option<int, IntConstrain> page{this, "PageSize", "1ページの候補数", 9, IntConstrain(3, 9)};);
@@ -335,7 +336,7 @@ private:
 
     PanelStyle style(bool compose) const {
         const bool dark = *config_.theme == PanelTheme::Dark || (*config_.theme == PanelTheme::Auto && dark_);
-        return {dark, static_cast<double>(*config_.size), config_.font->c_str(), compose};
+        return {dark, static_cast<double>(*config_.size), config_.font->c_str(), compose, *config_.motion};
     }
 
     bool showOwn(InputContext *ic, const KtView *v, bool compose) {
