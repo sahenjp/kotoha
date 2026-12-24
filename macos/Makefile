@@ -13,7 +13,8 @@ T_x86_64 = x86_64-apple-darwin
 # llama.cpp's Metal code targets Apple GPUs; Intel Macs run the model on the CPU.
 METAL_arm64 = ON
 METAL_x86_64 = OFF
-GPU_arm64 = -lggml-metal -framework Metal -framework MetalKit
+# rustc links without compiler-rt, where the version checks in the Metal code live.
+GPU_arm64 = -lggml-metal -framework Metal -framework MetalKit $(shell clang -print-runtime-dir)/libclang_rt.osx.a
 
 B = ../target/macos
 APP = $(B)/root/Kotoha.app
