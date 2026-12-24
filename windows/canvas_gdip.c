@@ -23,8 +23,8 @@ static ARGB color(double ink, double alpha) {
 
 static void setup(GpGraphics *g) {
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-    // ClearType needs an opaque background, which this window does not have.
-    GdipSetTextRenderingHint(g, TextRenderingHintAntiAlias);
+    // The panel is opaque on Windows, so ClearType has a background to blend with.
+    GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
     GdipSetPageUnit(g, UnitPixel);
 }
 
@@ -101,7 +101,7 @@ double canvas_text(Canvas *c, const char *text, const PanelStyle *s, double size
     GdipGetCellDescent(shared.family, FontStyleRegular, &descent);
     GdipGetEmHeight(shared.family, FontStyleRegular, &em);
     double height = size * (ascent + descent) / (em ? em : 1);
-    RectF at = {(REAL)(right ? x - w : x), (REAL)(y - height / 2), 10000, (REAL)height * 2};
+    RectF at = {(REAL)(right ? x - w : x), (REAL)round(y - height / 2), 10000, (REAL)height * 2};
     GpSolidFill *fill;
     GdipCreateSolidFill(color(ink, alpha), &fill);
     GdipDrawString(c->g, buffer, -1, f, &at, shared.format, (GpBrush *)fill);

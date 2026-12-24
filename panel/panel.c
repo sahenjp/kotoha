@@ -13,8 +13,10 @@ typedef struct {
 // Windows draws no blur behind the panel, so text underneath would show through.
 #ifdef _WIN32
 #define GLASS(alpha) 1.0
+#define FADE(alpha) (0.5 + 0.5 * (alpha))  // Faint thin strokes break up without blur.
 #else
 #define GLASS(alpha) (alpha)
+#define FADE(alpha) (alpha)
 #endif
 static const Tone LIGHT = {.back = 0.985, .back_alpha = GLASS(0.90), .ink = 0.04, .edge = 0.16};
 static const Tone DARK = {.back = 0.115, .back_alpha = GLASS(0.93), .ink = 1.0, .edge = 0.30};
@@ -232,8 +234,8 @@ void panel_draw(Canvas *cr, const KtView *v, const PanelStyle *s, const PanelMot
         if (l.head > 0) draw_line(cr, v, s, &l, t, l.head / 2 + 1 * u);
         for (int i = 0; i < l.rows; i++) {
             double y = l.head + l.pad + (i + 0.5) * l.row;
-            canvas_text(cr, v->cands[i].text, s, s->font, MAX_TEXT * u, t->ink, i ? 0.62 : 1, l.lead, y, false);
-            if (i == 1) canvas_text(cr, "Tab", s, s->font * 0.72, 0, t->ink, 0.42, l.width - 9 * u, y, true);
+            canvas_text(cr, v->cands[i].text, s, s->font, MAX_TEXT * u, t->ink, i ? FADE(0.62) : 1, l.lead, y, false);
+            if (i == 1) canvas_text(cr, "Tab", s, s->font * 0.72, 0, t->ink, FADE(0.42), l.width - 9 * u, y, true);
         }
         canvas_end(cr);
         return;
@@ -250,10 +252,10 @@ void panel_draw(Canvas *cr, const KtView *v, const PanelStyle *s, const PanelMot
     for (int i = 0; i < l.rows; i++) {
         double grow = swell(m->head, i, l.rows);
         double y = (top_of(&l, m->head, i) + top_of(&l, m->head, i + 1)) / 2;
-        double alpha = 0.62 + 0.38 * grow;
+        double alpha = FADE(0.62) + (1 - FADE(0.62)) * grow;
         char num[12];
         snprintf(num, sizeof num, "%d", i + 1);
-        canvas_text(cr, num, s, s->font * 0.72, 0, t->ink, 0.42 * (1 - fmin(grow * 2, 1)), 14 * u, y, true);
+        canvas_text(cr, num, s, s->font * 0.72, 0, t->ink, FADE(0.42) * (1 - fmin(grow * 2, 1)), 14 * u, y, true);
         double x = l.lead, size = s->font * (1 + growth(v->cands[i].text, s) * grow);
         x += canvas_text(cr, v->cands[i].text, s, size, MAX_TEXT * u, t->ink, alpha, x, y, false);
         if (grow > 0.5) {
