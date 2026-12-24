@@ -1,0 +1,72 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kotoha-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("engine/Cargo.toml", "rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version"
+            exit 1
+          fi
+          grep -Fx "pkgver=$version" packaging/arch/PKGBUILD
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    uses: ./.github/workflows/linux.yml
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows.yml
+
+  draft:
+    needs: [version, linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: '*-package'
+          merge-multiple: true
+      - name: Create a new draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -eo pipefail
+          zip="Kotoha-${TAG#v}-windows-x64.zip"
+          arch=(kotoha-ime-"${TAG#v}"-*-x86_64.pkg.tar.zst)
+          [[ ${#arch[@]} == 1 && -s "$arch" && -s "$zip" ]]
+          sha256sum "$zip" "$arch" > SHA256SUMS
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$TAG" <<< "$releases"; then
+            echo "::error::Release $TAG already exists"
+            exit 1
+          fi
+          tags=$(gh api --paginate "repos/$GH_REPO/tags?per_page=100" --jq '.[] | [.name,.commit.sha] | @tsv')
+          commit=$(awk -v tag="$TAG" '$1 == tag {print $2}' <<< "$tags")
+          [[ -z "$commit" || "$commit" == "$GITHUB_SHA" ]]
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "Kotoha $TAG" \
+            --notes 'Windows x64 版と Arch Linux 版です。どちらも変換辞書とローカルで動作する AI モデルを同梱しています。ダウンロード後の確認には SHA256SUMS をご利用ください。' \
+            "$zip" "$arch" SHA256SUMS
