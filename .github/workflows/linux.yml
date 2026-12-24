@@ -1,0 +1,49 @@
+name: Linux
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    timeout-minutes: 35
+    steps:
+      - name: Install build and desktop dependencies
+        run: |
+          pacman -Syu --needed --noconfirm git rust clang llama-cpp ggml pango cairo wayland libxcb xcb-imdkit \
+            libxkbcommon libxkbcommon-x11 systemd-libs wayland-protocols unzip labwc xorg-xwayland \
+            dbus grim python-gobject gtk4 noto-fonts-cjk procps-ng
+          useradd -m builder
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/inputs
+      - name: Build package and run Cargo tests
+        run: |
+          chown -R builder "$GITHUB_WORKSPACE"
+          cd packaging/arch
+          runuser -u builder -- makepkg
+          test -s kotoha-ime-*.pkg.tar.zst
+      - name: Exercise Wayland and X11 under headless labwc
+        run: |
+          runuser -u builder -- make e2e || {
+            cat /tmp/kotoha-e2e/*.log
+            exit 1
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: arch-package
+          path: packaging/arch/*.pkg.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

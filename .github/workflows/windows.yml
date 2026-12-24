@@ -3,6 +3,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -12,25 +17,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: google/mozc
-          ref: 3ad5dc3e78f4104d9ce24ab573eb0767ce87052d
-          sparse-checkout: |
-            src/data/dictionary_oss
-            src/data/rules
-          path: mozc
-      - uses: actions/checkout@v4
+          persist-credentials: false
+      - uses: ./.github/actions/inputs
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ggml-org/llama.cpp
-          ref: b13368
+          ref: 7b923e60af99239b876f33c192b736623ab573cf
+          persist-credentials: false
           sparse-checkout: |
             include
             ggml/include
           path: headers
       - name: Prepare compiler and runtime
         run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools
           rustup target add x86_64-pc-windows-gnullvm
           curl -fLsS --retry 3 -o llvm.tar.xz https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz
           echo '7f4e94c4c3a22644d55d161c15c3c0cb4aae2373a83af87e460bb8c0af7058be  llvm.tar.xz' | sha256sum -c -
@@ -40,15 +43,18 @@ jobs:
           echo '77549767d85ad0fa04d8c5823394baad7b24ee032e2f444b065c65d51e125a07  llama.zip' | sha256sum -c -
           unzip -qj llama.zip '*.dll' -d runtime
           cp headers/ggml/include/*.h headers/include/
-          curl -fLsS --retry 3 -o kotoha-ultra-90m-v1-Q8_0.gguf https://github.com/sahenjp/kotoha/releases/download/v0.1.0-14/kotoha-ultra-90m-v1-Q8_0.gguf
-          echo '221edf0a1546bb2471c6d6d74c5631b0883dca9338e3449537df44025984e0ee  kotoha-ultra-90m-v1-Q8_0.gguf' | sha256sum -c -
       - name: Build dictionary and Windows binaries
         run: |
-          mkdir data/mozc_oss
-          cp mozc/src/data/dictionary_oss/{*.txt,id.def} mozc/src/data/rules/*.def data/mozc_oss/
           cargo run --locked --release --no-default-features --bin kotoha -- build data target/kotoha.dict
-          make -C windows stage desktop MINGW="$PWD/compiler" LLAMA="$PWD/runtime" LLAMA_INCLUDE="$PWD/headers/include" MODEL="$PWD/kotoha-ultra-90m-v1-Q8_0.gguf"
-      - uses: actions/upload-artifact@v4
+          make -C windows all desktop MINGW="$PWD/compiler" LLAMA="$PWD/runtime" LLAMA_INCLUDE="$PWD/headers/include"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-package
+          path: target/windows/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: windows-test
           retention-days: 1
@@ -61,7 +67,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: windows-test
       - name: Install and check both COM registrations
@@ -87,7 +93,7 @@ jobs:
         run: |
           $p = Start-Process .\Kotoha\kotoha-ime.exe -ArgumentList '--uninstall' -Verb RunAs -Wait -PassThru
           if ($p.ExitCode) { throw "Uninstall failed ($($p.ExitCode))" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: desktop-screenshots

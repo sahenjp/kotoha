@@ -1,0 +1,11 @@
+name: Prepare dictionary sources and model
+description: Verify public inputs before unpacking
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: downloads
+        key: inputs-${{ hashFiles('.github/actions/inputs/*') }}
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/fetch.sh"
