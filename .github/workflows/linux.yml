@@ -23,6 +23,8 @@ jobs:
           pacman -Syu --needed --noconfirm git rust clang llama-cpp ggml pango cairo wayland libxcb xcb-imdkit \
             libxkbcommon libxkbcommon-x11 systemd-libs wayland-protocols unzip labwc xorg-xwayland \
             dbus grim python-gobject gtk4 noto-fonts-cjk procps-ng
+          # The container excludes CAP_SYS_NICE from its bounding set.
+          install -m755 /usr/bin/labwc /usr/local/bin/labwc
           useradd -m builder
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -36,7 +38,7 @@ jobs:
           test -s kotoha-ime-*.pkg.tar.zst
       - name: Exercise Wayland and X11 under headless labwc
         run: |
-          runuser -u builder -- make e2e || {
+          runuser -u builder -- env PATH="/usr/local/bin:$PATH" make e2e || {
             cat /tmp/kotoha-e2e/*.log
             exit 1
           }
