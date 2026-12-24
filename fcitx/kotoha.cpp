@@ -53,7 +53,7 @@ FCITX_CONFIGURATION(
     Option<bool> neural{this, "Neural", "ローカルAIで変換精度を上げる", true};
     Option<bool> gpu{this, "Gpu", "AIの計算にGPUを使う（再起動後に反映）", true};
     Option<bool> learn{this, "Learn", "選び直した変換を覚える", true};
-    Option<bool> predict{this, "Predict", "よく使う文の続きをTabで補完する", true};
+    Option<bool> predict{this, "Predict", "入力中に候補を表示する（Tabで選択）", true};
     Option<bool> wideSpace{this, "WideSpace", "スペースキーで全角スペースを入力する", false};
     OptionWithAnnotation<PanelTheme, PanelThemeLabels> theme{this, "Theme", "候補ウィンドウの配色",
                                                                      PanelTheme::Auto};
@@ -397,9 +397,6 @@ private:
             }
             list->setGlobalCursorIndex(v->pick);
             panel.setCandidateList(std::move(list));
-            panel.setAuxDown(Text(std::to_string(v->offset + v->pick + 1) + " / " + std::to_string(v->total)));
-        } else if (*v->hint) {
-            panel.setAuxDown(Text(std::string("Tab  ") + v->hint));
         }
     }
 

@@ -4,7 +4,7 @@
 # at $BLOOD, dictionary sources under data/, and a GGUF model in data/models/.
 
 pkgname=kotoha-ime
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc='Japanese input method for Fcitx5 with live conversion and a local language model'
 arch=('x86_64')

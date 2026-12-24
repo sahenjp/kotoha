@@ -33,10 +33,9 @@ typedef struct {
     int32_t n_spans;
     const KtCand *cands;  // The visible page only.
     int32_t n_cands;
-    int32_t pick;
+    int32_t pick;  // -1 while the list only accompanies typing.
     int32_t offset;
     int32_t total;
-    const char *hint;
 } KtView;
 
 typedef struct {

@@ -120,6 +120,14 @@ struct Ranking {
     count: usize,
 }
 
+#[derive(Clone)]
+struct Offer {
+    reading: String,
+    text: String,
+    /// Where the phrase being typed starts in `text`, in bytes.
+    from: usize,
+}
+
 struct Undo {
     text: String,
     units: Vec<Unit>,
@@ -135,11 +143,11 @@ pub struct View {
     /// Cursor position in characters.
     pub caret: usize,
     pub cands: Vec<(String, &'static str)>,
-    pub pick: usize,
+    /// Chosen row, or `None` while the list only accompanies typing.
+    pub pick: Option<usize>,
     /// Zero-based index of the first listed candidate, and the full count.
     pub offset: usize,
     pub total: usize,
-    pub hint: String,
 }
 
 #[derive(Default)]
@@ -155,8 +163,8 @@ pub struct Session {
     locked_for: String,
     /// Closed phrases seen after the previous key; two agreeing keys lock them.
     closing: String,
-    /// The last locked phrase is a word plus a particle, so it is likely complete.
-    whole: bool,
+    /// The text on screen is still a sensible reading, by lattice cost.
+    sound: bool,
     paused: bool,
     /// Whether `live` came from the model.
     refined: bool,
@@ -165,7 +173,11 @@ pub struct Session {
     ranking: Option<Ranking>,
     held: Option<Held>,
     context: String,
-    hint: Option<(String, String)>,
+    /// Shown while typing: what Enter would commit, then predictions and others.
+    offers: Vec<Offer>,
+    offer: Option<usize>,
+    /// Runner-up conversions of the whole reading.
+    others: Vec<String>,
     undo: Option<Undo>,
     /// The application confirmed that the undoable text sits before the cursor.
     undoable: bool,
@@ -178,9 +190,13 @@ pub struct Session {
 /// How long Enter or Space may hold for a model reply that is on its way.
 pub const HOLD: Duration = Duration::from_millis(50);
 /// A gap in typing after which the phrase being typed is converted on screen.
-pub const PAUSE: Duration = Duration::from_millis(220);
+pub const PAUSE: Duration = Duration::from_millis(160);
 /// Later than this, reordering a visible list would confuse the reader.
 const RANK_LIMIT: Duration = Duration::from_millis(150);
+/// Extra lattice cost at which text on screen stops being a sensible reading.
+const SOUND: i32 = 3000;
+/// Rows in the list that accompanies typing.
+const OFFERS: usize = 5;
 const RANKED: usize = 16;
 const PARTICLES: &str =
     "で を が は の に と も へ から まで や だ です って とか じゃ なら より だけ しか";
@@ -246,7 +262,10 @@ impl Session {
             return self.idle(e, key, m);
         }
         self.undo = None;
-        if self.select.is_some() {
+        if self.offer.is_some() {
+            self.offering(e, key, m);
+            true
+        } else if self.select.is_some() {
             self.selecting(e, key, m)
         } else {
             self.composing(e, key, m)
@@ -336,17 +355,120 @@ impl Session {
                 self.hold(e, Held::Commit);
             }
             Key::Escape => self.reset(),
-            Key::Space | Key::Henkan | Key::Down => self.convert(e),
-            Key::Up => self.convert(e),
-            Key::Tab => match self.hint.take() {
-                Some(h) => self.accept(h),
-                None => self.convert(e),
-            },
+            Key::Space | Key::Henkan | Key::Up => self.convert(e),
+            // The first row is what Enter commits, so entering starts below it.
+            Key::Tab | Key::Down => self.enter_offers(e),
             Key::Muhenkan => self.shape(e, 7),
             Key::F(n @ 6..=10) => self.shape(e, n),
             Key::PageUp | Key::PageDown | Key::F(_) => {}
         }
         true
+    }
+
+    /// Moves into the list. It is rebuilt first, because a row that misses the
+    /// latest keys would drop them when taken.
+    fn enter_offers(&mut self, e: &mut Engine) {
+        let before = self.reading();
+        self.settle();
+        if self.reading() != before {
+            self.refresh(e);
+        }
+        self.update_offers(e);
+        if self.offers.len() > 1 {
+            self.offer = Some(1);
+        } else {
+            self.convert(e);
+        }
+    }
+
+    /// Keys while a suggestion is chosen.
+    fn offering(&mut self, e: &mut Engine, key: Key, m: Mods) {
+        let (Some(i), n) = (self.offer, self.offers.len()) else { return };
+        match key {
+            Key::Up | Key::Left => self.offer = Some((i + n - 1) % n),
+            Key::Tab | Key::Space if m.shift => self.offer = Some((i + n - 1) % n),
+            Key::Tab | Key::Space | Key::Henkan | Key::Down | Key::Right => self.offer = Some((i + 1) % n),
+            Key::Enter => self.take_offer(e, i),
+            Key::Escape | Key::Backspace => self.offer = None,
+            Key::Char(c @ '1'..='9') if !m.ctrl => self.take_offer(e, c as usize - '1' as usize),
+            Key::Char('m' | 'j') if m.ctrl => self.take_offer(e, i),
+            Key::Char(c) if !m.ctrl => {
+                self.take_offer(e, i);
+                self.insert(e, c);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn take_offer(&mut self, e: &mut Engine, i: usize) {
+        let Some(o) = self.offers.get(i).cloned() else { return };
+        let reading = self.reading();
+        // A click can land on a row that is older than the last key.
+        if !self.pending.is_empty() || !o.reading.starts_with(&reading) {
+            return;
+        }
+        let remember = e.config.learn && !self.private;
+        if remember && i > 0 && o.reading == reading {
+            e.memory.choose(&reading, &o.text, &self.context);
+        }
+        if remember {
+            e.memory.commit(&o.reading, &o.text);
+        }
+        let units = std::mem::take(&mut self.units);
+        self.reset();
+        self.emit(o.text.clone());
+        self.undo = Some(Undo { text: o.text, units });
+    }
+
+    pub fn suggesting(&self) -> bool {
+        self.select.is_none() && !self.offers.is_empty()
+    }
+
+    fn update_offers(&mut self, e: &Engine) {
+        let reading = self.reading();
+        if !e.config.predict || self.caret < self.units.len() || moras(&reading) < 2 {
+            self.offers.clear();
+            return;
+        }
+        // Between kana the list stays as it is instead of blinking.
+        if !self.pending.is_empty() && !self.offers.is_empty() {
+            return;
+        }
+        let first = self.outcome(e);
+        // Earlier phrases are on screen already; rows differ only in the last one.
+        let head = self.live.as_ref().map_or(String::new(), |l| {
+            // One kana alone has only noise to offer; show it with its neighbour.
+            let short = l.segs.last().is_some_and(|s| moras(&slice(&reading, s.start, s.end)) < 2) as usize;
+            l.segs[..l.segs.len().saturating_sub(1 + short)].iter().map(|s| s.surface.as_str()).collect()
+        });
+        let from = if first.starts_with(&head) { head.len() } else { 0 };
+        let mut list = vec![(reading.clone(), first.clone())];
+        if !self.private {
+            list.extend(e.memory.predict(&reading, 2));
+        }
+        list.extend(self.complete_word(e, &reading));
+        list.extend(self.others.iter().map(|t| (reading.clone(), t.clone())));
+        let mut seen = std::collections::HashSet::new();
+        list.retain(|(_, t)| t.starts_with(&first[..from]) && t.len() > from && seen.insert(t.clone()));
+        list.truncate(OFFERS);
+        self.offers = list.into_iter().map(|(reading, text)| Offer { reading, text, from }).collect();
+    }
+
+    /// Finishes the last word from the dictionary, as ありが does ありがとう.
+    fn complete_word(&self, e: &Engine, reading: &str) -> Option<(String, String)> {
+        let live = self.live.as_ref()?;
+        let last = live.segs.last().filter(|s| moras(&slice(reading, s.start, s.end)) >= 3)?;
+        let key = kana::encode(&slice(reading, last.start, last.end));
+        let (cost, k, text) = e
+            .dict
+            .extensions(&key, 400)
+            .flat_map(|k| e.dict.entries_of(k).iter().map(move |w| (w.cost, k, w)))
+            .filter(|(_, _, w)| !e.dict.is_name(w))
+            .min_by_key(|(c, k, _)| (*c, *k))
+            .map(|(c, k, w)| (c, k, e.dict.surface(w)))?;
+        let head: String = live.segs[..live.segs.len() - 1].iter().map(|s| s.surface.as_str()).collect();
+        let whole = slice(reading, 0, last.start) + &e.dict.key_text(k);
+        (cost < 4600).then(|| (whole, head + text))
     }
 
     fn selecting(&mut self, e: &mut Engine, key: Key, m: Mods) -> bool {
@@ -421,35 +543,28 @@ impl Session {
         let before = self.display(e);
         self.paused = true;
         self.lock(e);
-        if e.config.predict && !self.private && self.caret == self.units.len() && self.pending.is_empty() {
-            self.hint = e.memory.predict(&self.reading());
-        }
-        self.hint.is_some() || before != self.display(e)
+        self.update_offers(e);
+        before != self.display(e)
     }
 
     /// Moves converted text onto the screen: all of it in a pause, otherwise
     /// only phrases that later input has closed and that extend what is shown.
     fn lock(&mut self, e: &Engine) {
         let reading = self.reading();
-        let common = reading.chars().zip(self.locked_for.chars()).take_while(|(a, b)| a == b).count();
-        while self.locked.last().is_some_and(|s| s.end > common) {
-            self.locked.pop();
-        }
+        self.trim_locked(&reading);
         let segs = self.result(e);
         // One kana may still turn out to belong to the phrase before it.
         let short = segs.last().is_some_and(|s| s.end - s.start < 2) as usize;
         let closed = segs.iter().rev().nth(short).map_or(0, |s| s.start);
-        if self.paused {
-            // One more kana is too little to overturn a finished phrase on screen,
-            // as when 今日は would briefly turn into 向背.
-            let done = self.locked.last().map_or(0, |s| s.end);
-            let join = |v: &[Seg]| v.iter().map(|s| s.surface.as_str()).collect::<String>();
-            let keeps = join(&segs).starts_with(&join(&self.locked));
-            if keeps || !self.whole || chars(&reading) > done + 1 {
+        // A word of some length, or one closed by a particle, reads well already.
+        let ready = self.waiting.is_none() && self.pending.is_empty() && self.caret == self.units.len();
+        let last = segs.last().map_or((0, 0), |s| (s.start, s.end));
+        let words = self.live.iter().flat_map(|l| &l.words).filter(|w| w.start >= last.0).count();
+        let formed = words >= 2 || self.common_word(e, &reading, last) && moras(&slice(&reading, last.0, last.1)) >= 3;
+        if self.paused || ready && formed {
+            // Only a pause may take back a conversion that is already on screen.
+            if self.agrees(&segs) || self.paused && !self.keeps(&segs, &reading) {
                 self.locked = segs;
-                let last = self.locked.last().map_or(0, |s| s.start);
-                let words = self.live.iter().flat_map(|l| &l.words).filter(|w| w.start >= last).count();
-                self.whole = words >= 2;
             }
         } else {
             // Kana that merely stayed kana is not a visible decision to protect.
@@ -477,6 +592,49 @@ impl Session {
             self.closing = now;
         }
         self.locked_for = reading;
+    }
+
+    /// Rules out names and rare words, which a half-typed common word often hits.
+    fn common_word(&self, e: &Engine, reading: &str, (start, end): (usize, usize)) -> bool {
+        let Some(w) = self.live.iter().flat_map(|l| &l.words).find(|w| w.start == start && w.end == end) else {
+            return false;
+        };
+        let key = e.dict.find(&kana::encode(&slice(reading, start, end)));
+        key.is_some_and(|k| {
+            let words = e.dict.entries_of(k).iter();
+            words.filter(|x| !e.dict.is_name(x)).any(|x| x.cost < 7000 && e.dict.surface(x) == w.surface)
+        })
+    }
+
+    /// Drops locked phrases that an edit has changed.
+    fn trim_locked(&mut self, reading: &str) {
+        let common = reading.chars().zip(self.locked_for.chars()).take_while(|(a, b)| a == b).count();
+        while self.locked.last().is_some_and(|s| s.end > common) {
+            self.locked.pop();
+        }
+    }
+
+    /// Whether `segs` leaves every visible conversion as it is. Trailing kana
+    /// on screen is not a decision yet.
+    fn agrees(&self, segs: &[Seg]) -> bool {
+        let join = |v: &[Seg]| v.iter().map(|s| s.surface.as_str()).collect::<String>();
+        join(segs).starts_with(join(&self.locked).trim_end_matches(|c| matches!(c, 'ぁ'..='ゖ' | 'ー')))
+    }
+
+    /// Whether the screen wins over a disagreeing conversion. A kana or two is
+    /// too little to overturn sound text, as when 今日は would turn into 向背.
+    fn keeps(&self, segs: &[Seg], reading: &str) -> bool {
+        let done = self.locked.last().map_or(0, |s| s.end);
+        !self.agrees(segs) && self.sound && chars(reading) <= done + 2
+    }
+
+    /// What Enter commits.
+    fn outcome(&self, e: &Engine) -> String {
+        let segs = self.result(e);
+        if e.config.live && (self.paused || self.keeps(&segs, &self.reading())) {
+            return self.display(e);
+        }
+        segs.iter().map(|s| s.surface.as_str()).collect()
     }
 
     /// Text on screen while typing: settled phrases, then plain kana.
@@ -606,13 +764,14 @@ impl Session {
     }
 
     fn refresh(&mut self, e: &mut Engine) {
-        self.waiting = None;
-        self.hint = None;
+        let behind = self.waiting.take().is_some();
+        self.offer = None;
         self.paused = false;
         let reading = self.reading();
         if reading.is_empty() {
             self.live = None;
             self.locked.clear();
+            self.offers.clear();
             return;
         }
         let hints = self.hints(e, &reading);
@@ -631,12 +790,22 @@ impl Session {
             sticky.retain(same);
         }
         let l = Lattice::new(&e.dict, &reading, e.dict.left_id(&self.context), &sticky);
-        self.live = l.nbest(1).pop();
+        self.trim_locked(&reading);
+        let mut best = l.nbest(16);
+        let floor = best.first().map_or(0, |p| p.cost);
+        self.sound = l.align(&self.display(e)).is_some_and(|p| p.cost < floor + SOUND);
+        self.others = best.iter().skip(1).map(Path::text).collect();
+        self.live = (!best.is_empty()).then(|| best.remove(0));
         self.refined = false;
         if e.config.neural && chars(&reading) >= 2 {
             self.waiting = e.worker.send(&self.context, &reading, Job::Convert(hints));
         }
         self.lock(e);
+        // With a model reply on its way, the list waits and changes once, unless
+        // the model already failed to keep up with the previous key.
+        if self.waiting.is_none() || self.offers.is_empty() || behind {
+            self.update_offers(e);
+        }
     }
 
     fn spans_same(&self, old: &Path, h: &Hint) -> bool {
@@ -652,15 +821,18 @@ impl Session {
         let Some(id) = self.waiting else { return false };
         let Some(reply) = e.worker.take(id, wait) else { return false };
         self.waiting = None;
-        let before = self.display(e);
-        if self.refine(reply) {
-            self.lock(e);
-        }
-        self.release(e) || before != self.display(e)
+        let offers = |s: &Self| s.offers.iter().map(|o| o.text.clone()).collect::<Vec<_>>();
+        let before = (self.display(e), offers(self));
+        self.refine(reply);
+        self.lock(e);
+        self.update_offers(e);
+        self.release(e) || before != (self.display(e), offers(self))
     }
 
     fn refine(&mut self, reply: Reply) -> bool {
         let Reply::Paths(paths) = reply else { return false };
+        let more: Vec<String> = paths.iter().skip(1).map(Path::text).collect();
+        self.others.splice(0..0, more);
         let Some(best) = paths.into_iter().next() else { return false };
         if self.select.is_some() || best.segs.last().map(|s| s.end) != Some(chars(&self.reading())) {
             return false;
@@ -733,7 +905,6 @@ impl Session {
         if self.reading() != before || self.live.is_none() {
             self.refresh(e);
         }
-        self.hint = None;
         self.hold(e, Held::Convert);
     }
 
@@ -897,7 +1068,6 @@ impl Session {
         if self.select.is_none() {
             self.settle();
             self.latin = false;
-            self.hint = None;
             self.waiting = None;
             self.caret = self.units.len();
             let all = self.reading();
@@ -930,17 +1100,6 @@ impl Session {
         });
         p.touched = true;
         s.open = false;
-    }
-
-    fn accept(&mut self, (reading, surface): (String, String)) {
-        self.units = reading.chars().map(|c| Unit { keys: c.into(), kana: c.into(), latin: false }).collect();
-        self.pending.clear();
-        self.caret = self.units.len();
-        self.waiting = None;
-        let end = self.units.len();
-        let cand = Cand { text: surface.clone(), note: "", words: vec![] };
-        let p = Phrase { start: 0, end, cands: vec![cand], pick: 0, first: surface, touched: false };
-        self.select = Some(Select { phrases: vec![p], focus: 0, open: false });
     }
 
     fn back(&mut self, e: &mut Engine) {
@@ -979,8 +1138,7 @@ impl Session {
                 }
                 out
             }
-            None if self.paused => self.display(e),
-            None => self.result(e).iter().map(|s| s.surface.as_str()).collect(),
+            None => self.outcome(e),
         };
         let typed: bool = reading.chars().all(|c| kana::is_kana(c) || matches!(c, '、' | '。' | '！' | '？'));
         if remember && typed && chars(&reading) <= 40 {
@@ -1052,7 +1210,7 @@ impl Session {
             if s.open {
                 v.offset = p.pick / e.config.page * e.config.page;
                 v.total = p.cands.len();
-                v.pick = p.pick - v.offset;
+                v.pick = Some(p.pick - v.offset);
                 v.cands =
                     p.cands.iter().skip(v.offset).take(e.config.page).map(|c| (c.text.clone(), c.note)).collect();
             }
@@ -1072,8 +1230,14 @@ impl Session {
             v.spans = vec![(head, Style::Plain), (self.pending.clone(), Style::Pending), (rest, Style::Plain)];
         }
         v.spans.retain(|s| !s.0.is_empty());
-        if let Some((_, h)) = &self.hint {
-            v.hint = h.clone();
+        v.cands = self.offers.iter().map(|o| (o.text[o.from..].to_owned(), "")).collect();
+        v.total = v.cands.len();
+        v.pick = self.offer;
+        if let Some(o) = self.offer.and_then(|i| self.offers.get(i)) {
+            let (head, tail) = o.text.split_at(o.from);
+            v.caret = chars(head);
+            v.spans = vec![(head.to_owned(), Style::Plain), (tail.to_owned(), Style::Focus)];
+            v.spans.retain(|s| !s.0.is_empty());
         }
         v
     }

@@ -315,7 +315,7 @@ bool panel_wayland_show(PanelWayland *p, struct zwp_input_method_v2 *im, const K
         }
     }
     // A new list of another phrase starts afresh; paging lets the bar sweep.
-    if (view->total != p->total && view->offset == 0 && view->pick == 0) p->motion.live = false;
+    if (view->total != p->total && view->offset == 0 && view->pick <= 0) p->motion.live = false;
     p->total = view->total;
     p->view = view;
     p->style = *style;

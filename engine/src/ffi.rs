@@ -42,7 +42,6 @@ pub struct KtView {
     pick: i32,
     offset: i32,
     total: i32,
-    hint: *const c_char,
 }
 
 #[repr(C)]
@@ -149,7 +148,6 @@ pub extern "C" fn kt_session_new() -> *mut KtSession {
         pick: 0,
         offset: 0,
         total: 0,
-        hint: ptr::null(),
     };
     Box::into_raw(Box::new(KtSession { s: Session::default(), strings: vec![], spans: vec![], cands: vec![], view }))
 }
@@ -216,7 +214,14 @@ pub unsafe extern "C" fn kt_session_key(e: *mut Engine, s: *mut KtSession, sym: 
 pub unsafe extern "C" fn kt_session_pick(e: *mut Engine, s: *mut KtSession, row: i32) {
     if (0..9).contains(&row) {
         let key = Key::Char((b'1' + row as u8) as char);
-        unsafe { with(e, s, false, |e, s| s.listing() && s.key(e, key, Mods::default())) };
+        let f = |e: &mut Engine, s: &mut Session| {
+            if s.suggesting() {
+                s.take_offer(e, row as usize);
+            } else if s.listing() {
+                s.key(e, key, Mods::default());
+            }
+        };
+        unsafe { with(e, s, (), f) };
     }
 }
 
@@ -297,7 +302,7 @@ pub unsafe extern "C" fn kt_session_view(e: *mut Engine, s: *mut KtSession) -> *
         let (text, note) = (s.hold(t), s.hold(n));
         s.cands.push(KtCand { text, note });
     }
-    let (commit, hint) = (s.hold(&v.commit), s.hold(&v.hint));
+    let commit = s.hold(&v.commit);
     s.view = KtView {
         commit,
         delete_before: v.delete as i32,
@@ -306,10 +311,9 @@ pub unsafe extern "C" fn kt_session_view(e: *mut Engine, s: *mut KtSession) -> *
         n_spans: s.spans.len() as i32,
         cands: s.cands.as_ptr(),
         n_cands: s.cands.len() as i32,
-        pick: v.pick as i32,
+        pick: v.pick.map_or(-1, |p| p as i32),
         offset: v.offset as i32,
         total: v.total as i32,
-        hint,
     };
     &s.view
 }

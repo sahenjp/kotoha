@@ -133,6 +133,66 @@ fn a_pause_converts_and_typing_on_keeps_it() {
 }
 
 #[test]
+fn the_first_suggestion_is_what_enter_commits() {
+    for keys in ["kyouhaiitenki", "asitahagakkouniikimasu", "nihongowonyuuryokusuru", "hashi"] {
+        let mut d = Desk::new();
+        for c in keys.chars() {
+            d.keys(&c.to_string());
+        }
+        let first = d.view().cands[0].0.clone();
+        d.keys("<cr>");
+        assert!(d.text.ends_with(&first), "{keys}: {first} but {}", d.text);
+    }
+}
+
+#[test]
+fn taking_a_suggestion_keeps_every_key() {
+    for (keys, end) in [("sanpon", 'ん'), ("sanponiiko", 'こ'), ("kishak", 'k')] {
+        let mut d = Desk::new();
+        d.keys(keys).keys("<tab><esc><cr>");
+        assert!(d.text.ends_with(end) || !d.text.contains("散歩"), "{keys}: {}", d.text);
+        let mut d = Desk::new();
+        d.keys(keys).keys("<tab>");
+        let shown = d.now();
+        d.keys("<cr>");
+        assert_eq!(d.text, shown, "{keys}");
+    }
+}
+
+/// A model that never answers must not freeze the list on old text.
+#[test]
+fn a_silent_model_does_not_freeze_the_list() {
+    let mut d = Desk::new();
+    let script = "printf 'ready\\n'; while read -r l; do :; done";
+    d.e.worker = Worker::new(vec!["/bin/sh".into(), "-c".into(), script.into()]);
+    d.e.config.neural = true;
+    d.e.worker.start();
+    while !d.e.worker.ready() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    d.keys("sanponiiko");
+    d.keys("<tab><cr>");
+    assert!(d.text.starts_with("散歩に") && d.text.chars().count() > 3, "{}", d.text);
+    let mut seen = vec![];
+    for c in "sanponiikou".chars() {
+        d.keys(&c.to_string());
+        seen.push(d.view().cands.first().map(|c| c.0.clone()));
+    }
+    assert_ne!(seen[4], seen[10], "{seen:?}");
+}
+
+#[test]
+fn digits_still_type_beside_suggestions() {
+    let mut d = Desk::new();
+    d.keys("kisha");
+    assert!(d.view().cands.len() > 1);
+    d.keys("2");
+    assert_eq!(d.text, "");
+    d.keys("<bs><tab><esc><cr>");
+    assert!(!d.text.is_empty());
+}
+
+#[test]
 fn slow_typing_is_steady_too() {
     let mut d = Desk::new();
     let mut seen = vec![];
@@ -215,7 +275,7 @@ fn space_opens_candidates_without_changing_text() {
     d.keys("<sp>");
     let v = d.view();
     assert_eq!(d.focus(), before);
-    assert_eq!(v.pick, 0);
+    assert_eq!(v.pick, Some(0));
     assert!(v.cands.len() > 3 && v.cands.len() <= 9, "{:?}", v.cands);
     let second = v.cands[1].0.clone();
     d.keys("<sp><cr>");
@@ -226,9 +286,9 @@ fn space_opens_candidates_without_changing_text() {
 fn shift_space_and_escape_walk_back() {
     let mut d = Desk::new();
     d.keys("kisha<sp><sp><sp><S-sp>");
-    assert_eq!(d.view().pick, 1);
+    assert_eq!(d.view().pick, Some(1));
     d.keys("<esc>");
-    assert!(d.view().cands.is_empty() && d.s.active());
+    assert!(d.view().pick.is_none() && d.s.active());
     d.keys("<esc>");
     assert!(!d.s.active());
     assert_eq!(d.text, "");
@@ -314,7 +374,7 @@ fn private_fields_leave_no_trace() {
     d.s.private = true;
     d.keys("kisha<sp>3kisha<sp>3");
     assert!(d.e.memory.hints("きしゃ", "").is_empty());
-    assert!(d.e.memory.predict("きし").is_none());
+    assert!(d.e.memory.predict("きし", 1).is_empty());
 }
 
 #[test]
@@ -334,12 +394,13 @@ fn tab_completes_a_repeated_phrase() {
     d.keys("otsukaresamadesu<cr>otsukaresamadesu<cr>");
     d.text.clear();
     d.keys("otsuka");
-    assert_eq!(d.view().hint, "", "no window while keys keep coming");
-    d.s.tick(&mut d.e);
-    let hint = d.view().hint;
-    assert!(!hint.is_empty());
-    d.keys("<tab><cr>");
-    assert_eq!(d.text, hint);
+    let v = d.view();
+    assert_eq!(v.pick, None, "typing must not choose a row");
+    assert!(v.cands[1..].iter().any(|c| c.0 == "お疲れ様です"), "{:?}", v.cands);
+    d.keys("<tab>");
+    assert_eq!(d.now(), "お疲れ様です");
+    d.keys("<cr>");
+    assert_eq!(d.text, "お疲れ様です");
 }
 
 #[test]
@@ -428,6 +489,6 @@ fn random_keys_never_panic() {
         let v = d.view();
         let n: usize = v.spans.iter().map(|s| s.0.chars().count()).sum();
         assert!(v.caret <= n);
-        assert!(v.cands.is_empty() || v.pick < v.cands.len());
+        assert!(v.pick.is_none_or(|p| p < v.cands.len()));
     }
 }

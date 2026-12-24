@@ -168,24 +168,26 @@ impl Memory {
         out
     }
 
-    /// Best past phrase that extends `reading`.
-    pub fn predict(&self, reading: &str) -> Option<(String, String)> {
+    /// Best past phrases that extend `reading`, as reading and text.
+    pub fn predict(&self, reading: &str, limit: usize) -> Vec<(String, String)> {
         if reading.chars().count() < 2 {
-            return None;
+            return vec![];
         }
         let t = now();
         let score = |p: &Phrase| {
             let days = t.saturating_sub(p.time) as f64 / 86400.0;
             p.count as f64 / (1.0 + days / 14.0)
         };
-        self.phrases
+        let mut found: Vec<_> = self
+            .phrases
             .range(reading.to_owned()..)
             .take_while(|(k, _)| k.starts_with(reading))
             .take(2000)
             .filter(|(k, _)| k.len() > reading.len())
             .flat_map(|(k, v)| v.iter().filter(|p| p.count >= 2).map(move |p| (score(p), k, p)))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, k, p)| (k.clone(), p.surface.clone()))
+            .collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        found.into_iter().take(limit).map(|(_, k, p)| (k.clone(), p.surface.clone())).collect()
     }
 
     /// Rewrites the log with one line per surviving record.
@@ -273,10 +275,10 @@ mod tests {
     fn prediction_needs_repetition() {
         let mut m = Memory::default();
         m.commit("おつかれさまです", "お疲れ様です");
-        assert!(m.predict("おつ").is_none());
+        assert!(m.predict("おつ", 1).is_empty());
         m.commit("おつかれさまです", "お疲れ様です");
-        assert_eq!(m.predict("おつ").unwrap().1, "お疲れ様です");
-        assert!(m.predict("おつかれさまです").is_none());
+        assert_eq!(m.predict("おつ", 1)[0].1, "お疲れ様です");
+        assert!(m.predict("おつかれさまです", 1).is_empty());
     }
 
     #[test]

@@ -11,7 +11,7 @@ typedef struct {
 } Tone;
 
 static const Tone LIGHT = {.back = 0.985, .back_alpha = 0.90, .ink = 0.04, .edge = 0.16};
-static const Tone DARK = {.back = 0.045, .back_alpha = 0.84, .ink = 1.0, .edge = 0.20};
+static const Tone DARK = {.back = 0.115, .back_alpha = 0.93, .ink = 1.0, .edge = 0.30};
 
 #define MAX_ROWS 9
 #define MAX_TEXT 420.0
@@ -38,14 +38,16 @@ static bool spring(double *x, double *v, double to, double stiffness, double dam
 }
 
 void panel_motion_aim(PanelMotion *m, const KtView *v, bool animate) {
-    m->to = v->pick;
+    m->to = v->pick < 0 ? 0 : v->pick;
+    // A list that accompanies typing changes on every key and must sit still.
+    if (v->pick < 0) animate = m->live = false;
     if (!animate || !m->live) {
         m->head = m->tail = m->to;
         m->head_v = m->tail_v = 0;
         m->open = animate ? 0 : 1;
         m->open_v = 0;
     }
-    m->live = true;
+    m->live = v->pick >= 0;
 }
 
 bool panel_motion_step(PanelMotion *m, double dt) {
@@ -164,7 +166,7 @@ static double growth(const char *text, const PanelStyle *s) {
 // Layout
 
 bool panel_wanted(const KtView *v, const PanelStyle *s) {
-    return v && (v->n_cands > 0 || (v->hint && *v->hint) || (s->compose && v->n_spans > 0));
+    return v && (v->n_cands > 0 || (s->compose && v->n_spans > 0));
 }
 
 static Layout arrange(const KtView *v, const PanelStyle *s) {
@@ -179,20 +181,28 @@ static Layout arrange(const KtView *v, const PanelStyle *s) {
             l.text = width_of(left, s, s->font, 0) + width_of(right, s, s->font, 0);
             l.width += l.text + 11 * u;
         }
-        if (v->hint && *v->hint) {
-            l.width += width_of(v->hint, s, s->font, MAX_TEXT * u) + width_of("Tab", s, s->font * 0.72, 0) + 20 * u;
-        }
         return l;
     }
     l.rows = v->n_cands < MAX_ROWS ? v->n_cands : MAX_ROWS;
-    for (int i = 0; i < l.rows; i++) {
+    if (v->pick < 0) {
+        l.tall = 0;
+        l.lead = 11 * u;
+        for (int i = 0; i < l.rows; i++) l.text = fmax(l.text, width_of(v->cands[i].text, s, s->font, MAX_TEXT * u));
+        l.width = l.lead + l.text + 40 * u;
+    }
+    for (int i = 0; i < l.rows && v->pick >= 0; i++) {
         double w = width_of(v->cands[i].text, s, s->font * (1 + growth(v->cands[i].text, s)), MAX_TEXT * u);
         if (*v->cands[i].note) w += 10 * u + width_of(v->cands[i].note, s, s->font * 0.72, 0);
         l.text = fmax(l.text, w);
     }
-    for (int i = 0; i < v->n_spans && s->compose; i++)
+    for (int i = 0; i < v->n_spans && s->compose && v->pick >= 0; i++)
         if (v->spans[i].style == KT_FOCUS) l.focus = i;
-    l.width = fmax(l.lead + l.text + 15 * u, 84 * u);
+    if (v->pick >= 0) l.width = fmax(l.lead + l.text + 15 * u, 84 * u);
+    if (s->compose && v->pick < 0) {
+        around(v, -1, left, right, sizeof left);
+        l.head = 25 * u;
+        l.width = fmax(l.width, width_of(left, s, s->font, 0) + width_of(right, s, s->font, 0) + 22 * u);
+    }
     if (l.focus >= 0) {
         around(v, l.focus, left, right, sizeof left);
         l.head = 24 * u;
@@ -231,7 +241,7 @@ int panel_row_at(const KtView *v, const PanelStyle *s, double x, double y) {
     y -= PANEL_MARGIN;
     if (x < 0 || x > l.width || y < l.head + l.pad) return -1;
     for (int i = 0; i < l.rows; i++)
-        if (y < top_of(&l, v->pick, i + 1)) return i;
+        if (y < top_of(&l, fmax(v->pick, 0), i + 1)) return i;
     return -1;
 }
 
@@ -243,25 +253,17 @@ static void beam(cairo_t *cr, double ink, double x, double y0, double y1, double
     cairo_fill(cr);
 }
 
-static void draw_line(cairo_t *cr, const KtView *v, const PanelStyle *s, const Layout *l, const Tone *t) {
-    double u = l->unit, x = 11 * u, y = l->height / 2;
-    if (s->compose) {
-        char left[NEAR_BYTES], right[NEAR_BYTES];
-        around(v, -1, left, right, sizeof left);
-        double caret = x + put(cr, left, s, s->font, 0, t->ink, 1, x, y, false);
-        put(cr, right, s, s->font, 0, t->ink, 1, caret, y, false);
-        beam(cr, t->ink, caret + 0.5 * u, y - 8.5 * u, y + 8.5 * u, 2 * u);
-        x += l->text + 11 * u;
-    }
-    if (v->hint && *v->hint) {
-        x += put(cr, v->hint, s, s->font, MAX_TEXT * u, t->ink, s->compose ? 0.5 : 0.9, x, y, false) + 9 * u;
-        put(cr, "Tab", s, s->font * 0.72, 0, t->ink, 0.5, x, y + 0.5 * u, false);
-    }
+static void draw_line(cairo_t *cr, const KtView *v, const PanelStyle *s, const Layout *l, const Tone *t, double y) {
+    char left[NEAR_BYTES], right[NEAR_BYTES];
+    around(v, -1, left, right, sizeof left);
+    double u = l->unit, x = 11 * u, caret = x + put(cr, left, s, s->font, 0, t->ink, 1, x, y, false);
+    put(cr, right, s, s->font, 0, t->ink, 1, caret, y, false);
+    beam(cr, t->ink, caret + 0.5 * u, y - 8.5 * u, y + 8.5 * u, 2 * u);
 }
 
 void panel_draw(cairo_t *cr, const KtView *v, const PanelStyle *s, const PanelMotion *m) {
     const Tone *t = s->dark ? &DARK : &LIGHT;
-    const PanelMotion rest = {.head = v->pick, .tail = v->pick, .open = 1};
+    const PanelMotion rest = {.to = v->pick, .head = v->pick, .tail = v->pick, .open = 1};
     if (!m) m = &rest;
     Layout l = arrange(v, s);
     double u = l.unit, r = 6 * u, open = fmin(fmax(m->open, 0), 1);
@@ -285,7 +287,17 @@ void panel_draw(cairo_t *cr, const KtView *v, const PanelStyle *s, const PanelMo
     cairo_clip(cr);
 
     if (!l.rows) {
-        draw_line(cr, v, s, &l, t);
+        draw_line(cr, v, s, &l, t, l.height / 2);
+        cairo_restore(cr);
+        return;
+    }
+    if (v->pick < 0) {
+        if (l.head > 0) draw_line(cr, v, s, &l, t, l.head / 2 + 1 * u);
+        for (int i = 0; i < l.rows; i++) {
+            double y = l.head + l.pad + (i + 0.5) * l.row;
+            put(cr, v->cands[i].text, s, s->font, MAX_TEXT * u, t->ink, i ? 0.62 : 1, l.lead, y, false);
+            if (i == 1) put(cr, "Tab", s, s->font * 0.72, 0, t->ink, 0.42, l.width - 9 * u, y, true);
+        }
         cairo_restore(cr);
         return;
     }

@@ -5,6 +5,8 @@ use std::{fs::File, io, path::Path};
 
 pub const MAGIC: &[u8; 8] = b"KOTOHA10";
 pub const HEADER: usize = 128;
+/// Number of proper-noun ids in Mozc's id.def, starting at the general one.
+const NAMES: u16 = 10;
 
 /// Section order in the file; each header slot holds an offset in 16-byte units.
 #[derive(Clone, Copy)]
@@ -137,6 +139,11 @@ impl Dict {
     pub fn boundary(&self, rid: u16, lid: u16) -> bool {
         let i = rid as usize * self.pos + lid as usize;
         self.map[self.off[Sec::Bound as usize] + i / 8] >> (i % 8) & 1 == 1
+    }
+
+    /// Whether an entry is a proper noun; their POS ids are contiguous.
+    pub fn is_name(&self, e: &Entry) -> bool {
+        (self.ids.proper..self.ids.proper + NAMES).contains(&e.lid)
     }
 
     /// Guesses the right id of the word that ends `context`.

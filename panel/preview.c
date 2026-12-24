@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
     type(e, s, "otsukaresamadesu\notsukaresamadesu\n");
     kt_session_free(s);
     char path[512];
-    const char *cases[] = {"kisha  ", "kikan    ", "kyou  ", "otsuka", "otsuka", "kishanokishahakisha "};
+    const char *cases[] = {"kisha  ", "kikan    ", "kyou  ", "arigatou", "otsuka", "kishanokishahakisha "};
     for (int i = 0; i < 6; i++)
         for (int dark = 0; dark < 2; dark++) {
             s = kt_session_new();
