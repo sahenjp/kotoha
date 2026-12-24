@@ -1,0 +1,5 @@
+CFBundleDisplayName = "Kotoha";
+CFBundleName = "Kotoha";
+"site.kotoha.inputmethod.Kotoha" = "Kotoha";
+"site.kotoha.inputmethod.Kotoha.Japanese" = "Hiragana (Kotoha)";
+"site.kotoha.inputmethod.Kotoha.Roman" = "Romaji (Kotoha)";

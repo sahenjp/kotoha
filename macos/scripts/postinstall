@@ -1,0 +1,10 @@
+#!/bin/sh
+# Adds the input modes for whoever is logged in, and replaces a running copy.
+app="/Library/Input Methods/Kotoha.app/Contents/MacOS/Kotoha"
+killall Kotoha 2>/dev/null
+user=$(stat -f %Su /dev/console)
+if [ -n "$user" ] && [ "$user" != root ] && [ "$user" != loginwindow ]; then
+    launchctl asuser "$(id -u "$user")" sudo -u "$user" "$app" --install
+fi
+# Without this the modes appear at the next login, which is no reason to fail.
+exit 0

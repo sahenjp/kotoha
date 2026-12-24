@@ -1,0 +1,5 @@
+CFBundleDisplayName = "ことは";
+CFBundleName = "ことは";
+"site.kotoha.inputmethod.Kotoha" = "ことは";
+"site.kotoha.inputmethod.Kotoha.Japanese" = "ひらがな（ことは）";
+"site.kotoha.inputmethod.Kotoha.Roman" = "英字（ことは）";
