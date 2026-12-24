@@ -4,7 +4,7 @@ use crate::lattice::{Hint, Path, Seg};
 use std::{
     io::{BufRead, BufReader},
     os::{
-        fd::{AsRawFd, OwnedFd, RawFd},
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
@@ -199,12 +199,14 @@ struct Inbox {
     last: Option<(u64, Reply)>,
 }
 
+static ONE: u64 = 1;
+
 /// Parent side of the conversion process.
 pub struct Worker {
     command: Vec<PathBuf>,
     child: Option<(Child, UnixStream)>,
     inbox: Arc<(Mutex<Inbox>, Condvar)>,
-    event: RawFd,
+    event: Option<Arc<OwnedFd>>,
     next: u64,
     started: Option<Instant>,
     failures: u32,
@@ -213,13 +215,15 @@ pub struct Worker {
 impl Worker {
     pub fn new(command: Vec<PathBuf>) -> Self {
         // SAFETY: plain system call; a negative result is handled by users.
-        let event = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        // SAFETY: a non-negative result is a fresh descriptor owned by nobody else.
+        let event = (fd >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }));
         Self { command, child: None, inbox: Arc::default(), event, next: 0, started: None, failures: 0 }
     }
 
     /// Descriptor that becomes readable when a reply arrives.
     pub fn event(&self) -> RawFd {
-        self.event
+        self.event.as_ref().map_or(-1, |e| e.as_raw_fd())
     }
 
     pub fn ready(&self) -> bool {
@@ -258,7 +262,7 @@ impl Worker {
         };
         let stdout = child.stdout.take().unwrap();
         self.inbox = Arc::default();
-        let (inbox, event) = (self.inbox.clone(), self.event);
+        let (inbox, event) = (self.inbox.clone(), self.event.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -270,8 +274,10 @@ impl Worker {
                 }
                 drop(i);
                 inbox.1.notify_all();
-                // SAFETY: writes eight bytes to a descriptor that lives as long as the host.
-                unsafe { libc::write(event, (&1u64 as *const u64).cast(), 8) };
+                if let Some(e) = &event {
+                    // SAFETY: writes eight bytes to a descriptor this thread keeps open.
+                    unsafe { libc::write(e.as_raw_fd(), (&raw const ONE).cast(), 8) };
+                }
             }
             inbox.0.lock().unwrap().dead = true;
             inbox.1.notify_all();
@@ -315,7 +321,7 @@ impl Worker {
     pub fn drain_event(&self) {
         let mut n = 0u64;
         // SAFETY: reads eight bytes into a local from a non-blocking descriptor.
-        unsafe { libc::read(self.event, (&mut n as *mut u64).cast(), 8) };
+        unsafe { libc::read(self.event(), (&mut n as *mut u64).cast(), 8) };
     }
 }
 

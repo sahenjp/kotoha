@@ -53,6 +53,9 @@ impl Desk {
                 rest = &rest[c.len_utf8()..];
                 (key, mods) = (Key::Char(c), Mods::default());
             }
+            if !self.s.active() {
+                self.s.set_context(&self.text);
+            }
             if !self.s.key(&mut self.e, key, mods) {
                 self.passed.push(key);
             }
@@ -65,15 +68,15 @@ impl Desk {
         self
     }
 
-    fn view(&self) -> View {
+    fn view(&mut self) -> View {
         self.s.view(&self.e)
     }
 
-    fn shown(&self) -> String {
+    fn shown(&mut self) -> String {
         self.view().spans.iter().map(|s| s.0.as_str()).collect()
     }
 
-    fn focus(&self) -> String {
+    fn focus(&mut self) -> String {
         self.view().spans.iter().filter(|s| s.1 == Style::Focus).map(|s| s.0.as_str()).collect()
     }
 }
@@ -297,6 +300,64 @@ fn shortcuts_do_not_leak_while_composing() {
     let mut d = Desk::new();
     d.keys("ai<C-c>");
     assert!(d.passed.is_empty() && d.s.active());
+}
+
+#[test]
+fn a_redraw_never_repeats_an_edit() {
+    let mut d = Desk::new();
+    d.keys("ohayou<cr>");
+    d.s.set_context("おはよう");
+    assert!(d.s.key(&mut d.e, Key::Backspace, Mods { ctrl: true, ..Mods::default() }));
+    assert_eq!(d.view().delete, 4);
+    assert_eq!(d.view().delete, 0);
+    d.s.key(&mut d.e, Key::Enter, Mods::default());
+    assert_eq!(d.view().commit, "おはよう");
+    assert_eq!(d.view().commit, "");
+}
+
+#[test]
+fn undo_needs_the_text_to_be_there() {
+    let mut d = Desk::new();
+    d.keys("ohayou<cr>");
+    // The user clicked elsewhere.
+    d.text = "別の場所".into();
+    d.keys("<C-bs>");
+    assert_eq!(d.text, "別の場所");
+    assert_eq!(d.passed, [Key::Backspace]);
+}
+
+#[test]
+fn particles_after_english_keep_the_rest() {
+    let mut d = Desk::new();
+    d.keys("kaku<home>Rustde");
+    assert_eq!(d.shown(), "Rustでかく");
+}
+
+#[test]
+fn very_long_input_survives() {
+    let mut d = Desk::new();
+    let keys = "vulile".repeat(170);
+    d.keys(&keys);
+    let n = d.shown().chars().count();
+    assert!(n >= 400, "{n}");
+    d.keys("<sp><S-l><cr>");
+    assert!(d.text.chars().count() >= 400);
+}
+
+#[test]
+fn case_cycling_respects_characters() {
+    let mut d = Desk::new();
+    d.keys("kya<bs>a<F10><F10><F10><F10><cr>");
+    assert!(d.text.starts_with('き'));
+}
+
+#[test]
+fn hidden_rows_cannot_be_picked() {
+    let mut d = Desk::new();
+    d.e.config.page = 3;
+    d.keys("kisha<sp>4");
+    assert_eq!(d.text, "");
+    assert_eq!(d.view().cands.len(), 3);
 }
 
 #[test]

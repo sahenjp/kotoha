@@ -2,7 +2,7 @@ use kotoha::{build, dict::Dict, lattice::Lattice};
 #[cfg(feature = "neural")]
 use kotoha::{
     learn::Memory,
-    session::{Config, Engine, Key, Mods, Session},
+    session::{self, Config, Engine, Key, Mods, Session},
     worker::Worker,
 };
 use std::{io::BufRead, path::PathBuf};
@@ -62,7 +62,9 @@ fn main() {
                 e.worker.start();
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let mut slowest = Duration::ZERO;
+            // Milliseconds between keys, to give the model a typist's pace.
+            let gap = Duration::from_millis(args.get(3).and_then(|v| v.parse().ok()).unwrap_or(0));
+            let (mut slowest, mut enter) = (Duration::ZERO, Duration::ZERO);
             for l in std::io::stdin().lock().lines() {
                 let l = l.unwrap();
                 let (ctx, keys) = l.split_once('\t').unwrap();
@@ -72,12 +74,19 @@ fn main() {
                     let t = Instant::now();
                     s.key(&mut e, Key::Char(c), Mods::default());
                     slowest = slowest.max(t.elapsed());
+                    std::thread::sleep(gap);
+                    s.poll(&mut e, Duration::ZERO);
                 }
-                s.poll(&mut e, Duration::from_millis(500));
+                let t = Instant::now();
                 s.key(&mut e, Key::Enter, Mods::default());
+                if s.holding() {
+                    s.poll(&mut e, session::HOLD);
+                    s.release(&mut e);
+                }
+                enter = enter.max(t.elapsed());
                 println!("{}", s.view(&e).commit);
             }
-            eprintln!("slowest key {:.2} ms", slowest.as_secs_f64() * 1e3);
+            eprintln!("slowest key {slowest:.1?}, slowest commit {enter:.1?}");
         }
         // Replays `reading TAB surface` in order, correcting mistakes as a user would.
         #[cfg(feature = "neural")]

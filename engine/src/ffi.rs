@@ -180,7 +180,7 @@ fn keysym(sym: u32) -> Option<Key> {
         0x20 | 0xff80 => Key::Space,
         0x21..=0x7e => Key::Char(sym as u8 as char),
         0xa5 => Key::Char('\\'),
-        0xffaa..=0xffaf | 0xffb0..=0xffb9 => Key::Char((sym - 0xff80) as u8 as char),
+        0xffaa..=0xffb9 => Key::Char((sym - 0xff80) as u8 as char),
         0xff08 => Key::Backspace,
         0xff09 | 0xfe20 => Key::Tab,
         0xff0d | 0xff8d => Key::Enter,
@@ -216,13 +216,23 @@ pub unsafe extern "C" fn kt_session_key(e: *mut Engine, s: *mut KtSession, sym: 
 pub unsafe extern "C" fn kt_session_pick(e: *mut Engine, s: *mut KtSession, row: i32) {
     if (0..9).contains(&row) {
         let key = Key::Char((b'1' + row as u8) as char);
-        unsafe { with(e, s, false, |e, s| !s.view(e).cands.is_empty() && s.key(e, key, Mods::default())) };
+        unsafe { with(e, s, false, |e, s| s.listing() && s.key(e, key, Mods::default())) };
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kt_session_poll(e: *mut Engine, s: *mut KtSession) -> bool {
     unsafe { with(e, s, false, |e, s| s.poll(e, Duration::ZERO)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kt_session_holding(s: *const KtSession) -> bool {
+    unsafe { s.as_ref() }.is_some_and(|s| s.s.holding())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kt_session_release(e: *mut Engine, s: *mut KtSession) -> bool {
+    unsafe { with(e, s, false, |e, s| s.release(e)) }
 }
 
 #[unsafe(no_mangle)]

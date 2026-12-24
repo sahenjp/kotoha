@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -94,13 +95,17 @@ struct EngineDeleter {
     void operator()(KtEngine *e) const { kt_engine_free(e); }
 };
 
+class Kotoha;
+
 class State final : public InputContextProperty {
 public:
-    ~State() override { kt_session_free(session); }
+    explicit State(Kotoha *owner) : owner_(owner) {}
+    ~State() override;
     KtSession *session = kt_session_new();
-};
 
-class Kotoha;
+private:
+    Kotoha *owner_;
+};
 
 class Word final : public CandidateWord {
 public:
@@ -116,7 +121,7 @@ private:
 
 class Kotoha final : public InputMethodEngineV2 {
 public:
-    explicit Kotoha(Instance *instance) : instance_(instance), factory_([](InputContext &) { return new State; }) {
+    explicit Kotoha(Instance *instance) : instance_(instance), factory_([this](InputContext &) { return new State(this); }) {
         readAsIni(config_, ConfigFile);
         openEngine();
         instance_->inputContextManager().registerProperty("kotohaState", &factory_);
@@ -125,6 +130,8 @@ public:
     }
 
     ~Kotoha() override {
+        // Sessions go first: they still reach the windows below.
+        factory_.unregister();
         for (auto &[name, p] : wayland_) {
             panel_wayland_free(p.panel);
         }
@@ -181,10 +188,14 @@ public:
             return;
         }
         focused_ = ic->watch();
+        // Deliver a held commit first; this key may belong to the application.
+        if (kt_session_release(engine_.get(), s)) {
+            show(ic);
+        }
         if (!kt_session_active(s)) {
             kt_session_private(s, caps.test(CapabilityFlag::Sensitive));
-            if (auto before = textBefore(ic); !before.empty()) {
-                kt_session_context(s, before.c_str());
+            if (auto before = textBefore(ic)) {
+                kt_session_context(s, before->c_str());
             }
         }
         const auto key = event.rawKey();
@@ -192,11 +203,34 @@ public:
             event.filterAndAccept();
             show(ic);
         }
+        if (kt_session_holding(s)) {
+            const auto due = now(CLOCK_MONOTONIC) + KT_HOLD_MS * 1000;
+            hold_ = instance_->eventLoop().addTimeEvent(CLOCK_MONOTONIC, due, 0, [this](EventSourceTime *, uint64_t) {
+                if (auto *held = focused_.get(); held && kt_session_release(engine_.get(), session(held))) {
+                    show(held);
+                }
+                return true;
+            });
+        }
     }
 
     void pick(InputContext *ic, int row) {
         kt_session_pick(engine_.get(), session(ic), row);
         show(ic);
+    }
+
+    // Windows keep pointers into a session's view and the configured style.
+    void hidePanels() {
+        for (auto &[name, p] : wayland_) {
+            if (p.panel) {
+                panel_wayland_hide(p.panel);
+            }
+        }
+        for (auto &[name, p] : x11_) {
+            if (p.panel) {
+                panel_x11_hide(p.panel);
+            }
+        }
     }
 
 private:
@@ -246,18 +280,19 @@ private:
         const KtConfig c{*config_.live,  *config_.predict,   *config_.learn,
                          *config_.neural, *config_.wideSpace, *config_.page};
         kt_engine_config(engine_.get(), &c);
+        hidePanels();
     }
 
-    // Empty unless the application reports the text around the cursor.
-    static std::string textBefore(InputContext *ic) {
+    // Nothing unless the application reports the text around the cursor.
+    static std::optional<std::string> textBefore(InputContext *ic) {
         const auto &t = ic->surroundingText();
         if (!ic->capabilityFlags().test(CapabilityFlag::SurroundingText) || !t.isValid()) {
-            return {};
+            return std::nullopt;
         }
         const auto &text = t.text();
         const auto n = utf8::lengthValidated(text);
         if (n == utf8::INVALID_LENGTH || t.cursor() > n) {
-            return {};
+            return std::nullopt;
         }
         return text.substr(0, utf8::ncharByteLength(text.begin(), t.cursor()));
     }
@@ -265,7 +300,7 @@ private:
     void show(InputContext *ic) {
         const KtView *v = kt_session_view(engine_.get(), session(ic));
         if (v->delete_before > 0) {
-            erase(ic, v->delete_before);
+            ic->deleteSurroundingText(-v->delete_before, v->delete_before);
         }
         if (*v->commit) {
             ic->commitString(v->commit);
@@ -293,16 +328,6 @@ private:
             showStock(ic, v);
         }
         ic->updateUserInterface(UserInterfaceComponent::InputPanel);
-    }
-
-    static void erase(InputContext *ic, int n) {
-        if (ic->capabilityFlags().test(CapabilityFlag::SurroundingText) && ic->surroundingText().isValid()) {
-            ic->deleteSurroundingText(-n, n);
-            return;
-        }
-        for (int i = 0; i < n; i++) {
-            ic->forwardKey(Key(FcitxKey_BackSpace));
-        }
     }
 
     PanelStyle style(bool compose) const {
@@ -375,16 +400,7 @@ private:
     }
 
     void clear(InputContext *ic) {
-        for (auto &[name, p] : wayland_) {
-            if (p.panel) {
-                panel_wayland_hide(p.panel);
-            }
-        }
-        for (auto &[name, p] : x11_) {
-            if (p.panel) {
-                panel_x11_hide(p.panel);
-            }
-        }
+        hidePanels();
         ic->inputPanel().reset();
         ic->updatePreedit();
         ic->updateUserInterface(UserInterfaceComponent::InputPanel);
@@ -463,6 +479,7 @@ private:
     KotohaConfig config_;
     std::unique_ptr<KtEngine, EngineDeleter> engine_;
     std::unique_ptr<EventSourceIO> reply_;
+    std::unique_ptr<EventSourceTime> hold_;
     std::unordered_map<std::string, WaylandPanel> wayland_;
     std::unordered_map<std::string, X11Panel> x11_;
     std::vector<std::unique_ptr<HandlerTableEntryBase>> hooks_;
@@ -470,6 +487,11 @@ private:
     TrackableObjectReference<InputContext> focused_;
     bool dark_ = false;
 };
+
+State::~State() {
+    owner_->hidePanels();
+    kt_session_free(session);
+}
 
 void Word::select(InputContext *ic) const { owner_->pick(ic, row_); }
 

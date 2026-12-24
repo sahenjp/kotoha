@@ -331,7 +331,23 @@ impl<'d> Lattice<'d> {
                 }
             }
         }
+        if out.is_empty() && k > 0 {
+            out.extend(self.best());
+        }
         out
+    }
+
+    /// Follows the stored predecessors of the cheapest full path.
+    fn best(&self) -> Option<Path> {
+        let last = &self.ends[self.chars.len()];
+        let total = |j: usize| last.cost[j] + self.finish(last.rid[j] as u16);
+        let j = (0..last.node.len()).filter(|&j| last.node[j] != NONE).min_by_key(|&j| total(j))?;
+        let mut ids = vec![last.node[j]];
+        while let Some(&i) = ids.last().filter(|&&i| self.nodes[i as usize].prev != NONE) {
+            ids.push(self.nodes[i as usize].prev);
+        }
+        ids.reverse();
+        Some(self.path(total(j), &ids))
     }
 
     /// Starts a spelling check with `text` already fed.

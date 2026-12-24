@@ -109,12 +109,11 @@ pub fn build(mozc: &Path, overlays: &[PathBuf], sudachi: Option<&Path>, out: &Pa
         // Emoji and symbols are for picking, never for automatic conversion.
         let picked = o.ends_with("symbols_emoji.tsv");
         for l in fs::read_to_string(o)?.lines() {
-            if let [k, s, c, l, r, ..] = l.split('\t').collect::<Vec<_>>()[..] {
-                if let (Ok(c), Ok(l), Ok(r)) = (c.parse::<i32>(), l.parse(), r.parse()) {
+            if let [k, s, c, l, r, ..] = l.split('\t').collect::<Vec<_>>()[..]
+                && let (Ok(c), Ok(l), Ok(r)) = (c.parse::<i32>(), l.parse(), r.parse()) {
                     let lift = picked && k.chars().any(|c| kana::is_kana(c) || c.is_ascii_alphanumeric());
                     words.extend(word(k, s, l, r, if lift { c + 6000 } else { c }));
                 }
-            }
         }
     }
     let plain = words.len();

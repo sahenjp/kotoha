@@ -20,6 +20,7 @@ typedef struct {
     size_t size;
     int w, h;
     bool busy;
+    PanelWayland *owner;
 } Buffer;
 
 struct PanelWayland {
@@ -40,6 +41,7 @@ struct PanelWayland {
     Buffer buffers[3];
 
     double scale;
+    bool stale;  // The view changed but no buffer was free to draw it.
     // The view stays valid until the session changes, which redraws or hides.
     const KtView *view;
     PanelStyle style;
@@ -59,7 +61,9 @@ static void buffer_free(Buffer *b) {
 
 static void on_release(void *data, struct wl_buffer *buffer) {
     (void)buffer;
-    ((Buffer *)data)->busy = false;
+    Buffer *b = data;
+    b->busy = false;
+    if (b->owner->stale) draw(b->owner);
 }
 
 static const struct wl_buffer_listener buffer_listener = {.release = on_release};
@@ -80,7 +84,7 @@ static Buffer *buffer_get(PanelWayland *p, int w, int h) {
         return NULL;
     }
     struct wl_shm_pool *pool = wl_shm_create_pool(p->shm, fd, size);
-    *b = (Buffer){.data = data, .size = size, .w = w, .h = h};
+    *b = (Buffer){.data = data, .size = size, .w = w, .h = h, .owner = p};
     b->buffer = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_ARGB8888);
     wl_buffer_add_listener(b->buffer, &buffer_listener, b);
     wl_shm_pool_destroy(pool);
@@ -128,7 +132,7 @@ static void on_motion(void *data, struct wl_pointer *w, uint32_t time, wl_fixed_
 static void on_button(void *data, struct wl_pointer *w, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
     (void)w, (void)serial, (void)time;
     PanelWayland *p = data;
-    if (!p->over || !p->view || button != BTN_LEFT || state != WL_POINTER_BUTTON_STATE_PRESSED) return;
+    if (!p->over || !p->view || p->stale || button != BTN_LEFT || state != WL_POINTER_BUTTON_STATE_PRESSED) return;
     int row = panel_row_at(p->view, &p->style, p->x, p->y);
     if (row >= 0) p->click(p->data, row);
 }
@@ -155,18 +159,26 @@ static void on_caps(void *data, struct wl_seat *seat, uint32_t caps) {
 
 static const struct wl_seat_listener seat_listener = {.capabilities = on_caps};
 
+static void *bind(struct wl_registry *r, uint32_t name, const struct wl_interface *iface, uint32_t version) {
+    struct wl_proxy *proxy = wl_registry_bind(r, name, iface, version);
+    // Leave the private queue before the server can answer, or events get lost.
+    if (proxy) wl_proxy_set_queue(proxy, NULL);
+    return proxy;
+}
+
 static void on_global(void *data, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version) {
     PanelWayland *p = data;
     if (!strcmp(iface, wl_compositor_interface.name) && !p->compositor)
-        p->compositor = wl_registry_bind(r, name, &wl_compositor_interface, version < 4 ? version : 4);
+        p->compositor = bind(r, name, &wl_compositor_interface, version < 4 ? version : 4);
     else if (!strcmp(iface, wl_shm_interface.name) && !p->shm)
-        p->shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
-    else if (!strcmp(iface, wl_seat_interface.name) && !p->seat)
-        p->seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
-    else if (!strcmp(iface, wp_viewporter_interface.name) && !p->viewporter)
-        p->viewporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
+        p->shm = bind(r, name, &wl_shm_interface, 1);
+    else if (!strcmp(iface, wl_seat_interface.name) && !p->seat) {
+        p->seat = bind(r, name, &wl_seat_interface, 1);
+        if (p->seat) wl_seat_add_listener(p->seat, &seat_listener, p);
+    } else if (!strcmp(iface, wp_viewporter_interface.name) && !p->viewporter)
+        p->viewporter = bind(r, name, &wp_viewporter_interface, 1);
     else if (!strcmp(iface, wp_fractional_scale_manager_v1_interface.name) && !p->scaler)
-        p->scaler = wl_registry_bind(r, name, &wp_fractional_scale_manager_v1_interface, 1);
+        p->scaler = bind(r, name, &wp_fractional_scale_manager_v1_interface, 1);
 }
 
 static void on_global_remove(void *data, struct wl_registry *r, uint32_t name) { (void)data, (void)r, (void)name; }
@@ -188,11 +200,7 @@ PanelWayland *panel_wayland_new(struct wl_display *display, PanelClick click, vo
     wl_proxy_wrapper_destroy(wrapped);
     wl_registry_add_listener(p->registry, &registry_listener, p);
     wl_display_roundtrip_queue(display, queue);
-    void *made[] = {p->registry, p->compositor, p->shm, p->seat, p->viewporter, p->scaler};
-    for (int i = 0; i < 6; i++)
-        if (made[i]) wl_proxy_set_queue(made[i], NULL);
-    if (p->seat) wl_seat_add_listener(p->seat, &seat_listener, p);
-    // Shared-memory formats arrive on the queue and are not needed.
+    wl_proxy_set_queue((struct wl_proxy *)p->registry, NULL);
     wl_event_queue_destroy(queue);
     if (!p->compositor || !p->shm) {
         panel_wayland_free(p);
@@ -203,6 +211,7 @@ PanelWayland *panel_wayland_new(struct wl_display *display, PanelClick click, vo
 
 void panel_wayland_hide(PanelWayland *p) {
     p->view = NULL;
+    p->stale = false;
     p->over = false;
     p->owner = NULL;
     if (p->popup) zwp_input_popup_surface_v2_destroy(p->popup);
@@ -236,6 +245,7 @@ static void draw(PanelWayland *p) {
     panel_measure(p->view, &p->style, &w, &h);
     double scale = p->viewport ? p->scale : 1;
     Buffer *b = buffer_get(p, (int)round(w * scale), (int)round(h * scale));
+    p->stale = !b;
     if (!b) return;
     cairo_surface_t *img = cairo_image_surface_create_for_data(b->data, CAIRO_FORMAT_ARGB32, b->w, b->h, b->w * 4);
     cairo_t *cr = cairo_create(img);

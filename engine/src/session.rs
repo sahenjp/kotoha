@@ -8,7 +8,7 @@ use crate::{
     learn::Memory,
     worker::{Job, Reply, Worker},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -104,6 +104,22 @@ struct Select {
     open: bool,
 }
 
+/// A key held back until the model answers or `HOLD` runs out. The host keeps
+/// running meanwhile: blocking it makes compositors drop the commit as stale.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Commit,
+    Convert,
+}
+
+/// A request to order the first `count` candidates of phrase `focus`.
+struct Ranking {
+    id: u64,
+    since: Instant,
+    focus: usize,
+    count: usize,
+}
+
 struct Undo {
     text: String,
     units: Vec<Unit>,
@@ -137,17 +153,23 @@ pub struct Session {
     refined: bool,
     select: Option<Select>,
     waiting: Option<u64>,
+    ranking: Option<Ranking>,
+    held: Option<Held>,
     context: String,
     hint: Option<(String, String)>,
     undo: Option<Undo>,
+    /// The application confirmed that the undoable text sits before the cursor.
+    undoable: bool,
     commit: String,
     delete: usize,
     /// Sensitive fields get no learning and no prediction.
     pub private: bool,
 }
 
-const RANK_WAIT: Duration = Duration::from_millis(60);
-const REFINE_WAIT: Duration = Duration::from_millis(80);
+/// How long Enter or Space may hold for a model reply that is on its way.
+pub const HOLD: Duration = Duration::from_millis(50);
+/// Later than this, reordering a visible list would confuse the reader.
+const RANK_LIMIT: Duration = Duration::from_millis(150);
 const RANKED: usize = 16;
 const PARTICLES: &str =
     "で を が は の に と も へ から まで や だ です って とか じゃ なら より だけ しか";
@@ -161,12 +183,17 @@ fn slice(s: &str, start: usize, end: usize) -> String {
 }
 
 impl Session {
+    pub fn listing(&self) -> bool {
+        self.select.as_ref().is_some_and(|s| s.open)
+    }
+
     pub fn active(&self) -> bool {
         !self.units.is_empty() || !self.pending.is_empty()
     }
 
     /// Text before the cursor in the application, when the front end knows it.
     pub fn set_context(&mut self, text: &str) {
+        self.undoable = self.undo.as_ref().is_some_and(|u| text.ends_with(&u.text));
         if !self.active() {
             let line = text.rsplit('\n').next().unwrap_or("");
             self.context = slice(line, chars(line).saturating_sub(60), chars(line));
@@ -195,6 +222,7 @@ impl Session {
     pub fn key(&mut self, e: &mut Engine, key: Key, m: Mods) -> bool {
         self.commit.clear();
         self.delete = 0;
+        self.release(e);
         if m.other {
             return self.active();
         }
@@ -211,7 +239,7 @@ impl Session {
 
     fn idle(&mut self, e: &mut Engine, key: Key, m: Mods) -> bool {
         match key {
-            Key::Backspace if m.ctrl => match self.undo.take() {
+            Key::Backspace if m.ctrl => match self.undo.take().filter(|_| self.undoable) {
                 Some(u) => {
                     self.delete = chars(&u.text);
                     let keep = chars(&self.context).saturating_sub(self.delete);
@@ -283,19 +311,19 @@ impl Session {
                 self.refresh(e);
             }
             Key::Enter => {
+                let before = self.reading();
                 self.settle();
-                // The keys may have completed a kana, so convert what is shown.
-                if self.live.as_ref().is_some_and(|l| l.segs.last().map(|s| s.end) != Some(chars(&self.reading()))) {
+                if self.reading() != before {
                     self.refresh(e);
                 }
-                self.finish(e);
+                self.hold(e, Held::Commit);
             }
             Key::Escape => self.reset(),
-            Key::Space | Key::Henkan | Key::Down => self.convert(e, None),
-            Key::Up => self.convert(e, None),
+            Key::Space | Key::Henkan | Key::Down => self.convert(e),
+            Key::Up => self.convert(e),
             Key::Tab => match self.hint.take() {
                 Some(h) => self.accept(h),
-                None => self.convert(e, None),
+                None => self.convert(e),
             },
             Key::Muhenkan => self.shape(e, 7),
             Key::F(n @ 6..=10) => self.shape(e, n),
@@ -348,6 +376,30 @@ impl Session {
         true
     }
 
+    /// Runs `what` now, or once the outstanding reply is in.
+    fn hold(&mut self, e: &mut Engine, what: Held) {
+        self.poll(e, Duration::ZERO);
+        self.held = Some(what);
+        if self.waiting.is_none() {
+            self.release(e);
+        }
+    }
+
+    /// Whether a key is held back; the host must call `release` after `HOLD`.
+    pub fn holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Carries out a held key with the best text so far. Returns whether there was one.
+    pub fn release(&mut self, e: &mut Engine) -> bool {
+        match self.held.take() {
+            Some(Held::Commit) => self.finish(e),
+            Some(Held::Convert) => self.open(e),
+            None => return false,
+        }
+        true
+    }
+
     // Editing
 
     fn insert(&mut self, e: &mut Engine, c: char) {
@@ -392,7 +444,7 @@ impl Session {
         for at in (3..run).rev() {
             let kana = kana::spell(&text[at..], false);
             if dict.latin(&text[..at]).is_some() && PARTICLES.split(' ').any(|p| p == kana) {
-                self.units.truncate(from + at);
+                self.units.drain(from + at..self.caret);
                 self.caret = from + at;
                 self.latin = false;
                 self.pending = text[at..].to_owned();
@@ -494,9 +546,18 @@ impl Session {
 
     /// Collects a finished model reply. Returns whether the view changed.
     pub fn poll(&mut self, e: &mut Engine, wait: Duration) -> bool {
+        if self.ranking.is_some() {
+            return self.reorder(e);
+        }
         let Some(id) = self.waiting else { return false };
-        let Some(Reply::Paths(paths)) = e.worker.take(id, wait) else { return false };
+        let Some(reply) = e.worker.take(id, wait) else { return false };
         self.waiting = None;
+        let changed = self.refine(reply);
+        self.release(e) || changed
+    }
+
+    fn refine(&mut self, reply: Reply) -> bool {
+        let Reply::Paths(paths) = reply else { return false };
         let Some(best) = paths.into_iter().next() else { return false };
         if self.select.is_some() || best.segs.last().map(|s| s.end) != Some(chars(&self.reading())) {
             return false;
@@ -561,23 +622,25 @@ impl Session {
         out
     }
 
-    fn convert(&mut self, e: &mut Engine, fixed: Option<Vec<Seg>>) {
+    fn convert(&mut self, e: &mut Engine) {
         let before = self.reading();
         self.settle();
         self.latin = false;
-        self.hint = None;
         self.caret = self.units.len();
         if self.reading() != before || self.live.is_none() {
             self.refresh(e);
-            self.hint = None;
         }
-        self.poll(e, REFINE_WAIT);
+        self.hint = None;
+        self.hold(e, Held::Convert);
+    }
+
+    fn open(&mut self, e: &mut Engine) {
         self.waiting = None;
-        let segs = fixed.unwrap_or_else(|| match (&self.live, e.config.live) {
+        let segs = match (&self.live, e.config.live) {
             (_, true) => self.shown(e),
             (Some(p), _) => p.segs.clone(),
             _ => vec![],
-        });
+        };
         // Typing shows a trailing kana unconverted; conversion should not.
         let segs = match &self.live {
             Some(p) if segs.len() == p.segs.len() => p.segs.clone(),
@@ -602,6 +665,7 @@ impl Session {
             return;
         }
         let (reading, context) = (self.reading(), self.context.clone());
+        self.ranking = None;
         let Some(s) = &mut self.select else { return };
         let i = s.focus;
         let left: String = s.phrases[..i].iter().map(|p| p.text()).collect();
@@ -613,10 +677,24 @@ impl Session {
         // Only dictionary readings compete; kana and width variants keep their place.
         let n = p.cands.iter().take(RANKED).take_while(|c| !c.words.is_empty() || c.text == p.first).count();
         let texts = p.cands[..n].iter().map(|c| format!("{left}{}{right}", c.text)).collect();
-        let Some(id) = e.worker.send(&context, &reading, Job::Rank(texts)) else { return };
-        let Some(Reply::Scores(scores)) = e.worker.take(id, RANK_WAIT) else { return };
-        if scores.len() != n {
-            return;
+        self.ranking = e
+            .worker
+            .send(&context, &reading, Job::Rank(texts))
+            .map(|id| Ranking { id, since: Instant::now(), focus: i, count: n });
+    }
+
+    /// Applies ranking scores if the user has not moved on. Returns whether the view changed.
+    fn reorder(&mut self, e: &Engine) -> bool {
+        let Some(r) = self.ranking.take() else { return false };
+        let Some(Reply::Scores(scores)) = e.worker.take(r.id, Duration::ZERO) else {
+            self.ranking = Some(r);
+            return false;
+        };
+        let reading = self.reading();
+        let Some(s) = self.select.as_mut().filter(|s| s.focus == r.focus) else { return false };
+        let (p, n) = (&mut s.phrases[r.focus], r.count);
+        if scores.len() != n || p.touched || p.cands.len() < n || r.since.elapsed() > RANK_LIMIT {
+            return false;
         }
         let first = p.cands[0].text.clone();
         let known: Vec<bool> = {
@@ -630,7 +708,9 @@ impl Session {
         };
         order.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)));
         let sorted: Vec<Cand> = order.iter().map(|&i| p.cands[i].clone()).collect();
+        let changed = order.iter().enumerate().any(|(a, &b)| a != b);
         p.cands[..n].clone_from_slice(&sorted);
+        changed
     }
 
     fn step(&mut self, by: isize) {
@@ -647,7 +727,7 @@ impl Session {
         let Some(s) = &mut self.select else { return };
         let p = &mut s.phrases[s.focus];
         let i = p.pick / e.config.page * e.config.page + row;
-        if i >= p.cands.len() {
+        if row >= e.config.page || i >= p.cands.len() {
             return;
         }
         p.pick = i;
@@ -713,10 +793,12 @@ impl Session {
     fn shape(&mut self, e: &mut Engine, n: u8) {
         if self.select.is_none() {
             self.settle();
+            self.latin = false;
+            self.hint = None;
+            self.waiting = None;
+            self.caret = self.units.len();
             let all = self.reading();
             let seg = Seg { start: 0, end: chars(&all), surface: all };
-            self.convert(e, Some(vec![seg.clone()]));
-            // `convert` may prefer the live segmentation; the shape covers everything.
             let whole = self.phrase(e, &seg, "");
             self.select = Some(Select { phrases: vec![whole], focus: 0, open: false });
         }
@@ -727,7 +809,7 @@ impl Session {
         let keys = self.keys_of(p.start, p.end);
         let cycle = |s: &str| match () {
             _ if p.text() == s => s.to_uppercase(),
-            _ if p.text() == s.to_uppercase() && s.len() > 1 => s[..1].to_uppercase() + &s[1..],
+            _ if p.text() == s.to_uppercase() && chars(s) > 1 => slice(s, 0, 1).to_uppercase() + &slice(s, 1, chars(s)),
             _ => s.to_owned(),
         };
         let text = match n {
@@ -842,14 +924,18 @@ impl Session {
         self.commit.clear();
         if self.active() {
             self.settle();
+            self.held = None;
             self.poll(e, Duration::ZERO);
             self.finish(e);
         }
         self.undo = None;
     }
 
-    pub fn view(&self, e: &Engine) -> View {
-        let mut v = View { commit: self.commit.clone(), delete: self.delete, ..View::default() };
+    /// Describes the current state. The commit and deletion are handed over once,
+    /// so a later redraw cannot repeat them.
+    pub fn view(&mut self, e: &Engine) -> View {
+        let commit = std::mem::take(&mut self.commit);
+        let mut v = View { commit, delete: std::mem::take(&mut self.delete), ..View::default() };
         if let Some(s) = &self.select {
             for (i, p) in s.phrases.iter().enumerate() {
                 if i == s.focus {

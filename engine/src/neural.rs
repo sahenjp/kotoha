@@ -226,12 +226,11 @@ impl Brain {
             let head_lp = bound;
             if let Some((text, tail)) = self.complete(lattice, &head) {
                 branches += 1;
-                if paths.iter().all(|p| p.text() != text) {
-                    if let Some(p) = lattice.align(&text) {
+                if paths.iter().all(|p| p.text() != text)
+                    && let Some(p) = lattice.align(&text) {
                         paths.push(p);
                         lps.push(head_lp + tail);
                     }
-                }
             }
         }
         let w = self.tuning.lattice / 500.0;

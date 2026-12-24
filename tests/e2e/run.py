@@ -96,7 +96,7 @@ def start():
     time.sleep(0.4)
     if (WORK / "x11").exists() and (x := (WORK / "x11").read_text().strip()):
         env["DISPLAY"] = x
-    spawn(["fcitx5", "--verbose", "default=4"], env, "fcitx.log")
+    spawn(["fcitx5", "--verbose", "default=4"], env | ({"WAYLAND_DEBUG": "client"} if os.environ.get("TRACE") else {}), "fcitx.log")
     time.sleep(1.2)
     spawn([sys.executable, str(ROOT / "tests/e2e/app.py"), str(WORK / "field.json")], env | {"GDK_BACKEND": "wayland"}, "app.log")
     wait("text field", (WORK / "field.json").exists)
@@ -138,8 +138,15 @@ def main():
             kbd.stdin.write(c + "\n")
             kbd.stdin.flush()
             assert kbd.stdout.readline() == "ok\n", "keyboard died"
-        time.sleep(0.12)
-        return field()
+        # Wait until the application has settled.
+        last, end = None, time.time() + 2
+        while time.time() < end:
+            time.sleep(0.12)
+            now = field()
+            if now == last:
+                break
+            last = now
+        return now
 
     def shot(name):
         subprocess.run(["grim", str(WORK / f"{name}.png")], env=env, check=False)
@@ -187,6 +194,9 @@ def main():
         s = do("r 8 korehahayakuutteminihonngowotadashikuhenkandekirukanotesutodesu", "k enter")
         print(f"     fast typing took {time.time() - t:.2f}s")
         check("fast typing", s["text"][len(before):], lambda t: t.endswith("テストです") and "日本語を正しく変換できるか" in t)
+        before = s["text"]
+        s = do("r 1 kyouhagakkouniikimashita", "k enter", "k enter")
+        check("double enter keeps the commit", s["text"], before + "今日は学校に行きました\n")
         do("k enter", "t kisyanokisyahakisyadekisyasita", "w 300")
         do("k space", "w 200", "k right", "w 200")
         shot("4-phrases")
