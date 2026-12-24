@@ -79,17 +79,16 @@ static int check(const char *keys, const WCHAR *expected) {
 }
 
 static int second_candidate(void) {
-    WCHAR first[64], second[64], committed[64];
+    WCHAR first[64], second[64];
+    // A standard EDIT exposes only committed text through WM_GETTEXT.
     SetWindowTextW(edit, L"");
-    type_keys("hashi ");
+    type_keys("hashi \r");
     GetWindowTextW(edit, first, ARRAYSIZE(first));
-    type_keys(" ");
+    SetWindowTextW(edit, L"");
+    type_keys("hashi  \r");
     GetWindowTextW(edit, second, ARRAYSIZE(second));
-    type_keys("\r");
-    GetWindowTextW(edit, committed, ARRAYSIZE(committed));
-    printf("Candidates U+%04X -> U+%04X, committed U+%04X\n", first[0], second[0], committed[0]);
-    // Ranking depends on context and previously selected candidates.
-    return first[0] && wcscmp(first, second) && !wcscmp(second, committed) &&
+    printf("Candidates U+%04X -> U+%04X\n", first[0], second[0]);
+    return first[0] && wcscmp(first, second) &&
            (!wcscmp(second, L"橋") || !wcscmp(second, L"箸") || !wcscmp(second, L"端"));
 }
 
