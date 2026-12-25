@@ -4,6 +4,7 @@
 #include <msctf.h>
 #include <stdio.h>
 #include "../tip/guids.h"
+#include "../wire.h"
 
 static HWND frame, edit;
 
@@ -92,10 +93,25 @@ static int second_candidate(void) {
            (!wcscmp(second, L"橋") || !wcscmp(second, L"箸") || !wcscmp(second, L"端"));
 }
 
+static int wait_for_server(DWORD timeout_ms) {
+    DWORD session;
+    WCHAR path[80];
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return 0;
+    swprintf(path, ARRAYSIZE(path), KT_PIPE_FORMAT, session);
+    ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < deadline) {
+        if (WaitNamedPipeW(path, 200)) return 1;
+        Sleep(100);
+    }
+    fprintf(stderr, "Server pipe not ready after %lu ms\n", (unsigned long)timeout_ms);
+    return 0;
+}
+
 #define TRY(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) { \
     fprintf(stderr, "%s failed: %08lx\n", #call, (unsigned long)hr_); return 1; } } while (0)
 
 int main(void) {
+    if (!wait_for_server(30000)) return 1;
     ITfThreadMgr *tm;
     ITfInputProcessorProfileMgr *profiles;
     ITfCompartmentMgr *cm;

@@ -81,6 +81,6 @@ desktop: $(B)/desktop64.exe $(B)/desktop32.exe
 
 $(B)/desktop64.exe: CC = $(CC64)
 $(B)/desktop32.exe: CC = $(CC32)
-$(B)/desktop64.exe $(B)/desktop32.exe: test/desktop.c tip/guids.h
+$(B)/desktop64.exe $(B)/desktop32.exe: test/desktop.c tip/guids.h wire.h
 	mkdir -p $(B)
 	$(CC) $(FLAGS) $< -o $@ -static -lole32 -luuid -lgdi32 -luser32
